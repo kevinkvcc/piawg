@@ -244,5 +244,67 @@ REAL_AWG="$MOCK_AWG" \
 grep -q -- "--set iptables /usr/sbin/iptables-legacy" "$TMP_ROOT/ua.log" || fail "entrypoint did not fall back to iptables-legacy"
 pass "offline interface handling, flock lock, and automatic iptables-legacy fallback"
 
+# 13. Security hardening: setupVars.conf shell-injection immunity & PIAWG_IFACE validation
+INJ_DIR="$TMP_ROOT/sec_inject"
+PIAWG_ENTRYPOINT_INIT_ONLY=1 PIAWG_DIR="$INJ_DIR" PIAWG_HOST="vpn.example.com" REAL_AWG="$MOCK_AWG" "$ENTRYPOINT_BIN" >/dev/null
+cat << EOF >> "$INJ_DIR/setupVars.conf"
+touch "$TMP_ROOT/pwned_bare_cmd"
+PIAWG_DNS1="1.1.1.1\$(touch $TMP_ROOT/pwned_cmd_sub)"
+EOF
+PIAWG_DIR="$INJ_DIR" "$PIAWG_BIN" -l >/dev/null
+if PIAWG_DIR="$INJ_DIR" "$PIAWG_BIN" -a injclient -y &>/dev/null; then
+  fail "piawg -a accepted malformed PIAWG_DNS1 containing shell metacharacters"
+fi
+[[ ! -e "$TMP_ROOT/pwned_bare_cmd" && ! -e "$TMP_ROOT/pwned_cmd_sub" ]] || fail "CRITICAL: setupVars.conf executed shell commands!"
+
+for bad_iface in "../evil" "-flag" "bad/iface" "too_long_interface_name_99"; do
+  if PIAWG_ENTRYPOINT_INIT_ONLY=1 PIAWG_DIR="$TMP_ROOT/badif" PIAWG_IFACE="$bad_iface" REAL_AWG="$MOCK_AWG" "$ENTRYPOINT_BIN" &>/dev/null; then
+    fail "entrypoint accepted invalid PIAWG_IFACE: $bad_iface"
+  fi
+  if PIAWG_DIR="$TEST_DIR" PIAWG_IFACE="$bad_iface" "$PIAWG_BIN" -l &>/dev/null; then
+    fail "piawg accepted invalid PIAWG_IFACE: $bad_iface"
+  fi
+done
+pass "security hardening: setupVars.conf non-executing parser & PIAWG_IFACE validation"
+
+# 14. Boolean PIAWG_USE_PSK=true/false, conntrack + dynamic egress NIC sync, subnet warning & qrencode error check
+BOOL_DIR="$TMP_ROOT/bool_test"
+PIAWG_ENTRYPOINT_INIT_ONLY=1 \
+PIAWG_DIR="$BOOL_DIR" \
+PIAWG_EGRESS_DEV="eth0" \
+PIAWG_HOST="vpn.example.com" \
+PIAWG_USE_PSK="true" \
+REAL_AWG="$MOCK_AWG" \
+  "$ENTRYPOINT_BIN" >/dev/null
+grep -q -- "-m conntrack --ctstate RELATED,ESTABLISHED" "$BOOL_DIR/awg0.conf" || fail "awg0.conf missing -m conntrack rule"
+grep -q -- "-o eth0 -j MASQUERADE" "$BOOL_DIR/awg0.conf" || fail "awg0.conf missing initial eth0 egress"
+PIAWG_DIR="$BOOL_DIR" "$PIAWG_BIN" -a boolpsk -y >/dev/null
+grep -q "PresharedKey = MOCK_PSK_KEY_" "$BOOL_DIR/configs/boolpsk.conf" || fail "PIAWG_USE_PSK=true did not enable PSK!"
+
+# Restart with changed egress NIC (eno1) and changed PIAWG_SUBNET -> updates NIC and logs subnet warning
+restart_out=$(
+  PIAWG_ENTRYPOINT_INIT_ONLY=1 \
+  PIAWG_DIR="$BOOL_DIR" \
+  PIAWG_EGRESS_DEV="eno1" \
+  PIAWG_SUBNET="10.77.0" \
+  REAL_AWG="$MOCK_AWG" \
+    "$ENTRYPOINT_BIN"
+)
+grep -q -- "-o eno1 -j MASQUERADE" "$BOOL_DIR/awg0.conf" || fail "entrypoint did not update egress NIC to eno1"
+echo "$restart_out" | grep -q "WARNING: PIAWG_SUBNET" || fail "entrypoint did not warn on PIAWG_SUBNET mismatch"
+
+if PIAWG_ENTRYPOINT_INIT_ONLY=1 PIAWG_DIR="$TMP_ROOT/badka" PIAWG_KEEPALIVE="25s" REAL_AWG="$MOCK_AWG" "$ENTRYPOINT_BIN" &>/dev/null; then
+  fail "entrypoint accepted invalid PIAWG_KEEPALIVE=25s"
+fi
+
+MOCK_QR_DIR="$TMP_ROOT/mock_qr_bin"
+mkdir -p "$MOCK_QR_DIR"
+printf '#!/bin/bash\necho "qr encode error" >&2\nexit 1\n' > "$MOCK_QR_DIR/qrencode"
+chmod +x "$MOCK_QR_DIR/qrencode"
+if PATH="$MOCK_QR_DIR:$PATH" PIAWG_DIR="$BOOL_DIR" "$PIAWG_BIN" -qr boolpsk &>/dev/null; then
+  fail "piawg -qr succeeded despite qrencode failure"
+fi
+pass "boolean PIAWG_USE_PSK, dynamic egress NIC sync, conntrack rules & qrencode error check"
+
 echo ""
 echo "ALL DOCKER TESTS PASSED!"

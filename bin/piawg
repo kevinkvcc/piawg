@@ -11,6 +11,38 @@ set -euo pipefail
 _IS_DOCKER=0
 [[ -f /etc/piawg-docker ]] && _IS_DOCKER=1
 
+# Safe non-executing parser for setupVars.conf (never uses `source`, preventing shell injection)
+load_setup_vars() {
+  local file="$1" _line _key _val _v
+  [[ -f "$file" ]] || return 0
+  local -A _pre_env=()
+  if [[ $EUID -ne 0 ]]; then
+    for _v in "${!PIAWG_@}"; do
+      _pre_env["$_v"]=1
+    done
+  fi
+  while IFS= read -r _line || [[ -n "$_line" ]]; do
+    _line="${_line%$'\r'}"
+    [[ "$_line" =~ ^[[:space:]]*($|#) ]] && continue
+    if [[ "$_line" =~ ^[[:space:]]*(PIAWG_(IFACE|DIR|HOST|PORT|DNS1|DNS2|SUBNET|MTU|ALLOWED_IPS|KEEPALIVE|USE_PSK|BACKUP_DIR|EXPORT_DIR|EXPORT_USER))=(.*)$ ]]; then
+      _key="${BASH_REMATCH[1]}"
+      _val="${BASH_REMATCH[3]}"
+      _val="${_val#"${_val%%[![:space:]]*}"}"
+      _val="${_val%"${_val##*[![:space:]]}"}"
+      if [[ "$_val" =~ ^\"(.*)\"$ ]]; then
+        _val="${BASH_REMATCH[1]}"
+        _val="${_val//\\\"/\"}"
+        _val="${_val//\\\\/\\}"
+      elif [[ "$_val" =~ ^\'(.*)\'$ ]]; then
+        _val="${BASH_REMATCH[1]}"
+      fi
+      if [[ $EUID -eq 0 || -z "${_pre_env[$_key]+x}" ]]; then
+        printf -v "$_key" '%s' "$_val"
+      fi
+    fi
+  done < "$file"
+}
+
 if [[ $EUID -eq 0 ]]; then
   for _v in "${!PIAWG_@}"; do
     unset "$_v"
@@ -46,12 +78,11 @@ if [[ $EUID -eq 0 ]]; then
       fi
     else
       chown 0:0 "$PIAWG_SETUP_VARS" 2>/dev/null || true
-      chmod 644 "$PIAWG_SETUP_VARS" 2>/dev/null || true
+      chmod 600 "$PIAWG_SETUP_VARS" 2>/dev/null || true
     fi
-    # shellcheck source=/dev/null
-    source "$PIAWG_SETUP_VARS"
+    load_setup_vars "$PIAWG_SETUP_VARS"
   fi
-  # Re-lock base directory after sourcing setupVars.conf
+  # Re-lock base directory after loading setupVars.conf
   PIAWG_DIR="/etc/amnezia/amneziawg"
 else
   [[ "${PIAWG_TEST_DOCKER:-0}" == "1" ]] && _IS_DOCKER=1
@@ -60,8 +91,7 @@ else
   PIAWG_DIR="${PIAWG_DIR:-/etc/amnezia/amneziawg}"
   PIAWG_SETUP_VARS="${PIAWG_SETUP_VARS:-$PIAWG_DIR/setupVars.conf}"
   if [[ -f "$PIAWG_SETUP_VARS" ]]; then
-    # shellcheck source=/dev/null
-    source "$PIAWG_SETUP_VARS"
+    load_setup_vars "$PIAWG_SETUP_VARS"
   fi
 fi
 
@@ -90,8 +120,21 @@ normalize_host() {
   printf '%s\n' "$h"
 }
 
+normalize_bool() {
+  local b="${1:-1}"
+  case "${b,,}" in
+    1|true|yes|on)  printf '1\n' ;;
+    0|false|no|off) printf '0\n' ;;
+    *)              printf '%s\n' "$b" ;;
+  esac
+}
+
 # Effective configuration (env > setupVars.conf > safe defaults)
 IFACE="${PIAWG_IFACE:-awg0}"
+if [[ ! "$IFACE" =~ ^[a-zA-Z0-9_]{1,15}$ ]]; then
+  echo "::: Error: Invalid PIAWG_IFACE '${IFACE}'. Use 1-15 alphanumeric or '_' characters." >&2
+  exit 1
+fi
 DIR="${PIAWG_DIR:-/etc/amnezia/amneziawg}"
 CONF="${PIAWG_CONF:-$DIR/${IFACE}.conf}"
 KEYS_DIR="${PIAWG_KEYS_DIR:-$DIR/keys}"
@@ -105,7 +148,7 @@ SUBNET="$(normalize_subnet "${PIAWG_SUBNET:-10.8.1}")"
 DEFAULT_MTU="${PIAWG_MTU:-1350}"
 CLIENT_ALLOWED_IPS="${PIAWG_ALLOWED_IPS:-0.0.0.0/0}"
 KEEPALIVE="${PIAWG_KEEPALIVE:-25}"
-USE_PSK="${PIAWG_USE_PSK:-1}"
+USE_PSK="$(normalize_bool "${PIAWG_USE_PSK:-1}")"
 EXPORT_DIR="${PIAWG_EXPORT_DIR:-}"
 EXPORT_USER="${PIAWG_EXPORT_USER:-}"
 BACKUP_DIR="${PIAWG_BACKUP_DIR:-}"
@@ -126,8 +169,28 @@ require_setup_vars() {
     err "PIAWG_HOST is not configured. Set PIAWG_HOST in .env / container environment or edit '$PIAWG_SETUP_VARS'."
     exit 1
   fi
+  if [[ ! "$HOST" =~ ^[a-zA-Z0-9.:_-]+$ ]]; then
+    err "Invalid PIAWG_HOST '${HOST}'. Only hostname, IPv4, or IPv6 characters are allowed."
+    exit 1
+  fi
   if [[ -z "$DNS1" ]]; then
     err "PIAWG_DNS1 is not configured. Set PIAWG_DNS1 in .env / container environment or edit '$PIAWG_SETUP_VARS'."
+    exit 1
+  fi
+  if [[ ! "$DNS1" =~ ^[a-zA-Z0-9.:,[:space:]_-]+$ ]] || [[ -n "$DNS2" && ! "$DNS2" =~ ^[a-zA-Z0-9.:,[:space:]_-]+$ ]]; then
+    err "Invalid PIAWG_DNS1 or PIAWG_DNS2 format."
+    exit 1
+  fi
+  if [[ -z "$CLIENT_ALLOWED_IPS" || ! "$CLIENT_ALLOWED_IPS" =~ ^[0-9a-fA-F.:/,[:space:]]+$ ]]; then
+    err "Invalid PIAWG_ALLOWED_IPS '${CLIENT_ALLOWED_IPS}'."
+    exit 1
+  fi
+  if [[ ! "$KEEPALIVE" =~ ^[0-9]+$ ]] || (( 10#$KEEPALIVE > 65535 )); then
+    err "Invalid PIAWG_KEEPALIVE '${KEEPALIVE}'. Must be an integer between 0 and 65535."
+    exit 1
+  fi
+  if [[ "$USE_PSK" != "0" && "$USE_PSK" != "1" ]]; then
+    err "Invalid PIAWG_USE_PSK '${USE_PSK}'. Expected 1/true/yes or 0/false/no."
     exit 1
   fi
 }
@@ -683,7 +746,11 @@ import os, re, select, shutil, signal, subprocess, sys, time
 
 conf_path, enc = sys.argv[1], sys.argv[2]
 with open(conf_path, "rb") as f:
-    qr = subprocess.run(["qrencode", "-t", enc], stdin=f, capture_output=True, text=True).stdout
+    res = subprocess.run(["qrencode", "-t", enc], stdin=f, capture_output=True, text=True)
+if res.returncode != 0 or not res.stdout:
+    sys.stderr.write(f"::: Error: qrencode failed: {res.stderr.strip() or res.returncode}\n")
+    sys.exit(1)
+qr = res.stdout
 
 ansi_re = re.compile(r"\x1b\[[0-9;]*m")
 first_line = qr.splitlines()[0] if qr else ""
@@ -719,7 +786,7 @@ try:
             except BlockingIOError:
                 pass
             cols = shutil.get_terminal_size((80, 24)).columns
-            sys.stdout.write("\x1b[2J\x1b[3J\x1b[H" + qr)
+            sys.stdout.write("\x1b[2J\x1b[H" + qr)
             sys.stdout.flush()
             if cols >= req_cols:
                 break
@@ -1319,6 +1386,7 @@ cmd_sync_obfs() {
   if (( dry_run == 1 )); then
     echo "::: Dry-run complete: ${updated} client config(s) would be updated."
   else
+    sync_awg
     echo "::: Synced obfuscation params & MTU (${server_mtu}) to ${updated} client config(s)."
   fi
 }

@@ -5,7 +5,7 @@ FROM --platform=$BUILDPLATFORM golang:bookworm AS go-builder
 ARG TARGETOS
 ARG TARGETARCH
 ARG AWG_GO_REPO=https://github.com/amnezia-vpn/amneziawg-go.git
-ARG AWG_GO_REF=master
+ARG AWG_GO_REF=v3.1.20261116
 WORKDIR /src
 RUN git clone --depth 1 --branch "${AWG_GO_REF}" "${AWG_GO_REPO}" . \
  && CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
@@ -14,7 +14,7 @@ RUN git clone --depth 1 --branch "${AWG_GO_REF}" "${AWG_GO_REPO}" . \
 # Stage 2: Build amneziawg-tools (awg + awg-quick)
 FROM debian:bookworm-slim AS tools-builder
 ARG AWG_TOOLS_REPO=https://github.com/amnezia-vpn/amneziawg-tools.git
-ARG AWG_TOOLS_REF=master
+ARG AWG_TOOLS_REF=v3.1.20260812
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential ca-certificates git \
  && rm -rf /var/lib/apt/lists/*
@@ -30,14 +30,15 @@ LABEL org.opencontainers.image.title="PiAWG (Customized AmneziaWG)" \
       org.opencontainers.image.description="PiVPN-style AmneziaWG server and CLI (linux/amd64 + linux/arm64)" \
       org.opencontainers.image.licenses="MIT"
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN apt-get update \
+ && apt-get upgrade -y \
+ && apt-get install -y --no-install-recommends \
     bash \
     bash-completion \
     bsdmainutils \
     ca-certificates \
     iproute2 \
     iptables \
-    nftables \
     procps \
     python3 \
     qrencode \
