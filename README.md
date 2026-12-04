@@ -95,6 +95,14 @@ piawg -obfs, obfs    Sync server obfuscation params & MTU to all existing client
 piawg -h,  help      Show help dialog
 ```
 
+### Optional: Host Shell Shortcut
+
+If you prefer running `piawg -c`, `piawg -a`, or `piawg -qr` directly on your host without typing `docker exec -it piawg` every time, add this helper function to your host `~/.bashrc` or `~/.zshrc` (works in both interactive terminals and pipes such as `piawg -s phone > phone.conf`):
+
+```bash
+piawg() { [ -t 0 ] && [ -t 1 ] && docker exec -it piawg piawg "$@" || docker exec piawg piawg "$@"; }
+```
+
 ---
 
 ## Repository Structure
