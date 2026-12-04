@@ -1,0 +1,32 @@
+services:
+  piawg:
+    image: ghcr.io/kevinkvcc/piawg:latest
+    # Uncomment 'build: .' if you want to build locally from source instead of pulling the prebuilt image
+    # build: .
+    container_name: piawg
+    init: true
+    restart: unless-stopped
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    sysctls:
+      - net.ipv4.ip_forward=1
+      - net.ipv4.conf.all.src_valid_mark=1
+    ports:
+      - "${PIAWG_PORT:-443}:${PIAWG_PORT:-443}/udp"
+    volumes:
+      - ./data:/etc/amnezia/amneziawg
+    environment:
+      - TZ=${TZ:-UTC}
+      - PIAWG_HOST=${PIAWG_HOST:?Please set PIAWG_HOST (your DDNS domain or public IP)}
+      - PIAWG_PORT=${PIAWG_PORT:-443}
+      - PIAWG_DNS1=${PIAWG_DNS1:-1.1.1.1}
+      - PIAWG_DNS2=${PIAWG_DNS2:-}
+      - PIAWG_SUBNET=${PIAWG_SUBNET:-10.8.1}
+      - PIAWG_MTU=${PIAWG_MTU:-1350}
+      - PIAWG_ALLOWED_IPS=${PIAWG_ALLOWED_IPS:-0.0.0.0/0}
+      - PIAWG_KEEPALIVE=${PIAWG_KEEPALIVE:-25}
+      - PIAWG_USE_PSK=${PIAWG_USE_PSK:-1}
+      # Optional: comma-separated LAN CIDRs to bypass NAT (e.g. 192.168.1.0/24)
+      - PIAWG_LAN_BYPASS=${PIAWG_LAN_BYPASS:-}

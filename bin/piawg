@@ -1,0 +1,1660 @@
+#!/bin/bash
+set -euo pipefail
+
+# Binary paths & config loading:
+# When running as root (production), purge any inherited PIAWG_* environment variables,
+# lock critical paths, and verify directory + setupVars.conf ownership/permissions.
+# Inside the official PiAWG Docker image (/etc/piawg-docker), bind-mounted host volumes
+# (e.g. Synology, Unraid, Docker Desktop, or pre-created ./data folders) may carry non-root
+# host UIDs or filesystem-imposed mode bits, so only symlink checks are enforced there.
+# Allow env overrides only in non-root test mode.
+_IS_DOCKER=0
+[[ -f /etc/piawg-docker ]] && _IS_DOCKER=1
+
+if [[ $EUID -eq 0 ]]; then
+  for _v in "${!PIAWG_@}"; do
+    unset "$_v"
+  done
+  unset _v
+  REAL_AWG="/usr/bin/awg"
+  AWG_QUICK="/usr/bin/awg-quick"
+  PIAWG_DIR="/etc/amnezia/amneziawg"
+  PIAWG_SETUP_VARS="$PIAWG_DIR/setupVars.conf"
+  if [[ -L "$PIAWG_DIR" ]]; then
+    echo "::: Error: '$PIAWG_DIR' must not be a symlink." >&2
+    exit 1
+  fi
+  if [[ -d "$PIAWG_DIR" ]] && (( _IS_DOCKER == 0 )); then
+    _dir_uid=$(stat -c '%u' "$PIAWG_DIR")
+    _dir_mode=$(stat -c '%a' "$PIAWG_DIR")
+    if [[ "$_dir_uid" != "0" ]] || (( (8#$_dir_mode & 8#022) != 0 )); then
+      echo "::: Error: '$PIAWG_DIR' must be owned by root and not group/world-writable." >&2
+      exit 1
+    fi
+  fi
+  if [[ -f "$PIAWG_SETUP_VARS" ]]; then
+    if [[ -L "$PIAWG_SETUP_VARS" ]]; then
+      echo "::: Error: '$PIAWG_SETUP_VARS' must not be a symlink." >&2
+      exit 1
+    fi
+    if (( _IS_DOCKER == 0 )); then
+      _sv_uid=$(stat -c '%u' "$PIAWG_SETUP_VARS")
+      _sv_mode=$(stat -c '%a' "$PIAWG_SETUP_VARS")
+      if [[ "$_sv_uid" != "0" ]] || (( (8#$_sv_mode & 8#022) != 0 )); then
+        echo "::: Error: '$PIAWG_SETUP_VARS' must be owned by root and not group/world-writable (uid=${_sv_uid}, mode=${_sv_mode})." >&2
+        exit 1
+      fi
+    else
+      chown 0:0 "$PIAWG_SETUP_VARS" 2>/dev/null || true
+      chmod 644 "$PIAWG_SETUP_VARS" 2>/dev/null || true
+    fi
+    # shellcheck source=/dev/null
+    source "$PIAWG_SETUP_VARS"
+  fi
+  # Re-lock base directory after sourcing setupVars.conf
+  PIAWG_DIR="/etc/amnezia/amneziawg"
+else
+  [[ "${PIAWG_TEST_DOCKER:-0}" == "1" ]] && _IS_DOCKER=1
+  REAL_AWG="${REAL_AWG:-/usr/bin/awg}"
+  AWG_QUICK="${AWG_QUICK:-/usr/bin/awg-quick}"
+  PIAWG_DIR="${PIAWG_DIR:-/etc/amnezia/amneziawg}"
+  PIAWG_SETUP_VARS="${PIAWG_SETUP_VARS:-$PIAWG_DIR/setupVars.conf}"
+  if [[ -f "$PIAWG_SETUP_VARS" ]]; then
+    # shellcheck source=/dev/null
+    source "$PIAWG_SETUP_VARS"
+  fi
+fi
+
+normalize_subnet() {
+  local s="${1:-10.8.1}"
+  s="${s//[[:space:]]/}"
+  s="${s%%/*}"
+  s="${s%.}"
+  if [[ "$s" =~ ^([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3})\.[0-9]{1,3}$ ]]; then
+    s="${BASH_REMATCH[1]}"
+  fi
+  printf '%s\n' "$s"
+}
+
+normalize_host() {
+  local h="${1:-}"
+  h="${h//[[:space:]]/}"
+  h="${h#http://}"
+  h="${h#https://}"
+  h="${h%%/*}"
+  if [[ "$h" =~ ^\[([^\]]+)\](:[0-9]+)?$ ]]; then
+    h="${BASH_REMATCH[1]}"
+  elif [[ "$h" != *:*:* && "$h" =~ ^([^:]+):[0-9]+$ ]]; then
+    h="${BASH_REMATCH[1]}"
+  fi
+  printf '%s\n' "$h"
+}
+
+# Effective configuration (env > setupVars.conf > safe defaults)
+IFACE="${PIAWG_IFACE:-awg0}"
+DIR="${PIAWG_DIR:-/etc/amnezia/amneziawg}"
+CONF="${PIAWG_CONF:-$DIR/${IFACE}.conf}"
+KEYS_DIR="${PIAWG_KEYS_DIR:-$DIR/keys}"
+CONFIGS_DIR="${PIAWG_CONFIGS_DIR:-$DIR/configs}"
+
+HOST="$(normalize_host "${PIAWG_HOST:-}")"
+PORT="${PIAWG_PORT:-}"
+DNS1="${PIAWG_DNS1:-}"
+DNS2="${PIAWG_DNS2:-}"
+SUBNET="$(normalize_subnet "${PIAWG_SUBNET:-10.8.1}")"
+DEFAULT_MTU="${PIAWG_MTU:-1350}"
+CLIENT_ALLOWED_IPS="${PIAWG_ALLOWED_IPS:-0.0.0.0/0}"
+KEEPALIVE="${PIAWG_KEEPALIVE:-25}"
+USE_PSK="${PIAWG_USE_PSK:-1}"
+EXPORT_DIR="${PIAWG_EXPORT_DIR:-}"
+EXPORT_USER="${PIAWG_EXPORT_USER:-}"
+BACKUP_DIR="${PIAWG_BACKUP_DIR:-}"
+
+err() {
+  echo "::: Error: $*" >&2
+}
+
+require_conf() {
+  if [[ ! -f "$CONF" ]]; then
+    err "Server config '$CONF' not found."
+    exit 1
+  fi
+}
+
+require_setup_vars() {
+  if [[ -z "$HOST" ]]; then
+    err "PIAWG_HOST is not configured. Set PIAWG_HOST in .env / container environment or edit '$PIAWG_SETUP_VARS'."
+    exit 1
+  fi
+  if [[ -z "$DNS1" ]]; then
+    err "PIAWG_DNS1 is not configured. Set PIAWG_DNS1 in .env / container environment or edit '$PIAWG_SETUP_VARS'."
+    exit 1
+  fi
+}
+
+validate_client_name() {
+  local name="$1"
+  if [[ -z "$name" ]]; then
+    err "Client name cannot be blank."
+    return 1
+  elif [[ "$name" == "server" ]]; then
+    err "Name 'server' is reserved and cannot be used for clients."
+    return 1
+  elif [[ "$name" == -* ]]; then
+    err "Client name cannot start with '-'."
+    return 1
+  elif [[ "$name" =~ ^[0-9]+$ ]]; then
+    err "Client name cannot be a pure integer."
+    return 1
+  elif [[ ! "$name" =~ ^[a-zA-Z0-9_-]+$ ]]; then
+    err "Invalid client name '${name}'. Use letters, numbers, '-' or '_' only."
+    return 1
+  fi
+}
+
+ensure_dirs() {
+  mkdir -p "$KEYS_DIR" "$CONFIGS_DIR"
+  chmod 700 "$KEYS_DIR" "$CONFIGS_DIR"
+}
+
+acquire_lock() {
+  command -v flock &>/dev/null || return 0
+  local timeout="${PIAWG_LOCK_TIMEOUT:-10}"
+  [[ $EUID -eq 0 ]] && timeout=10
+  mkdir -p "$DIR"
+  exec 9>"$DIR/.piawg.lock"
+  if ! flock -w "$timeout" 9; then
+    err "Another piawg operation is in progress (lock timeout)."
+    exit 1
+  fi
+}
+
+resolve_client_conf() {
+  local dev="$1"
+  if [[ -f "$CONFIGS_DIR/${dev}.conf" ]]; then
+    echo "$CONFIGS_DIR/${dev}.conf"
+  elif [[ -f "$DIR/${dev}.conf" ]]; then
+    echo "$DIR/${dev}.conf"
+  else
+    echo ""
+  fi
+}
+
+resolve_server_pub() {
+  if [[ -f "$KEYS_DIR/server_pub" ]]; then
+    echo "$KEYS_DIR/server_pub"
+  elif [[ -f "$KEYS_DIR/server_public.key" ]]; then
+    echo "$KEYS_DIR/server_public.key"
+  elif [[ -f "$DIR/server_public.key" ]]; then
+    echo "$DIR/server_public.key"
+  else
+    echo ""
+  fi
+}
+
+get_server_listen_port() {
+  local p
+  p=$(awk -F' *= *' '/^ListenPort[ \t]*=/{print $2; exit}' "$CONF" | tr -d ' \r')
+  echo "${p:-${PORT:-443}}"
+}
+
+get_server_mtu() {
+  local mtu
+  mtu=$(awk '
+    /^\[Interface\]/ { in_i=1; next }
+    /^\[/ { in_i=0 }
+    in_i && /^MTU[ \t]*=/ {
+      sub(/^MTU[ \t]*=[ \t]*/, "", $0)
+      gsub(/[ \t\r]+$/, "", $0)
+      print $0
+      exit
+    }
+  ' "$CONF")
+  echo "${mtu:-$DEFAULT_MTU}"
+}
+
+sync_awg() {
+  if [[ "${PIAWG_SKIP_SYNC:-0}" == "1" ]]; then
+    echo "::: AmneziaWG reloaded"
+    return 0
+  fi
+  if ! ip link show "$IFACE" &>/dev/null; then
+    echo "::: Note: Interface '${IFACE}' is currently down; config saved (will apply on next start)"
+    return 0
+  fi
+  local stripped
+  stripped=$("$AWG_QUICK" strip "$CONF")
+  "$REAL_AWG" syncconf "$IFACE" <(printf '%s\n' "$stripped")
+  echo "::: AmneziaWG reloaded"
+}
+
+atomic_replace_conf() {
+  local tmp_file="$1"
+  chmod 600 "$tmp_file"
+  mv "$tmp_file" "$CONF"
+}
+
+# Outputs tab-separated rows for every peer in $CONF:
+# status(enabled|disabled) \t name \t pubkey \t ip
+parse_peers() {
+  awk '
+    function flush_peer() {
+      if (in_peer && name != "") {
+        print status "\t" name "\t" pub "\t" ip
+      }
+      in_peer=0; mode=""; status=""; name=""; pub=""; ip=""; pending_name=""; pending_status=""
+    }
+    /^### begin [A-Za-z0-9_-]+ ###[ \t]*$/ {
+      flush_peer()
+      in_peer=1; mode="pivpn"; status="enabled"
+      name=$0
+      sub(/^### begin /, "", name)
+      sub(/ ###[ \t]*$/, "", name)
+      next
+    }
+    /^### end [A-Za-z0-9_-]+ ###[ \t]*$/ {
+      if (mode == "pivpn") flush_peer()
+      next
+    }
+    /^#\[disabled\] ### begin [A-Za-z0-9_-]+ ###[ \t]*$/ {
+      flush_peer()
+      in_peer=1; mode="pivpn_disabled"; status="disabled"
+      name=$0
+      sub(/^#\[disabled\] ### begin /, "", name)
+      sub(/ ###[ \t]*$/, "", name)
+      next
+    }
+    /^#\[disabled\] ### end [A-Za-z0-9_-]+ ###[ \t]*$/ {
+      if (mode == "pivpn_disabled") flush_peer()
+      next
+    }
+    /^# [A-Za-z0-9_-]+[ \t]*$/ && !/^# \[DISABLED\] / {
+      if (mode == "legacy" || mode == "legacy_disabled") flush_peer()
+      if (!in_peer) {
+        pending_name=$0
+        sub(/^# /, "", pending_name)
+        gsub(/[ \t\r]+$/, "", pending_name)
+        pending_status="enabled"
+      }
+      next
+    }
+    /^# \[DISABLED\] [A-Za-z0-9_-]+[ \t]*$/ {
+      if (mode == "legacy" || mode == "legacy_disabled") flush_peer()
+      if (!in_peer) {
+        pending_name=$0
+        sub(/^# \[DISABLED\] /, "", pending_name)
+        gsub(/[ \t\r]+$/, "", pending_name)
+        pending_status="disabled"
+      }
+      next
+    }
+    /^\[Peer\][ \t]*$/ {
+      if (!in_peer && pending_name != "" && pending_status == "enabled") {
+        in_peer=1; mode="legacy"; status="enabled"; name=pending_name
+        pending_name=""; pending_status=""
+      }
+      next
+    }
+    /^#DISABLED# \[Peer\][ \t]*$/ {
+      if (!in_peer && pending_name != "" && pending_status == "disabled") {
+        in_peer=1; mode="legacy_disabled"; status="disabled"; name=pending_name
+        pending_name=""; pending_status=""
+      }
+      next
+    }
+    {
+      pending_name=""; pending_status=""
+    }
+    /^[ \t]*$/ || /^\[/ {
+      if (mode == "legacy" || mode == "legacy_disabled") flush_peer()
+      next
+    }
+    in_peer {
+      line=$0
+      if (mode == "pivpn_disabled") {
+        if (line !~ /^#\[disabled\] /) next
+        sub(/^#\[disabled\] /, "", line)
+      } else if (mode == "legacy_disabled") {
+        if (line !~ /^#DISABLED# /) { flush_peer(); next }
+        sub(/^#DISABLED# /, "", line)
+      }
+      if (line ~ /^PublicKey[ \t]*=/) {
+        sub(/^PublicKey[ \t]*=[ \t]*/, "", line)
+        gsub(/[ \t\r]+$/, "", line)
+        pub=line
+      } else if (line ~ /^AllowedIPs[ \t]*=/) {
+        sub(/^AllowedIPs[ \t]*=[ \t]*/, "", line)
+        gsub(/[ \t\r]+$/, "", line)
+        sub(/,.*/, "", line)
+        sub(/\/.*/, "", line)
+        ip=line
+      }
+    }
+    END { flush_peer() }
+  ' "$CONF"
+}
+
+client_status() {
+  local target="$1"
+  parse_peers | awk -F'\t' -v t="$target" '$2 == t { print $1; exit }'
+}
+
+modify_peer_block() {
+  local action="$1"
+  local target="$2"
+  local tmp_file
+  tmp_file=$(mktemp "${DIR}/.${IFACE}.conf.XXXXXX")
+  trap 'rm -f "${tmp_file:-}"' RETURN
+
+  awk -v action="$action" -v target="$target" '
+    function emit_block(   i, line) {
+      if (action == "remove") {
+        return
+      }
+      if (action == "disable") {
+        print "#[disabled] ### begin " target " ###"
+        for (i = 1; i <= blen; i++) {
+          line = buf[i]
+          sub(/^(#\[disabled\] |#DISABLED# )/, "", line)
+          print "#[disabled] " line
+        }
+        print "#[disabled] ### end " target " ###"
+      } else if (action == "enable") {
+        print "### begin " target " ###"
+        for (i = 1; i <= blen; i++) {
+          line = buf[i]
+          sub(/^(#\[disabled\] |#DISABLED# )/, "", line)
+          print line
+        }
+        print "### end " target " ###"
+      }
+    }
+    BEGIN {
+      state = 0
+      blen = 0
+      cand_line = ""
+    }
+    state == 1 {
+      if ($0 ~ "^### end " target " ###[ \t]*$") {
+        emit_block(); state = 0; blen = 0; next
+      }
+      buf[++blen] = $0; next
+    }
+    state == 2 {
+      if ($0 ~ "^#\\[disabled\\] ### end " target " ###[ \t]*$") {
+        emit_block(); state = 0; blen = 0; next
+      }
+      buf[++blen] = $0; next
+    }
+    state == 3 {
+      if ($0 ~ /^\[Peer\][ \t]*$/) {
+        state = 4; blen = 0; buf[++blen] = $0; next
+      } else {
+        print cand_line
+        state = 0; cand_line = ""
+      }
+    }
+    state == 4 {
+      if ($0 ~ /^[ \t]*$/ || $0 ~ /^#/ || $0 ~ /^\[/) {
+        emit_block(); state = 0; blen = 0
+        if (action == "remove" && $0 ~ /^[ \t]*$/) next
+      } else {
+        buf[++blen] = $0; next
+      }
+    }
+    state == 5 {
+      if ($0 ~ /^#DISABLED# \[Peer\][ \t]*$/) {
+        state = 6; blen = 0; buf[++blen] = $0; next
+      } else {
+        print cand_line
+        state = 0; cand_line = ""
+      }
+    }
+    state == 6 {
+      if ($0 ~ /^#DISABLED# /) {
+        buf[++blen] = $0; next
+      } else {
+        emit_block(); state = 0; blen = 0
+        if (action == "remove" && $0 ~ /^[ \t]*$/) next
+      }
+    }
+    $0 ~ "^### begin " target " ###[ \t]*$" {
+      state = 1; blen = 0; next
+    }
+    $0 ~ "^#\\[disabled\\] ### begin " target " ###[ \t]*$" {
+      state = 2; blen = 0; next
+    }
+    $0 ~ "^# " target "[ \t]*$" {
+      state = 3; cand_line = $0; next
+    }
+    $0 ~ "^# \\[DISABLED\\] " target "[ \t]*$" {
+      state = 5; cand_line = $0; next
+    }
+    { print }
+    END {
+      if (state == 3 || state == 5) {
+        print cand_line
+      } else if (state == 1 || state == 2 || state == 4 || state == 6) {
+        emit_block()
+      }
+    }
+  ' "$CONF" > "$tmp_file"
+
+  atomic_replace_conf "$tmp_file"
+  trap - RETURN
+}
+
+cmd_help() {
+  cat << 'HELP'
+::: Control all PiAWG (AmneziaWG) specific functions!
+:::
+::: Usage: piawg <command> [option]
+:::
+::: Commands:
+:::    -a, add              Create a client conf profile
+:::    -c, clients          List any connected clients to the server
+:::    -d, debug            Start a debugging session if having trouble
+:::    -l, list             List all clients
+:::   -qr, qrcode           Show the qrcode of a client for use with the mobile app
+:::    -s, show             Print the conf profile of a client
+:::    -r, remove           Remove a client
+:::  -off, off              Disable a client
+:::   -on, on               Enable a client
+:::   -bk, backup           Backup AmneziaWG configs and client profiles
+::: -obfs, obfs             Sync server obfuscation params & MTU to all client confs
+:::    -h, help             Show this help dialog
+HELP
+}
+
+cmd_debug() {
+  require_conf
+  echo "::: PiAWG (AmneziaWG) Diagnostics :::"
+  local has_error=0
+
+  if [[ -f "$PIAWG_SETUP_VARS" ]]; then
+    echo -e "  [\e[1;32mOK\e[0m]   Config loaded: $PIAWG_SETUP_VARS"
+  else
+    echo -e "  [\e[1;33mWARN\e[0m] $PIAWG_SETUP_VARS not found (using defaults/env)"
+  fi
+
+  if command -v systemctl &>/dev/null; then
+    local svc_state svc_enabled
+    svc_state=$(systemctl is-active "awg-quick@${IFACE}" 2>/dev/null || echo "inactive")
+    if [[ "$svc_state" == "active" ]]; then
+      echo -e "  [\e[1;32mOK\e[0m]   Service awg-quick@${IFACE} is active"
+    else
+      echo -e "  [\e[1;31mFAIL\e[0m] Service awg-quick@${IFACE} is ${svc_state}"
+      has_error=1
+    fi
+
+    svc_enabled=$(systemctl is-enabled "awg-quick@${IFACE}" 2>/dev/null || echo "disabled")
+    if [[ "$svc_enabled" == "enabled" ]]; then
+      echo -e "  [\e[1;32mOK\e[0m]   Service awg-quick@${IFACE} is enabled on boot"
+    else
+      echo -e "  [\e[1;33mWARN\e[0m] Service awg-quick@${IFACE} is ${svc_enabled} (not enabled on boot)"
+    fi
+  fi
+
+  if pgrep -f "amneziawg-go.*${IFACE}" &>/dev/null; then
+    echo -e "  [\e[1;32mOK\e[0m]   amneziawg-go (${IFACE}) userspace process is running"
+  elif lsmod 2>/dev/null | grep -q "^amneziawg\b"; then
+    echo -e "  [\e[1;32mOK\e[0m]   amneziawg kernel module is loaded"
+  else
+    echo -e "  [\e[1;33mWARN\e[0m] Neither amneziawg-go (${IFACE}) process nor amneziawg kernel module detected"
+  fi
+
+  local listen_port
+  listen_port=$(get_server_listen_port)
+
+  if ip link show "$IFACE" &>/dev/null && ip link show "$IFACE" | grep -q "UP"; then
+    echo -e "  [\e[1;32mOK\e[0m]   Interface ${IFACE} is UP"
+  else
+    echo -e "  [\e[1;31mFAIL\e[0m] Interface ${IFACE} is DOWN or missing"
+    has_error=1
+  fi
+
+  if ss -ulnp 2>/dev/null | grep -qE ":${listen_port}([[:space:]]|$)"; then
+    echo -e "  [\e[1;32mOK\e[0m]   Listening on UDP port ${listen_port}"
+  else
+    echo -e "  [\e[1;31mFAIL\e[0m] Nothing listening on UDP port ${listen_port}"
+    has_error=1
+  fi
+
+  local ip_fwd
+  ip_fwd=$(sysctl -n net.ipv4.ip_forward 2>/dev/null || echo "0")
+  if [[ "$ip_fwd" == "1" ]]; then
+    echo -e "  [\e[1;32mOK\e[0m]   net.ipv4.ip_forward = 1"
+  else
+    echo -e "  [\e[1;31mFAIL\e[0m] net.ipv4.ip_forward is ${ip_fwd:-0} (should be 1)"
+    has_error=1
+  fi
+
+  local nat_ok=0
+  if command -v iptables &>/dev/null && iptables -t nat -S 2>/dev/null | grep -qE "MASQUERADE|SNAT"; then
+    nat_ok=1
+  elif command -v nft &>/dev/null && nft list ruleset 2>/dev/null | grep -qiE "masquerade|snat"; then
+    nat_ok=1
+  fi
+
+  if (( nat_ok == 1 )); then
+    echo -e "  [\e[1;32mOK\e[0m]   NAT Masquerade/SNAT rule detected"
+  else
+    echo -e "  [\e[1;31mFAIL\e[0m] No NAT Masquerade rule found (clients cannot reach internet)"
+    has_error=1
+  fi
+
+  local perm
+  perm=$(stat -c "%a" "$CONF" 2>/dev/null || echo "unknown")
+  if [[ "$perm" == "600" ]]; then
+    echo -e "  [\e[1;32mOK\e[0m]   $CONF permissions are 600"
+  else
+    echo -e "  [\e[1;33mWARN\e[0m] $CONF permissions are ${perm} (recommended: 600)"
+  fi
+
+  local d dperm
+  for d in "$KEYS_DIR" "$CONFIGS_DIR"; do
+    if [[ -d "$d" ]]; then
+      dperm=$(stat -c "%a" "$d" 2>/dev/null || echo "unknown")
+      if [[ "$dperm" == "700" ]]; then
+        echo -e "  [\e[1;32mOK\e[0m]   $d permissions are 700"
+      else
+        echo -e "  [\e[1;33mWARN\e[0m] $d permissions are ${dperm} (recommended: 700)"
+      fi
+    fi
+  done
+
+  local dup_ips
+  dup_ips=$(parse_peers | awk -F'\t' '$4 != "" { print $4 }' | sort | uniq -d || true)
+  if [[ -z "$dup_ips" ]]; then
+    echo -e "  [\e[1;32mOK\e[0m]   No duplicate client AllowedIPs found"
+  else
+    echo -e "  [\e[1;31mFAIL\e[0m] Duplicate AllowedIPs detected: $dup_ips"
+    has_error=1
+  fi
+
+  echo ""
+  echo "::: Active Obfuscation Parameters (${IFACE}.conf) :::"
+  awk '
+    /^\[Interface\]/ { in_iface=1; next }
+    /^\[/ { in_iface=0 }
+    in_iface && /^(Jc|Jmin|Jmax|S1|S2|S3|S4|H1|H2|H3|H4|I1|I2|I3|I4|I5)[ \t]*=/ {
+      print "  " $0
+    }
+  ' "$CONF"
+
+  if awk '/^\[Interface\]/{in_i=1;next}/^\[/{in_i=0} in_i && /^H[1-4][ \t]*=.*-/' "$CONF" | grep -q .; then
+    echo -e "\n  [\e[1;33mWARN\e[0m] Range syntax (-) detected in H1-H4 (incompatible with UniFi Travel Router)"
+  fi
+
+  echo ""
+  if (( has_error == 0 )); then
+    echo "::: All core checks passed! :::"
+  else
+    echo "::: Issues detected above. Please review failed items. :::"
+    return 1
+  fi
+}
+
+cmd_connected() {
+  require_conf
+  local hr=1
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -b|--bytes|bytes)
+        hr=0
+        shift
+        ;;
+      -h|--help|help)
+        cat << 'CONN_HELP'
+::: List any connected clients to the server
+:::
+::: Usage: piawg <-c|clients> [-b|bytes]
+:::
+::: Commands:
+:::  [none]              List clients with human readable format
+:::  -b, bytes           List clients with raw bytes
+:::  -h, help            Show this usage dialog
+CONN_HELP
+        exit 0
+        ;;
+      *)
+        shift
+        ;;
+    esac
+  done
+
+  local peer_count=0
+  declare -A NAMES=()
+  while IFS=$'\t' read -r status name pub ip; do
+    peer_count=$((peer_count + 1))
+    if [[ "$status" == "enabled" && -n "$pub" ]]; then
+      NAMES["$pub"]="$name"
+    fi
+  done < <(parse_peers)
+
+  if (( peer_count == 0 )); then
+    echo "::: There are no clients to list"
+    exit 0
+  fi
+
+  local dump_out
+  if ! dump_out=$("$REAL_AWG" show "$IFACE" dump 2>/dev/null); then
+    err "Interface '${IFACE}' is not running."
+    exit 1
+  fi
+
+  echo "::: Connected Clients List :::"
+  {
+    printf "\e[4mName\e[0m\t\e[4mRemote\e[0m \e[4mIP\e[0m\t\e[4mVirtual\e[0m \e[4mIP\e[0m\t\e[4mBytes\e[0m \e[4mReceived\e[0m\t\e[4mBytes\e[0m \e[4mSent\e[0m\t\e[4mLast\e[0m \e[4mSeen\e[0m\n"
+    printf '%s\n' "$dump_out" | tail -n +2 | while IFS=$'\t' read -r pub psk endpoint allowed hs rx tx keepalive; do
+      [[ -z "$pub" ]] && continue
+      name="${NAMES[$pub]:-Unknown}"
+      vip="${allowed%%,*}"
+      vip="${vip%%/*}"
+      if [[ "$hs" == "0" ]]; then
+        hs_str="(not yet)"
+      else
+        hs_str=$(date -d "@$hs" "+%b %d %Y - %H:%M:%S")
+      fi
+      if (( hr == 1 )); then
+        rx_h=$(numfmt --to=iec-i --suffix=B "$rx" 2>/dev/null || echo "${rx}B")
+        tx_h=$(numfmt --to=iec-i --suffix=B "$tx" 2>/dev/null || echo "${tx}B")
+      else
+        rx_h="$rx"
+        tx_h="$tx"
+      fi
+      printf "%s\t%s\t%s\t%s\t%s\t%s\n" "$name" "$endpoint" "$vip" "$rx_h" "$tx_h" "$hs_str"
+    done | sort -t$'\t' -k3,3V
+  } | sed 's/\t/    \t/g' | column -t -s $'\t'
+
+  echo "::: Disabled clients :::"
+  parse_peers | awk -F'\t' '$1 == "disabled" { print $2 }'
+}
+
+print_qr() {
+  local conf_file="$1"
+  local encoding="${2:-ansiutf8}"
+  if ! command -v qrencode &>/dev/null; then
+    err "qrencode is not installed."
+    exit 1
+  fi
+  python3 -c '
+import os, re, select, shutil, signal, subprocess, sys, time
+
+conf_path, enc = sys.argv[1], sys.argv[2]
+with open(conf_path, "rb") as f:
+    qr = subprocess.run(["qrencode", "-t", enc], stdin=f, capture_output=True, text=True).stdout
+
+ansi_re = re.compile(r"\x1b\[[0-9;]*m")
+first_line = qr.splitlines()[0] if qr else ""
+req_cols = len(ansi_re.sub("", first_line))
+
+cols = shutil.get_terminal_size((80, 24)).columns
+sys.stdout.write(qr)
+sys.stdout.flush()
+
+if cols >= req_cols or not sys.stdin.isatty():
+    sys.exit(0)
+
+r_fd, w_fd = os.pipe()
+os.set_blocking(r_fd, False)
+os.set_blocking(w_fd, False)
+signal.signal(signal.SIGWINCH, lambda *_: None)
+signal.set_wakeup_fd(w_fd)
+
+try:
+    while True:
+        cols = shutil.get_terminal_size((80, 24)).columns
+        sys.stdout.write(f"\r\x1b[K[Width {cols}/{req_cols}] Drag terminal wider to auto-redraw, or press Enter to exit: ")
+        sys.stdout.flush()
+        readable, _, _ = select.select([sys.stdin, r_fd], [], [])
+        if sys.stdin in readable:
+            sys.stdin.readline()
+            print()
+            break
+        if r_fd in readable:
+            time.sleep(0.15)
+            try:
+                os.read(r_fd, 1024)
+            except BlockingIOError:
+                pass
+            cols = shutil.get_terminal_size((80, 24)).columns
+            sys.stdout.write("\x1b[2J\x1b[3J\x1b[H" + qr)
+            sys.stdout.flush()
+            if cols >= req_cols:
+                break
+except KeyboardInterrupt:
+    print()
+finally:
+    signal.set_wakeup_fd(-1)
+    os.close(r_fd)
+    os.close(w_fd)
+' "$conf_file" "$encoding"
+}
+
+find_next_ip() {
+  declare -A used=()
+  local status name pub ip octet
+  while IFS=$'\t' read -r status name pub ip; do
+    if [[ "$ip" == "${SUBNET}."* ]]; then
+      octet="${ip##*.}"
+      if [[ "$octet" =~ ^[0-9]+$ ]]; then
+        used["$octet"]=1
+      fi
+    fi
+  done < <(parse_peers)
+
+  local i
+  for (( i = 2; i <= 254; i++ )); do
+    if [[ -z "${used[$i]+x}" ]]; then
+      echo "$i"
+      return 0
+    fi
+  done
+  return 1
+}
+
+get_client_list() {
+  local filter="$1"
+  local status name pub ip
+  while IFS=$'\t' read -r status name pub ip; do
+    if [[ "$filter" == "all" || "$status" == "$filter" ]]; then
+      echo "$name"
+    fi
+  done < <(parse_peers | sort -t$'\t' -k4,4V)
+}
+
+resolve_index_or_name() {
+  local token="$1"
+  local filter="$2"
+  if [[ "$token" =~ ^[0-9]+$ ]]; then
+    local -a list=()
+    mapfile -t list < <(get_client_list "$filter")
+    if (( token >= 1 && token <= ${#list[@]} )); then
+      echo "${list[$((token-1))]}"
+      return 0
+    else
+      err "Index '${token}' out of range (1-${#list[@]})."
+      return 1
+    fi
+  fi
+  echo "$token"
+}
+
+prompt_select_clients() {
+  local -n _out_targets="$1"
+  local filter="$2"
+  local prompt_text="$3"
+  local -a candidates=()
+  _out_targets=()
+  mapfile -t candidates < <(get_client_list "$filter")
+
+  if [[ ${#candidates[@]} -eq 0 ]]; then
+    return 1
+  fi
+
+  local i
+  for i in "${!candidates[@]}"; do
+    echo "  $((i+1))) ${candidates[$i]}"
+  done
+
+  local line
+  read -rp "$prompt_text" line || true
+  if [[ -z "$line" ]]; then
+    return 2
+  fi
+  local token
+  for token in $line; do
+    if [[ "$token" =~ ^[0-9]+$ ]] && (( token >= 1 && token <= ${#candidates[@]} )); then
+      _out_targets+=("${candidates[$((token-1))]}")
+    else
+      _out_targets+=("$token")
+    fi
+  done
+  return 0
+}
+
+export_client_conf() {
+  local src_conf="$1"
+  local dev="$2"
+  if [[ -z "$EXPORT_DIR" ]]; then
+    return 0
+  fi
+  if [[ -L "$EXPORT_DIR" ]]; then
+    err "Refusing to export: '$EXPORT_DIR' is a symlink."
+    return 1
+  fi
+
+  if [[ -n "$EXPORT_USER" && $EUID -eq 0 ]] && id "$EXPORT_USER" &>/dev/null; then
+    # Drop privileges to EXPORT_USER before touching their directory (prevents symlink/TOCTOU attacks)
+    sudo -u "$EXPORT_USER" -- bash -c '
+      set -euo pipefail
+      umask 027
+      mkdir -p "$1"
+      chmod 750 "$1"
+      if [[ -L "$1/$2.conf" ]]; then
+        rm -f "$1/$2.conf"
+      fi
+      cat > "$1/$2.conf.tmp.$$"
+      chmod 640 "$1/$2.conf.tmp.$$"
+      mv -f "$1/$2.conf.tmp.$$" "$1/$2.conf"
+    ' _ "$EXPORT_DIR" "$dev" < "$src_conf"
+  else
+    mkdir -p "$EXPORT_DIR"
+    if [[ -L "$EXPORT_DIR/${dev}.conf" ]]; then
+      rm -f "$EXPORT_DIR/${dev}.conf"
+    fi
+    (umask 027 && cat "$src_conf" > "$EXPORT_DIR/${dev}.conf.tmp.$$")
+    chmod 640 "$EXPORT_DIR/${dev}.conf.tmp.$$"
+    mv -f "$EXPORT_DIR/${dev}.conf.tmp.$$" "$EXPORT_DIR/${dev}.conf"
+  fi
+  echo "::: Exported copy to: $EXPORT_DIR/${dev}.conf"
+}
+
+remove_exported_conf() {
+  local dev="$1"
+  if [[ -z "$EXPORT_DIR" || -L "$EXPORT_DIR" ]]; then
+    return 0
+  fi
+  if [[ -n "$EXPORT_USER" && $EUID -eq 0 ]] && id "$EXPORT_USER" &>/dev/null; then
+    sudo -u "$EXPORT_USER" -- rm -f "$EXPORT_DIR/${dev}.conf"
+  else
+    rm -f "$EXPORT_DIR/${dev}.conf"
+  fi
+}
+
+cmd_add() {
+  require_conf
+  require_setup_vars
+  local dev=""
+  local auto_qr=""
+  local use_psk="$USE_PSK"
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -n|--name)
+        if [[ $# -lt 2 || -z "${2:-}" ]]; then
+          err "Missing value for '$1'."
+          exit 1
+        fi
+        dev="$2"
+        shift 2
+        ;;
+      --name=*)
+        dev="${1#--name=}"
+        if [[ -z "$dev" ]]; then
+          err "Missing value for '--name='."
+          exit 1
+        fi
+        shift
+        ;;
+      --no-psk)
+        use_psk=0
+        shift
+        ;;
+      --psk)
+        use_psk=1
+        shift
+        ;;
+      -y|--yes)
+        auto_qr="n"
+        shift
+        ;;
+      -h|--help)
+        cat << 'ADD_HELP'
+::: Create a client conf profile
+:::
+::: Usage: piawg -a [client_name] [options]
+:::
+::: Options:
+:::  -n, --name <name>     Client name
+:::      --psk             Generate a PresharedKey (default from setupVars.conf)
+:::      --no-psk          Skip PresharedKey generation for this client
+:::  -y, --yes             Non-interactive (skip QR prompt)
+:::  -h, --help            Show this help dialog
+ADD_HELP
+        exit 0
+        ;;
+      -*)
+        err "Unexpected option '$1'."
+        exit 1
+        ;;
+      *)
+        if [[ -z "$dev" ]]; then
+          dev="$1"
+        else
+          err "Unexpected argument '$1'."
+          exit 1
+        fi
+        shift
+        ;;
+    esac
+  done
+
+  if [[ -z "$dev" ]]; then
+    read -rp "Enter a Name for the Client: " dev
+  fi
+  validate_client_name "$dev" || exit 1
+
+  acquire_lock
+
+  if [[ -n "$(resolve_client_conf "$dev")" ]] || [[ -n "$(client_status "$dev")" ]]; then
+    err "A client with the name '${dev}' already exists."
+    exit 1
+  fi
+
+  local srv_pub_file
+  srv_pub_file=$(resolve_server_pub)
+  if [[ -z "$srv_pub_file" ]]; then
+    err "Server public key not found in '$KEYS_DIR/server_pub' or '$DIR/server_public.key'."
+    exit 1
+  fi
+
+  if [[ ! "$SUBNET" =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]]; then
+    err "Invalid PIAWG_SUBNET '${SUBNET}'. Expected 3-octet IPv4 prefix (e.g. 10.8.1)."
+    exit 1
+  fi
+
+  local next_ip
+  if ! next_ip=$(find_next_ip); then
+    err "Subnet ${SUBNET}.0/24 IP pool is full."
+    exit 1
+  fi
+
+  ensure_dirs
+
+  local server_mtu listen_port endpoint dns_line obfs_params
+  server_mtu=$(get_server_mtu)
+  listen_port=$(get_server_listen_port)
+  if [[ "$HOST" == *:* ]]; then
+    endpoint="[${HOST}]:${listen_port}"
+  else
+    endpoint="${HOST}:${listen_port}"
+  fi
+  dns_line="$DNS1"
+  if [[ -n "$DNS2" ]]; then
+    dns_line="${DNS1}, ${DNS2}"
+  fi
+
+  obfs_params=$(awk '
+    /^\[Interface\]/ { in_iface=1; next }
+    /^\[/ { in_iface=0 }
+    in_iface && /^(Jc|Jmin|Jmax|S1|S2|S3|S4|H1|H2|H3|H4|I1|I2|I3|I4|I5)[ \t]*=/ {
+      print $0
+    }
+  ' "$CONF")
+
+  local priv_key pub_key srv_pub psk_key=""
+  priv_key=$("$REAL_AWG" genkey)
+  pub_key=$(printf '%s\n' "$priv_key" | "$REAL_AWG" pubkey)
+  srv_pub=$(cat "$srv_pub_file")
+
+  if [[ -z "$priv_key" || -z "$pub_key" || -z "$srv_pub" ]]; then
+    err "Failed to generate or read AmneziaWG keys."
+    exit 1
+  fi
+
+  if [[ "$use_psk" == "1" ]]; then
+    psk_key=$("$REAL_AWG" genpsk)
+    if [[ -z "$psk_key" ]]; then
+      err "Failed to generate PresharedKey."
+      exit 1
+    fi
+  fi
+
+  local client_conf="$CONFIGS_DIR/${dev}.conf"
+  (
+    umask 077
+    printf '%s\n' "$priv_key" > "$KEYS_DIR/${dev}_priv"
+    printf '%s\n' "$pub_key" > "$KEYS_DIR/${dev}_pub"
+    if [[ -n "$psk_key" ]]; then
+      printf '%s\n' "$psk_key" > "$KEYS_DIR/${dev}_psk"
+    fi
+    {
+      echo "[Interface]"
+      echo "PrivateKey = ${priv_key}"
+      echo "Address = ${SUBNET}.${next_ip}/32"
+      echo "DNS = ${dns_line}"
+      echo "MTU = ${server_mtu}"
+      if [[ -n "$obfs_params" ]]; then
+        printf '%s\n' "$obfs_params"
+      fi
+      echo ""
+      echo "[Peer]"
+      echo "PublicKey = ${srv_pub}"
+      if [[ -n "$psk_key" ]]; then
+        echo "PresharedKey = ${psk_key}"
+      fi
+      echo "Endpoint = ${endpoint}"
+      echo "AllowedIPs = ${CLIENT_ALLOWED_IPS}"
+      echo "PersistentKeepalive = ${KEEPALIVE}"
+    } > "$client_conf"
+  )
+  chmod 600 "$KEYS_DIR/${dev}_priv" "$KEYS_DIR/${dev}_pub" "$client_conf"
+  if [[ -n "$psk_key" ]]; then
+    chmod 600 "$KEYS_DIR/${dev}_psk"
+  fi
+
+  local tmp_file
+  tmp_file=$(mktemp "${DIR}/.${IFACE}.conf.XXXXXX")
+  trap 'rm -f "${tmp_file:-}"' RETURN
+  cat "$CONF" > "$tmp_file"
+  {
+    echo ""
+    echo "### begin ${dev} ###"
+    echo "[Peer]"
+    echo "PublicKey = ${pub_key}"
+    if [[ -n "$psk_key" ]]; then
+      echo "PresharedKey = ${psk_key}"
+    fi
+    echo "AllowedIPs = ${SUBNET}.${next_ip}/32"
+    echo "### end ${dev} ###"
+  } >> "$tmp_file"
+  atomic_replace_conf "$tmp_file"
+  trap - RETURN
+
+  echo "::: Updated server config"
+  sync_awg
+  echo "::: Client '${dev}' created (IP: ${SUBNET}.${next_ip}, MTU: ${server_mtu}, PSK: $([[ -n "$psk_key" ]] && echo "enabled" || echo "disabled"))."
+  echo "::: Config file: $client_conf"
+  export_client_conf "$client_conf" "$dev"
+
+  if [[ "$auto_qr" != "n" ]]; then
+    local show_qr
+    read -rp "Display QR code now? [Y/n]: " show_qr
+    if [[ ! "$show_qr" =~ ^[Nn]$ ]]; then
+      print_qr "$client_conf"
+    fi
+  fi
+}
+
+cmd_qr() {
+  require_conf
+  local -a targets=()
+  local encoding="ansiutf8"
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -a256|--ansi256)
+        encoding="ansi256"
+        shift
+        ;;
+      -h|--help)
+        echo "::: Usage: piawg -qr [-a256|--ansi256] [client_or_index ...]"
+        exit 0
+        ;;
+      -*)
+        err "Unexpected option '$1'."
+        exit 1
+        ;;
+      *)
+        targets+=("$1")
+        shift
+        ;;
+    esac
+  done
+
+  if [[ ${#targets[@]} -eq 0 ]]; then
+    echo "::: Available client profiles :::"
+    local rc=0
+    prompt_select_clients targets "all" "Enter index/name of the client(s) to show: " || rc=$?
+    if (( rc == 1 )); then
+      echo "::: No client profiles found."
+      exit 1
+    elif (( rc == 2 || ${#targets[@]} == 0 )); then
+      err "You cannot leave this blank."
+      exit 1
+    fi
+  fi
+
+  local token dev conf_file
+  for token in "${targets[@]}"; do
+    dev=$(resolve_index_or_name "$token" "all") || exit 1
+    validate_client_name "$dev" || exit 1
+    conf_file=$(resolve_client_conf "$dev")
+    if [[ -z "$conf_file" ]]; then
+      err "Client config for '${dev}' not found in '$CONFIGS_DIR' or '$DIR'."
+      exit 1
+    fi
+    echo "::: Showing QR code for ${dev} :::"
+    print_qr "$conf_file" "$encoding"
+  done
+}
+
+cmd_show() {
+  require_conf
+  local -a targets=()
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -h|--help)
+        echo "::: Usage: piawg -s [client_or_index ...]"
+        exit 0
+        ;;
+      -*)
+        err "Unexpected option '$1'."
+        exit 1
+        ;;
+      *)
+        targets+=("$1")
+        shift
+        ;;
+    esac
+  done
+
+  if [[ ${#targets[@]} -eq 0 ]]; then
+    echo "::: Available client profiles :::"
+    local rc=0
+    prompt_select_clients targets "all" "Enter index/name of the client(s) to show: " || rc=$?
+    if (( rc == 1 )); then
+      echo "::: No client profiles found."
+      exit 1
+    elif (( rc == 2 || ${#targets[@]} == 0 )); then
+      err "You cannot leave this blank."
+      exit 1
+    fi
+  fi
+
+  local token dev conf_file
+  for token in "${targets[@]}"; do
+    dev=$(resolve_index_or_name "$token" "all") || exit 1
+    validate_client_name "$dev" || exit 1
+    conf_file=$(resolve_client_conf "$dev")
+    if [[ -z "$conf_file" ]]; then
+      err "Client config for '${dev}' not found in '$CONFIGS_DIR' or '$DIR'."
+      exit 1
+    fi
+    echo "::: Config for ${dev} (${conf_file}) :::"
+    cat "$conf_file"
+  done
+}
+
+cmd_backup() {
+  require_conf
+  if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
+    echo "::: Usage: piawg -bk"
+    echo "::: Backups are saved to PIAWG_BACKUP_DIR (setupVars.conf) or ~/piawgbackup/."
+    exit 0
+  elif [[ $# -gt 0 && -n "${1:-}" ]]; then
+    err "Custom backup path on CLI is disabled for safety. Configure PIAWG_BACKUP_DIR in $PIAWG_SETUP_VARS instead."
+    exit 1
+  fi
+
+  local sudo_home=""
+  if [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]] && id "$SUDO_USER" &>/dev/null; then
+    sudo_home=$(getent passwd "$SUDO_USER" | cut -d: -f6)
+  fi
+
+  local target_dir="$BACKUP_DIR"
+  if [[ -z "$target_dir" ]]; then
+    if (( _IS_DOCKER == 1 )); then
+      target_dir="${DIR}/backups"
+    elif [[ -n "$sudo_home" ]]; then
+      target_dir="${sudo_home}/piawgbackup"
+    else
+      target_dir="${HOME}/piawgbackup"
+    fi
+  fi
+
+  if [[ -L "$target_dir" ]]; then
+    err "Refusing to backup: '$target_dir' is a symlink."
+    exit 1
+  fi
+
+  local base_dir_name
+  base_dir_name="$(basename "$DIR")"
+  local -a tar_excludes=(
+    "--exclude=${base_dir_name}/backups"
+    "--exclude=${base_dir_name}/.piawg.lock"
+  )
+  if [[ "$target_dir" == "${DIR}/"* ]]; then
+    tar_excludes+=("--exclude=${base_dir_name}/${target_dir#"${DIR}/"}")
+  fi
+
+  local ts archive
+  ts=$(date +%Y%m%d-%H%M%S)
+  archive="${target_dir}/piawg-backup-${ts}.tgz"
+
+  if [[ $EUID -eq 0 && -n "$sudo_home" && "$target_dir" == "${sudo_home}/"* ]]; then
+    # Stream tar archive as root, write destination file under SUDO_USER's own privileges
+    tar "${tar_excludes[@]}" -czf - -C "$(dirname "$DIR")" "$base_dir_name" | \
+      sudo -u "$SUDO_USER" -- bash -c '
+        set -euo pipefail
+        umask 077
+        mkdir -p "$1"
+        rm -f "$2"
+        cat > "$2"
+        chmod 600 "$2"
+      ' _ "$target_dir" "$archive"
+  else
+    mkdir -p "$target_dir"
+    [[ "$target_dir" == "${DIR}/"* ]] && chmod 700 "$target_dir" 2>/dev/null || true
+    rm -f "$archive"
+    (
+      umask 077
+      tar "${tar_excludes[@]}" -czf "$archive" -C "$(dirname "$DIR")" "$base_dir_name"
+    )
+    chmod 600 "$archive"
+  fi
+  echo "::: Backup created: $archive"
+}
+
+cmd_sync_obfs() {
+  require_conf
+  local dry_run=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --dry-run) dry_run=1; shift ;;
+      -h|--help)
+        echo "::: Usage: piawg -obfs [--dry-run]"
+        echo "::: Syncs active obfuscation params (Jc..I5) and MTU from ${IFACE}.conf to all client .conf files."
+        exit 0
+        ;;
+      *)
+        err "Unknown option '$1' for -obfs."
+        exit 1
+        ;;
+    esac
+  done
+
+  (( dry_run == 0 )) && acquire_lock
+
+  local server_mtu obfs_params
+  server_mtu=$(get_server_mtu)
+  obfs_params=$(awk '
+    /^\[Interface\]/ { in_iface=1; next }
+    /^\[/ { in_iface=0 }
+    in_iface && /^(Jc|Jmin|Jmax|S1|S2|S3|S4|H1|H2|H3|H4|I1|I2|I3|I4|I5)[ \t]*=/ {
+      print $0
+    }
+  ' "$CONF")
+
+  local updated=0
+  local status name pub ip conf_file tmp_file
+  while IFS=$'\t' read -r status name pub ip; do
+    conf_file=$(resolve_client_conf "$name")
+    if [[ -z "$conf_file" ]]; then
+      echo "::: [SKIP] ${name}: config file not found"
+      continue
+    fi
+    if (( dry_run == 1 )); then
+      echo "::: [dry-run] Would sync MTU=${server_mtu} & obfuscation params -> ${conf_file}"
+      updated=$((updated + 1))
+      continue
+    fi
+
+    tmp_file=$(mktemp "$(dirname "$conf_file")/.${name}.conf.XXXXXX")
+    OBFS_PARAMS="$obfs_params" awk -v mtu="$server_mtu" '
+      BEGIN { in_iface=0; inserted=0; obfs=ENVIRON["OBFS_PARAMS"] }
+      function emit_params() {
+        if (!inserted) {
+          print "MTU = " mtu
+          if (obfs != "") print obfs
+          inserted=1
+        }
+      }
+      /^\[Interface\]/ { in_iface=1; print; next }
+      /^\[/ {
+        if (in_iface) { emit_params(); in_iface=0 }
+        print; next
+      }
+      in_iface && /^(MTU|Jc|Jmin|Jmax|S1|S2|S3|S4|H1|H2|H3|H4|I1|I2|I3|I4|I5)[ \t]*=/ {
+        next
+      }
+      in_iface && /^[ \t]*$/ {
+        emit_params()
+        print; next
+      }
+      { print }
+      END {
+        if (in_iface) emit_params()
+      }
+    ' "$conf_file" > "$tmp_file"
+    chmod 600 "$tmp_file"
+    touch -r "$conf_file" "$tmp_file"
+    mv "$tmp_file" "$conf_file"
+    export_client_conf "$conf_file" "$name" >/dev/null
+    echo "::: Synced ${name} (${conf_file})"
+    updated=$((updated + 1))
+  done < <(parse_peers)
+
+  if (( dry_run == 1 )); then
+    echo "::: Dry-run complete: ${updated} client config(s) would be updated."
+  else
+    echo "::: Synced obfuscation params & MTU (${server_mtu}) to ${updated} client config(s)."
+  fi
+}
+
+cmd_list() {
+  require_conf
+  if [[ -z "$(parse_peers)" ]]; then
+    echo "::: There are no clients to list"
+    exit 0
+  fi
+  echo "::: Clients Summary :::"
+  {
+    printf "\e[4mClient\e[0m\t\e[4mPublic\e[0m \e[4mkey\e[0m\t\e[4mCreation\e[0m \e[4mdate\e[0m\n"
+    parse_peers | awk -F'\t' '$1 == "enabled" { print $4 "\t" $2 "\t" $3 }' | sort -t$'\t' -k1,1V | while IFS=$'\t' read -r ip name pub; do
+      conf_file=$(resolve_client_conf "$name")
+      if [[ -n "$conf_file" ]]; then
+        created=$(date -r "$conf_file" "+%d %b %Y, %H:%M, %Z")
+      else
+        created="Unknown"
+      fi
+      printf "%s\t%s\t%s\n" "$name" "$pub" "$created"
+    done
+  } | sed 's/\t/    \t/g' | column -t -s $'\t'
+
+  echo "::: Disabled clients :::"
+  parse_peers | awk -F'\t' '$1 == "disabled" { print $2 }'
+}
+
+cmd_off() {
+  require_conf
+  local -a targets=()
+  local assume_yes=0
+  local show_disabled_only=0
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -y|--yes) assume_yes=1; shift ;;
+      -v) show_disabled_only=1; shift ;;
+      -h|--help)
+        echo "::: Usage: piawg -off [-y|--yes] [-v] [client_or_index ...]"
+        exit 0
+        ;;
+      -*)
+        err "Unexpected option '$1'."
+        exit 1
+        ;;
+      *)
+        targets+=("$1")
+        shift
+        ;;
+    esac
+  done
+
+  if (( show_disabled_only == 1 )); then
+    parse_peers | awk -F'\t' '$1 == "disabled" { print $2 }'
+    exit 0
+  fi
+
+  if [[ ${#targets[@]} -eq 0 ]]; then
+    echo "::: Enabled clients :::"
+    local rc=0
+    prompt_select_clients targets "enabled" "Please enter the index/name of the client(s) to disable: " || rc=$?
+    if (( rc == 1 )); then
+      echo "::: No enabled clients found."
+      exit 0
+    elif (( rc == 2 || ${#targets[@]} == 0 )); then
+      err "You cannot leave this blank."
+      exit 1
+    fi
+  fi
+
+  # Snapshot target names before mutating $CONF so numeric indices never shift mid-loop
+  acquire_lock
+  local -a resolved_devs=()
+  local token dev
+  for token in "${targets[@]}"; do
+    dev=$(resolve_index_or_name "$token" "enabled") || exit 1
+    validate_client_name "$dev" || exit 1
+    resolved_devs+=("$dev")
+  done
+
+  local changed=0 st confirm
+  for dev in "${resolved_devs[@]}"; do
+    st=$(client_status "$dev")
+    if [[ "$st" == "disabled" ]]; then
+      echo "::: Client '${dev}' is already disabled."
+      continue
+    elif [[ "$st" != "enabled" ]]; then
+      err "Client '${dev}' not found."
+      exit 1
+    fi
+
+    if (( assume_yes == 0 )); then
+      read -rp "Confirm you want to disable ${dev}? [Y/n] " confirm
+      if [[ "$confirm" =~ ^[Nn]$ ]]; then
+        echo "::: Skipped ${dev}."
+        continue
+      fi
+    fi
+
+    modify_peer_block "disable" "$dev"
+    echo "::: Updated server config"
+    echo "::: Successfully disabled ${dev}"
+    changed=$((changed + 1))
+  done
+
+  if (( changed > 0 )); then
+    sync_awg
+  fi
+}
+
+cmd_on() {
+  require_conf
+  local -a targets=()
+  local assume_yes=0
+  local show_disabled_only=0
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -y|--yes) assume_yes=1; shift ;;
+      -v) show_disabled_only=1; shift ;;
+      -h|--help)
+        echo "::: Usage: piawg -on [-y|--yes] [-v] [client_or_index ...]"
+        exit 0
+        ;;
+      -*)
+        err "Unexpected option '$1'."
+        exit 1
+        ;;
+      *)
+        targets+=("$1")
+        shift
+        ;;
+    esac
+  done
+
+  if (( show_disabled_only == 1 )); then
+    parse_peers | awk -F'\t' '$1 == "disabled" { print $2 }'
+    exit 0
+  fi
+
+  if [[ ${#targets[@]} -eq 0 ]]; then
+    echo "::: Disabled clients :::"
+    local rc=0
+    prompt_select_clients targets "disabled" "Please enter the index/name of the client(s) to enable: " || rc=$?
+    if (( rc == 1 )); then
+      echo "::: No disabled clients found."
+      exit 0
+    elif (( rc == 2 || ${#targets[@]} == 0 )); then
+      err "You cannot leave this blank."
+      exit 1
+    fi
+  fi
+
+  # Snapshot target names before mutating $CONF so numeric indices never shift mid-loop
+  acquire_lock
+  local -a resolved_devs=()
+  local token dev
+  for token in "${targets[@]}"; do
+    dev=$(resolve_index_or_name "$token" "disabled") || exit 1
+    validate_client_name "$dev" || exit 1
+    resolved_devs+=("$dev")
+  done
+
+  local changed=0 st confirm
+  for dev in "${resolved_devs[@]}"; do
+    st=$(client_status "$dev")
+    if [[ "$st" == "enabled" ]]; then
+      echo "::: Client '${dev}' is already enabled."
+      continue
+    elif [[ "$st" != "disabled" ]]; then
+      err "Client '${dev}' not found."
+      exit 1
+    fi
+
+    if (( assume_yes == 0 )); then
+      read -rp "Confirm you want to enable ${dev}? [Y/n] " confirm
+      if [[ "$confirm" =~ ^[Nn]$ ]]; then
+        echo "::: Skipped ${dev}."
+        continue
+      fi
+    fi
+
+    modify_peer_block "enable" "$dev"
+    echo "::: Updated server config"
+    echo "::: Successfully enabled ${dev}"
+    changed=$((changed + 1))
+  done
+
+  if (( changed > 0 )); then
+    sync_awg
+  fi
+}
+
+cmd_remove() {
+  require_conf
+  local -a targets=()
+  local assume_yes=0
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -y|--yes) assume_yes=1; shift ;;
+      -h|--help)
+        echo "::: Usage: piawg -r [-y|--yes] [client_or_index ...]"
+        exit 0
+        ;;
+      -*)
+        err "Unexpected option '$1'."
+        exit 1
+        ;;
+      *)
+        targets+=("$1")
+        shift
+        ;;
+    esac
+  done
+
+  if [[ ${#targets[@]} -eq 0 ]]; then
+    echo "::: Available clients :::"
+    local rc=0
+    prompt_select_clients targets "all" "Please enter the index/name of the client(s) to remove: " || rc=$?
+    if (( rc == 1 )); then
+      echo "::: No clients found."
+      exit 0
+    elif (( rc == 2 || ${#targets[@]} == 0 )); then
+      err "You cannot leave this blank."
+      exit 1
+    fi
+  fi
+
+  # Snapshot target names before mutating $CONF so numeric indices never shift mid-loop
+  acquire_lock
+  local -a resolved_devs=()
+  local token dev
+  for token in "${targets[@]}"; do
+    dev=$(resolve_index_or_name "$token" "all") || exit 1
+    validate_client_name "$dev" || exit 1
+    resolved_devs+=("$dev")
+  done
+
+  local deleted=0 st confirm
+  for dev in "${resolved_devs[@]}"; do
+    st=$(client_status "$dev")
+    if [[ -z "$st" ]]; then
+      err "Client '${dev}' not found."
+      exit 1
+    fi
+
+    if (( assume_yes == 0 )); then
+      read -rp "Do you really want to delete ${dev}? [y/N] " confirm
+      if [[ ! "$confirm" =~ ^[Yy]$ ]]; then
+        echo "::: Skipped ${dev}."
+        continue
+      fi
+    fi
+
+    modify_peer_block "remove" "$dev"
+    rm -f \
+      "$CONFIGS_DIR/${dev}.conf" \
+      "$DIR/${dev}.conf" \
+      "$KEYS_DIR/${dev}_priv" \
+      "$KEYS_DIR/${dev}_pub" \
+      "$KEYS_DIR/${dev}_psk" \
+      "$DIR/${dev}_private.key" \
+      "$DIR/${dev}_public.key"
+    remove_exported_conf "$dev"
+    echo "::: Updated server config"
+    echo "::: Client config and keys for ${dev} removed"
+    echo "::: Successfully deleted ${dev}"
+    deleted=$((deleted + 1))
+  done
+
+  if (( deleted > 0 )); then
+    sync_awg
+  fi
+}
+
+case "${1:-}" in
+  -c|--clients|clients)
+    [[ $EUID -ne 0 && "${PIAWG_NO_SUDO:-0}" != "1" ]] && exec sudo "$0" "$@"
+    shift
+    cmd_connected "$@"
+    ;;
+  -a|--add|add)
+    [[ $EUID -ne 0 && "${PIAWG_NO_SUDO:-0}" != "1" ]] && exec sudo "$0" "$@"
+    shift
+    cmd_add "$@"
+    ;;
+  -d|--debug|debug)
+    [[ $EUID -ne 0 && "${PIAWG_NO_SUDO:-0}" != "1" ]] && exec sudo "$0" "$@"
+    cmd_debug
+    ;;
+  -qr|--qrcode|qrcode)
+    [[ $EUID -ne 0 && "${PIAWG_NO_SUDO:-0}" != "1" ]] && exec sudo "$0" "$@"
+    shift
+    cmd_qr "$@"
+    ;;
+  -s|--show|show)
+    [[ $EUID -ne 0 && "${PIAWG_NO_SUDO:-0}" != "1" ]] && exec sudo "$0" "$@"
+    shift
+    cmd_show "$@"
+    ;;
+  -l|--list|list)
+    [[ $EUID -ne 0 && "${PIAWG_NO_SUDO:-0}" != "1" ]] && exec sudo "$0" "$@"
+    cmd_list
+    ;;
+  -off|--off|off)
+    [[ $EUID -ne 0 && "${PIAWG_NO_SUDO:-0}" != "1" ]] && exec sudo "$0" "$@"
+    shift
+    cmd_off "$@"
+    ;;
+  -on|--on|on)
+    [[ $EUID -ne 0 && "${PIAWG_NO_SUDO:-0}" != "1" ]] && exec sudo "$0" "$@"
+    shift
+    cmd_on "$@"
+    ;;
+  -r|--remove|remove)
+    [[ $EUID -ne 0 && "${PIAWG_NO_SUDO:-0}" != "1" ]] && exec sudo "$0" "$@"
+    shift
+    cmd_remove "$@"
+    ;;
+  -bk|--backup|backup)
+    [[ $EUID -ne 0 && "${PIAWG_NO_SUDO:-0}" != "1" ]] && exec sudo "$0" "$@"
+    shift
+    cmd_backup "${1:-}"
+    ;;
+  -obfs|--obfs|obfs)
+    [[ $EUID -ne 0 && "${PIAWG_NO_SUDO:-0}" != "1" ]] && exec sudo "$0" "$@"
+    shift
+    cmd_sync_obfs "$@"
+    ;;
+  -h|--help|help|"")
+    cmd_help
+    ;;
+  *)
+    cmd_help
+    exit 1
+    ;;
+esac

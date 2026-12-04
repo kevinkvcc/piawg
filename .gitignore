@@ -1,0 +1,29 @@
+# Secrets & live configs (never commit real keys, runtime volume, or client configs)
+data/
+.piawg.lock
+*.key
+*_private.key
+*_public.key
+*_priv
+*_pub
+*_psk
+*.conf
+!*.conf.example
+
+# Local environment / overrides
+.env
+.env.*
+!.env.example
+
+# Backups & archives
+*.tar.gz
+*.tgz
+*.zip
+*.bak
+*.tmp
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+*~
+*.swp

@@ -1,0 +1,398 @@
+#!/bin/bash
+set -euo pipefail
+
+# PiAWG Docker Entrypoint
+# - Auto-initializes keys, obfuscation params, awg0.conf, and setupVars.conf on first boot
+# - Preserves server keys, obfuscation params (H1-H4), and [Peer] blocks across restarts
+# - Syncs explicitly provided runtime environment variables (.env) on container restart
+# - Auto-falls back to iptables-legacy on hosts lacking nf_tables kernel support (e.g. Synology DSM)
+
+HAS_ENV_HOST="${PIAWG_HOST+1}"
+HAS_ENV_PORT="${PIAWG_PORT+1}"
+HAS_ENV_DNS1="${PIAWG_DNS1+1}"
+HAS_ENV_DNS2="${PIAWG_DNS2+1}"
+HAS_ENV_MTU="${PIAWG_MTU+1}"
+HAS_ENV_ALLOWED_IPS="${PIAWG_ALLOWED_IPS+1}"
+HAS_ENV_KEEPALIVE="${PIAWG_KEEPALIVE+1}"
+HAS_ENV_USE_PSK="${PIAWG_USE_PSK+1}"
+HAS_ENV_LAN_BYPASS="${PIAWG_LAN_BYPASS+1}"
+
+DIR="${PIAWG_DIR:-/etc/amnezia/amneziawg}"
+IFACE="${PIAWG_IFACE:-awg0}"
+CONF="${DIR}/${IFACE}.conf"
+KEYS_DIR="${DIR}/keys"
+CONFIGS_DIR="${DIR}/configs"
+BACKUP_DIR="${PIAWG_BACKUP_DIR:-${DIR}/backups}"
+SETUP_VARS="${DIR}/setupVars.conf"
+REAL_AWG="${REAL_AWG:-/usr/bin/awg}"
+AWG_QUICK="${AWG_QUICK:-/usr/bin/awg-quick}"
+
+log() {
+  echo "[piawg-docker] $*"
+}
+
+normalize_subnet() {
+  local s="${1:-10.8.1}"
+  s="${s//[[:space:]]/}"
+  s="${s%%/*}"
+  s="${s%.}"
+  if [[ "$s" =~ ^([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3})\.[0-9]{1,3}$ ]]; then
+    s="${BASH_REMATCH[1]}"
+  fi
+  printf '%s\n' "$s"
+}
+
+normalize_host() {
+  local h="${1:-}"
+  h="${h//[[:space:]]/}"
+  h="${h#http://}"
+  h="${h#https://}"
+  h="${h%%/*}"
+  if [[ "$h" =~ ^\[([^\]]+)\](:[0-9]+)?$ ]]; then
+    h="${BASH_REMATCH[1]}"
+  elif [[ "$h" != *:*:* && "$h" =~ ^([^:]+):[0-9]+$ ]]; then
+    h="${BASH_REMATCH[1]}"
+  fi
+  printf '%s\n' "$h"
+}
+
+is_valid_ipv4_cidr() {
+  local cidr="$1"
+  [[ "$cidr" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}(/[0-9]{1,2})?$ ]] || return 1
+  local ip="${cidr%%/*}" mask="${cidr#*/}"
+  if [[ "$cidr" == */* ]] && (( 10#$mask > 32 )); then
+    return 1
+  fi
+  local o1 o2 o3 o4
+  IFS='.' read -r o1 o2 o3 o4 <<< "$ip"
+  (( 10#$o1 <= 255 && 10#$o2 <= 255 && 10#$o3 <= 255 && 10#$o4 <= 255 ))
+}
+
+HOST="$(normalize_host "${PIAWG_HOST:-}")"
+PORT="${PIAWG_PORT:-443}"
+DNS1="${PIAWG_DNS1:-1.1.1.1}"
+DNS2="${PIAWG_DNS2:-}"
+SUBNET="$(normalize_subnet "${PIAWG_SUBNET:-10.8.1}")"
+MTU="${PIAWG_MTU:-1350}"
+ALLOWED_IPS="${PIAWG_ALLOWED_IPS:-0.0.0.0/0}"
+KEEPALIVE="${PIAWG_KEEPALIVE:-25}"
+USE_PSK="${PIAWG_USE_PSK:-1}"
+LAN_BYPASS="${PIAWG_LAN_BYPASS:-}"
+
+if [[ ! "$SUBNET" =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]]; then
+  log "ERROR: Invalid PIAWG_SUBNET '${PIAWG_SUBNET:-}'. Use a 3-octet IPv4 prefix (e.g. 10.8.1) or /24 CIDR (e.g. 10.8.1.0/24)."
+  exit 1
+fi
+if [[ ! "$PORT" =~ ^[0-9]+$ ]] || (( 10#$PORT < 1 || 10#$PORT > 65535 )); then
+  log "ERROR: Invalid PIAWG_PORT '${PORT}'. Must be an integer between 1 and 65535."
+  exit 1
+fi
+if [[ ! "$MTU" =~ ^[0-9]+$ ]] || (( 10#$MTU < 576 || 10#$MTU > 9000 )); then
+  log "ERROR: Invalid PIAWG_MTU '${MTU}'. Must be an integer between 576 and 9000."
+  exit 1
+fi
+
+build_nat_rules() {
+  local sub="$1" egress_dev="$2" bypass_list="$3"
+  local up down cidr
+  up="iptables -I FORWARD -m state --state RELATED,ESTABLISHED -j ACCEPT; iptables -I FORWARD -i %i -j ACCEPT"
+  down="iptables -D FORWARD -m state --state RELATED,ESTABLISHED -j ACCEPT; iptables -D FORWARD -i %i -j ACCEPT"
+
+  if [[ -n "$bypass_list" ]]; then
+    local -a cidrs=()
+    IFS=',' read -ra cidrs <<< "$bypass_list"
+    for cidr in "${cidrs[@]}"; do
+      cidr="${cidr//[[:space:]]/}"
+      [[ -z "$cidr" ]] && continue
+      if ! is_valid_ipv4_cidr "$cidr"; then
+        log "WARNING: Skipping invalid CIDR '${cidr}' in PIAWG_LAN_BYPASS"
+        continue
+      fi
+      up="${up}; iptables -t nat -I POSTROUTING -s ${sub}.0/24 -d ${cidr} -j RETURN"
+      down="${down}; iptables -t nat -D POSTROUTING -s ${sub}.0/24 -d ${cidr} -j RETURN"
+    done
+  fi
+
+  up="${up}; iptables -t nat -A POSTROUTING -o ${egress_dev} -j MASQUERADE"
+  down="${down}; iptables -t nat -D POSTROUTING -o ${egress_dev} -j MASQUERADE"
+  POST_UP_RULE="$up"
+  POST_DOWN_RULE="$down"
+}
+
+generate_obfs_params() {
+  python3 - << 'PY'
+import secrets
+
+# Generate 4 distinct 32-bit unsigned integers > 4 (avoiding WireGuard reserved header types 1-4)
+# Single integer format ensures compatibility with UniFi Travel Router and all AmneziaWG clients.
+h_vals = set()
+while len(h_vals) < 4:
+    h_vals.add(secrets.randbelow(2147483640 - 100000) + 100000)
+h1, h2, h3, h4 = sorted(h_vals)
+
+jc = secrets.randbelow(4) + 4      # 4..7
+jmin = 50
+jmax = 1000
+s1 = secrets.randbelow(100) + 20   # 20..119
+s2 = secrets.randbelow(100) + 20
+while s1 + 56 == s2:
+    s2 = secrets.randbelow(100) + 20
+s3 = 16
+s4 = 24
+
+print(f"Jc = {jc}")
+print(f"Jmin = {jmin}")
+print(f"Jmax = {jmax}")
+print(f"S1 = {s1}")
+print(f"S2 = {s2}")
+print(f"S3 = {s3}")
+print(f"S4 = {s4}")
+print(f"H1 = {h1}")
+print(f"H2 = {h2}")
+print(f"H3 = {h3}")
+print(f"H4 = {h4}")
+print("I1 = <b 0xc00000000108><r 8><b 0x00004100><r 256>")
+PY
+}
+
+upsert_setup_var() {
+  local file="$1" key="$2" val="$3"
+  local tmp_sv
+  tmp_sv=$(mktemp "${DIR}/.setupVars.XXXXXX")
+  KEY="$key" VAL="$val" awk '
+    BEGIN { k = ENVIRON["KEY"]; v = ENVIRON["VAL"]; found = 0 }
+    index($0, k "=") == 1 {
+      print k "=\"" v "\""
+      found = 1
+      next
+    }
+    { print }
+    END {
+      if (!found) print k "=\"" v "\""
+    }
+  ' "$file" > "$tmp_sv"
+  chown 0:0 "$tmp_sv" 2>/dev/null || true
+  chmod 644 "$tmp_sv" 2>/dev/null || true
+  mv -f "$tmp_sv" "$file"
+}
+
+sync_existing_server_conf() {
+  local egress_dev cur_port cur_mtu cur_sub tmp_conf changed=0
+  cur_port=$(awk -F' *= *' '/^ListenPort[ \t]*=/{print $2; exit}' "$CONF" | tr -d ' \r')
+  cur_mtu=$(awk '/^\[Interface\]/{i=1;next}/^\[/{i=0} i && /^MTU[ \t]*=/{sub(/^MTU[ \t]*=[ \t]*/,""); gsub(/[ \t\r]+$/,""); print; exit}' "$CONF")
+  cur_sub=$(awk '/^\[Interface\]/{i=1;next}/^\[/{i=0} i && /^Address[ \t]*=/{sub(/^Address[ \t]*=[ \t]*/,""); sub(/\/.*/,""); sub(/\.[0-9]+$/,""); print; exit}' "$CONF")
+  cur_sub="${cur_sub:-$SUBNET}"
+
+  if [[ "$HAS_ENV_PORT" == "1" && -n "${PIAWG_PORT:-}" && "$PORT" != "$cur_port" ]]; then
+    tmp_conf=$(mktemp "${DIR}/.${IFACE}.conf.XXXXXX")
+    awk -v p="$PORT" '
+      /^\[Interface\]/ { in_i=1; print; next }
+      /^\[/ { in_i=0; print; next }
+      in_i && /^ListenPort[ \t]*=/ { print "ListenPort = " p; next }
+      { print }
+    ' "$CONF" > "$tmp_conf"
+    chmod 600 "$tmp_conf" 2>/dev/null || true
+    mv -f "$tmp_conf" "$CONF"
+    log "Updated ListenPort in ${CONF}: ${cur_port:-unset} -> ${PORT} (remember to update Endpoint port on existing clients if any)"
+    changed=1
+  fi
+
+  if [[ "$HAS_ENV_MTU" == "1" && -n "${PIAWG_MTU:-}" && "$MTU" != "$cur_mtu" ]]; then
+    tmp_conf=$(mktemp "${DIR}/.${IFACE}.conf.XXXXXX")
+    awk -v m="$MTU" '
+      /^\[Interface\]/ { in_i=1; print; next }
+      /^\[/ { in_i=0; print; next }
+      in_i && /^MTU[ \t]*=/ { print "MTU = " m; next }
+      { print }
+    ' "$CONF" > "$tmp_conf"
+    chmod 600 "$tmp_conf" 2>/dev/null || true
+    mv -f "$tmp_conf" "$CONF"
+    log "Updated MTU in ${CONF}: ${cur_mtu:-unset} -> ${MTU} (run 'piawg -obfs' to sync existing client configs)"
+    changed=1
+  fi
+
+  if [[ "$HAS_ENV_LAN_BYPASS" == "1" ]]; then
+    egress_dev=$(ip route show default 2>/dev/null | awk '{print $5; exit}')
+    egress_dev="${egress_dev:-eth0}"
+    POST_UP_RULE=""
+    POST_DOWN_RULE=""
+    build_nat_rules "$cur_sub" "$egress_dev" "$LAN_BYPASS"
+    local cur_postup
+    cur_postup=$(awk '/^\[Interface\]/{i=1;next}/^\[/{i=0} i && /^PostUp[ \t]*=.*MASQUERADE/{sub(/^PostUp[ \t]*=[ \t]*/,""); print; exit}' "$CONF")
+    if [[ -n "$cur_postup" && "$cur_postup" != "$POST_UP_RULE" ]]; then
+      tmp_conf=$(mktemp "${DIR}/.${IFACE}.conf.XXXXXX")
+      NEW_UP="$POST_UP_RULE" NEW_DOWN="$POST_DOWN_RULE" awk '
+        BEGIN { up = ENVIRON["NEW_UP"]; down = ENVIRON["NEW_DOWN"] }
+        /^\[Interface\]/ { in_i=1; print; next }
+        /^\[/ { in_i=0; print; next }
+        in_i && /^PostUp[ \t]*=.*MASQUERADE/ { print "PostUp = " up; next }
+        in_i && /^PostDown[ \t]*=.*MASQUERADE/ { print "PostDown = " down; next }
+        { print }
+      ' "$CONF" > "$tmp_conf"
+      chmod 600 "$tmp_conf" 2>/dev/null || true
+      mv -f "$tmp_conf" "$CONF"
+      log "Updated NAT / PIAWG_LAN_BYPASS rules in ${CONF}"
+      changed=1
+    fi
+  fi
+  return 0
+}
+
+sync_existing_setup_vars() {
+  [[ "$HAS_ENV_HOST" == "1" && -n "$HOST" ]] && upsert_setup_var "$SETUP_VARS" "PIAWG_HOST" "$HOST"
+  [[ "$HAS_ENV_PORT" == "1" && -n "${PIAWG_PORT:-}" ]] && upsert_setup_var "$SETUP_VARS" "PIAWG_PORT" "$PORT"
+  [[ "$HAS_ENV_DNS1" == "1" && -n "${PIAWG_DNS1:-}" ]] && upsert_setup_var "$SETUP_VARS" "PIAWG_DNS1" "$DNS1"
+  [[ "$HAS_ENV_DNS2" == "1" ]] && upsert_setup_var "$SETUP_VARS" "PIAWG_DNS2" "$DNS2"
+  [[ "$HAS_ENV_MTU" == "1" && -n "${PIAWG_MTU:-}" ]] && upsert_setup_var "$SETUP_VARS" "PIAWG_MTU" "$MTU"
+  [[ "$HAS_ENV_ALLOWED_IPS" == "1" && -n "${PIAWG_ALLOWED_IPS:-}" ]] && upsert_setup_var "$SETUP_VARS" "PIAWG_ALLOWED_IPS" "$ALLOWED_IPS"
+  [[ "$HAS_ENV_KEEPALIVE" == "1" && -n "${PIAWG_KEEPALIVE:-}" ]] && upsert_setup_var "$SETUP_VARS" "PIAWG_KEEPALIVE" "$KEEPALIVE"
+  [[ "$HAS_ENV_USE_PSK" == "1" && -n "${PIAWG_USE_PSK:-}" ]] && upsert_setup_var "$SETUP_VARS" "PIAWG_USE_PSK" "$USE_PSK"
+  if ! grep -q '^PIAWG_BACKUP_DIR=' "$SETUP_VARS" 2>/dev/null; then
+    upsert_setup_var "$SETUP_VARS" "PIAWG_BACKUP_DIR" "$BACKUP_DIR"
+  fi
+  chown 0:0 "$SETUP_VARS" 2>/dev/null || true
+  chmod 644 "$SETUP_VARS" 2>/dev/null || true
+}
+
+configure_iptables_backend() {
+  command -v iptables &>/dev/null || return 0
+  if iptables -t nat -L -n >/dev/null 2>&1; then
+    return 0
+  fi
+  if command -v iptables-legacy &>/dev/null && iptables-legacy -t nat -L -n >/dev/null 2>&1; then
+    log "Host kernel lacks nf_tables support; switching container iptables to iptables-legacy..."
+    update-alternatives --set iptables /usr/sbin/iptables-legacy >/dev/null 2>&1 || true
+    if command -v ip6tables-legacy &>/dev/null; then
+      update-alternatives --set ip6tables /usr/sbin/ip6tables-legacy >/dev/null 2>&1 || true
+    fi
+  fi
+}
+
+init_if_needed() {
+  mkdir -p "$DIR" "$KEYS_DIR" "$CONFIGS_DIR" "$BACKUP_DIR"
+  chown 0:0 "$DIR" "$KEYS_DIR" "$CONFIGS_DIR" "$BACKUP_DIR" 2>/dev/null || true
+  chmod 700 "$DIR" "$KEYS_DIR" "$CONFIGS_DIR" "$BACKUP_DIR" 2>/dev/null || true
+
+  # 1. Server keys
+  if [[ ! -f "$KEYS_DIR/server_priv" || ! -f "$KEYS_DIR/server_pub" ]]; then
+    log "Generating server keypair..."
+    (
+      umask 077
+      local priv pub
+      priv=$("$REAL_AWG" genkey)
+      pub=$(printf '%s\n' "$priv" | "$REAL_AWG" pubkey)
+      printf '%s\n' "$priv" > "$KEYS_DIR/server_priv"
+      printf '%s\n' "$pub" > "$KEYS_DIR/server_pub"
+    )
+    chown 0:0 "$KEYS_DIR/server_priv" "$KEYS_DIR/server_pub" 2>/dev/null || true
+    chmod 600 "$KEYS_DIR/server_priv" "$KEYS_DIR/server_pub" 2>/dev/null || true
+  fi
+
+  # 2. Server awg0.conf
+  if [[ ! -f "$CONF" ]]; then
+    log "Initializing ${CONF}..."
+    local srv_priv egress_dev obfs_block
+    srv_priv=$(cat "$KEYS_DIR/server_priv")
+    egress_dev=$(ip route show default 2>/dev/null | awk '{print $5; exit}')
+    egress_dev="${egress_dev:-eth0}"
+    obfs_block=$(generate_obfs_params)
+    POST_UP_RULE=""
+    POST_DOWN_RULE=""
+    build_nat_rules "$SUBNET" "$egress_dev" "$LAN_BYPASS"
+
+    (
+      umask 077
+      cat << EOF > "$CONF"
+[Interface]
+Address = ${SUBNET}.1/24
+ListenPort = ${PORT}
+MTU = ${MTU}
+PrivateKey = ${srv_priv}
+${obfs_block}
+
+PostUp = ${POST_UP_RULE}
+PostDown = ${POST_DOWN_RULE}
+PostUp = iptables -I FORWARD 1 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+PostDown = iptables -D FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+EOF
+    )
+    chown 0:0 "$CONF" 2>/dev/null || true
+    chmod 600 "$CONF" 2>/dev/null || true
+    log "Created ${CONF} (egress=${egress_dev}, port=${PORT}/udp, subnet=${SUBNET}.0/24, mtu=${MTU})"
+  else
+    sync_existing_server_conf
+  fi
+
+  # 3. setupVars.conf
+  if [[ ! -f "$SETUP_VARS" ]]; then
+    log "Initializing ${SETUP_VARS}..."
+    cat << EOF > "$SETUP_VARS"
+# PiAWG Configuration (auto-generated by Docker entrypoint)
+PIAWG_IFACE="${IFACE}"
+PIAWG_DIR="${DIR}"
+PIAWG_HOST="${HOST}"
+PIAWG_PORT="${PORT}"
+PIAWG_DNS1="${DNS1}"
+PIAWG_DNS2="${DNS2}"
+PIAWG_SUBNET="${SUBNET}"
+PIAWG_MTU="${MTU}"
+PIAWG_ALLOWED_IPS="${ALLOWED_IPS}"
+PIAWG_KEEPALIVE="${KEEPALIVE}"
+PIAWG_USE_PSK="${USE_PSK}"
+PIAWG_BACKUP_DIR="${BACKUP_DIR}"
+PIAWG_EXPORT_DIR=""
+PIAWG_EXPORT_USER=""
+EOF
+    chown 0:0 "$SETUP_VARS" 2>/dev/null || true
+    chmod 644 "$SETUP_VARS" 2>/dev/null || true
+    if [[ -z "$HOST" ]]; then
+      log "WARNING: PIAWG_HOST is empty! Set PIAWG_HOST in container environment or edit ${SETUP_VARS} before running 'piawg -a'."
+    fi
+  else
+    sync_existing_setup_vars
+  fi
+}
+
+# Allow unit testing init & iptables fallback logic without starting a live TUN interface
+if [[ "${PIAWG_ENTRYPOINT_INIT_ONLY:-0}" == "1" ]]; then
+  [[ "${PIAWG_TEST_IPTABLES_FALLBACK:-0}" == "1" ]] && configure_iptables_backend
+  init_if_needed
+  exit 0
+fi
+
+# Verify TUN device availability
+if [[ ! -c /dev/net/tun ]]; then
+  log "ERROR: /dev/net/tun is missing. Pass '--device /dev/net/tun' and '--cap-add NET_ADMIN' to Docker."
+  exit 1
+fi
+
+# Enable IPv4 forwarding if container has permission
+if [[ "$(sysctl -n net.ipv4.ip_forward 2>/dev/null || echo 0)" != "1" ]]; then
+  sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || \
+    log "WARNING: Could not set net.ipv4.ip_forward=1 (set sysctl net.ipv4.ip_forward=1 in Docker config)."
+fi
+
+configure_iptables_backend
+init_if_needed
+
+cleanup() {
+  log "Stopping ${IFACE}..."
+  "$AWG_QUICK" down "$IFACE" || true
+  exit 0
+}
+trap cleanup SIGTERM SIGINT
+
+# Bring up AmneziaWG interface
+log "Starting AmneziaWG interface ${IFACE}..."
+"$AWG_QUICK" up "$IFACE"
+log "PiAWG is ready! Open container console and run 'piawg -a' to add your first client."
+
+# Monitor interface & amneziawg-go process
+while true; do
+  if ! ip link show "$IFACE" &>/dev/null; then
+    log "ERROR: Interface ${IFACE} disappeared. Exiting so Docker can restart."
+    exit 1
+  fi
+  sleep 10 &
+  wait $! || true
+done

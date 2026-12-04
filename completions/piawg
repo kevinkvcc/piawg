@@ -1,0 +1,96 @@
+# Bash completion for piawg
+# Install to /etc/bash_completion.d/piawg
+
+_piawg_list_clients() {
+  local dir="/etc/amnezia/amneziawg"
+  local configs_dir="${dir}/configs"
+  local export_dir=""
+
+  if [[ -r "${dir}/setupVars.conf" ]]; then
+    export_dir=$(awk -F'=' '/^PIAWG_EXPORT_DIR=/{gsub(/["'\'' \r]/,"",$2); print $2; exit}' "${dir}/setupVars.conf" 2>/dev/null)
+  fi
+
+  if [[ -n "$export_dir" && -r "$export_dir" ]]; then
+    find "$export_dir" -maxdepth 1 -type f -name '*.conf' -printf '%f\n' 2>/dev/null | sed 's/\.conf$//'
+  elif [[ -r "$configs_dir" ]]; then
+    find "$configs_dir" -maxdepth 1 -type f -name '*.conf' -printf '%f\n' 2>/dev/null | sed 's/\.conf$//'
+  elif sudo -n test -d "$configs_dir" 2>/dev/null; then
+    sudo -n find "$configs_dir" -maxdepth 1 -type f -name '*.conf' -printf '%f\n' 2>/dev/null | sed 's/\.conf$//'
+  fi
+}
+
+_piawg() {
+  local cur cmd dashopts wordopts
+  COMPREPLY=()
+  cur="${COMP_WORDS[COMP_CWORD]}"
+  cmd="${COMP_WORDS[1]:-}"
+
+  dashopts="-a -c -d -l -qr -s -r -off -on -bk -obfs -h"
+  wordopts="add clients debug list qrcode show remove off on backup obfs help"
+
+  if (( COMP_CWORD == 1 )); then
+    if [[ "$cur" == -* ]]; then
+      mapfile -t COMPREPLY < <(compgen -W "$dashopts" -- "$cur")
+    else
+      mapfile -t COMPREPLY < <(compgen -W "$wordopts" -- "$cur")
+    fi
+    return 0
+  fi
+
+  case "$cmd" in
+    -qr|--qrcode|qrcode)
+      if [[ "$cur" == -* ]]; then
+        mapfile -t COMPREPLY < <(compgen -W "-a256 --ansi256 -h --help" -- "$cur")
+      else
+        local clients
+        clients=$(_piawg_list_clients)
+        mapfile -t COMPREPLY < <(compgen -W "$clients" -- "$cur")
+      fi
+      return 0
+      ;;
+    -s|--show|show)
+      if [[ "$cur" == -* ]]; then
+        mapfile -t COMPREPLY < <(compgen -W "-h --help" -- "$cur")
+      else
+        local clients
+        clients=$(_piawg_list_clients)
+        mapfile -t COMPREPLY < <(compgen -W "$clients" -- "$cur")
+      fi
+      return 0
+      ;;
+    -r|--remove|remove)
+      if [[ "$cur" == -* ]]; then
+        mapfile -t COMPREPLY < <(compgen -W "-y --yes -h --help" -- "$cur")
+      else
+        local clients
+        clients=$(_piawg_list_clients)
+        mapfile -t COMPREPLY < <(compgen -W "$clients" -- "$cur")
+      fi
+      return 0
+      ;;
+    -off|--off|off|-on|--on|on)
+      if [[ "$cur" == -* ]]; then
+        mapfile -t COMPREPLY < <(compgen -W "-y --yes -v -h --help" -- "$cur")
+      else
+        local clients
+        clients=$(_piawg_list_clients)
+        mapfile -t COMPREPLY < <(compgen -W "$clients" -- "$cur")
+      fi
+      return 0
+      ;;
+    -c|--clients|clients)
+      mapfile -t COMPREPLY < <(compgen -W "-b bytes -h help" -- "$cur")
+      return 0
+      ;;
+    -a|--add|add)
+      mapfile -t COMPREPLY < <(compgen -W "-n --name --psk --no-psk -y --yes -h --help" -- "$cur")
+      return 0
+      ;;
+    -obfs|--obfs|obfs)
+      mapfile -t COMPREPLY < <(compgen -W "--dry-run -h --help" -- "$cur")
+      return 0
+      ;;
+  esac
+}
+
+complete -F _piawg piawg
