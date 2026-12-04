@@ -84,7 +84,7 @@ PiAWG automatically configures **TCP MSS Clamping** (`iptables -I FORWARD 1 -p t
 
 ### Optional: UniFi Travel Router (UTR) TTL Tip
 
-On hotel Wi-Fi or mobile hotspots that inspect packet hop counts for travel routers, you can optionally set **TTL Send = `65`** and **TTL Receive = `65`** in your UniFi Travel Router settings for smoother compatibility.
+Most devices send packets with a default TTL of `64`. Passing through a travel router reduces it to `63`, which some paid Wi-Fi hotspots (hotels, flights, cruises) use to detect and block connection sharing. Setting **TTL Send = `65`** and **TTL Receive = `65`** on the UTR offsets that extra hop (`65 - 1 = 64`), making traffic look like a single device.
 
 ---
 
