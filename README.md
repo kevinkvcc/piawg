@@ -76,6 +76,16 @@ Because **UniFi Travel Router** does not fully support all AmneziaWG 2.0 extensi
   docker exec -it piawg piawg -obfs
   ```
 
+### Built-in TCP MSS Clamping (Fixes Hanging Websites on UTR)
+
+Because AmneziaWG obfuscation adds extra UDP header overhead (and travel networks such as hotel Wi-Fi or LTE often have lower path MTUs), clients behind a **UniFi Travel Router** can suffer from packet fragmentation where the VPN connects and pings succeed, but certain HTTPS websites or apps fail to load.
+
+PiAWG automatically configures **TCP MSS Clamping** (`iptables -I FORWARD 1 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu`) alongside the default `MTU = 1350`, dynamically adjusting TCP packet sizes to fit the tunnel without manual router tweaking.
+
+### Optional: UniFi Travel Router (UTR) TTL Tip
+
+On hotel Wi-Fi or mobile hotspots that inspect packet hop counts for travel routers, you can optionally set **TTL Send = `65`** and **TTL Receive = `65`** in your UniFi Travel Router settings for smoother compatibility.
+
 ---
 
 ## CLI Commands (`docker exec -it piawg piawg <cmd>`)
