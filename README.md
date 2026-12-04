@@ -49,7 +49,7 @@ docker exec -it piawg piawg -a
 | `PIAWG_ALLOWED_IPS` | `0.0.0.0/0` | Client routing (`0.0.0.0/0` = full tunnel) |
 | `PIAWG_KEEPALIVE` | `25` | `PersistentKeepalive` interval in seconds |
 | `PIAWG_USE_PSK` | `1` | Generate a PresharedKey (`1` = enabled, `0` = disabled) |
-| `PIAWG_LAN_BYPASS` | *(empty)* | Optional comma-separated LAN CIDRs to skip NAT masquerade (e.g. `192.168.1.0/24`) |
+| `PIAWG_LAN_BYPASS` | *(empty)* | Optional comma-separated LAN CIDRs to skip NAT masquerade (preserves real VPN client IPs for AdGuard/Pi-hole logs). **Requires a static route on your router (`<PIAWG_SUBNET>.0/24` → Docker host IP); leave empty if unsure.** |
 | `TZ` | `UTC` | Container timezone for logs and client creation timestamps |
 
 All persistent configs, keys, client profiles, and backups (`piawg -bk`) are stored in the mounted `./data` volume (`/etc/amnezia/amneziawg`).
