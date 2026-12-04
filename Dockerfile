@@ -9,7 +9,8 @@ ARG AWG_GO_REF=v3.1.20261116
 WORKDIR /src
 RUN git clone --depth 1 --branch "${AWG_GO_REF}" "${AWG_GO_REPO}" . \
  && CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
-    go build -trimpath -ldflags="-s -w" -o /out/amneziawg-go .
+    go build -trimpath -ldflags="-s -w" -o /out/amneziawg-go . \
+ && cp LICENSE /out/LICENSE.amneziawg-go
 
 # Stage 2: Build amneziawg-tools (awg + awg-quick)
 FROM debian:bookworm-slim AS tools-builder
@@ -21,7 +22,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /src
 RUN git clone --depth 1 --branch "${AWG_TOOLS_REF}" "${AWG_TOOLS_REPO}" . \
  && make -C src PREFIX=/usr WITH_WGQUICK=yes \
- && make -C src install DESTDIR=/out PREFIX=/usr WITH_WGQUICK=yes WITH_BASHCOMPLETION=no WITH_SYSTEMDUNITS=no
+ && make -C src install DESTDIR=/out PREFIX=/usr WITH_WGQUICK=yes WITH_BASHCOMPLETION=no WITH_SYSTEMDUNITS=no \
+ && cp COPYING /out/COPYING.amneziawg-tools
 
 # Stage 3: Minimal Debian runtime with PiAWG CLI
 FROM debian:bookworm-slim
@@ -47,8 +49,11 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 
 COPY --from=go-builder /out/amneziawg-go /usr/local/bin/amneziawg-go
+COPY --from=go-builder /out/LICENSE.amneziawg-go /usr/share/doc/piawg/LICENSE.amneziawg-go
 COPY --from=tools-builder /out/usr/bin/awg /usr/bin/awg
 COPY --from=tools-builder /out/usr/bin/awg-quick /usr/bin/awg-quick
+COPY --from=tools-builder /out/COPYING.amneziawg-tools /usr/share/doc/piawg/COPYING.amneziawg-tools
+COPY LICENSE /usr/share/doc/piawg/LICENSE
 
 COPY bin/piawg /usr/local/bin/piawg
 COPY completions/piawg /etc/bash_completion.d/piawg

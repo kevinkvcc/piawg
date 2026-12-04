@@ -140,3 +140,10 @@ piawg() { [ -t 0 ] && [ -t 1 ] && docker exec -it piawg piawg "$@" || docker exe
 ```bash
 ./tests/test_piawg.sh
 ```
+
+## License & Credits
+
+This project is licensed under the [MIT License](LICENSE).
+
+- **AmneziaWG**: Docker image bundles [amneziawg-go](https://github.com/amnezia-vpn/amneziawg-go) (MIT License, Copyright © WireGuard LLC / Amnezia VPN) and [amneziawg-tools](https://github.com/amnezia-vpn/amneziawg-tools) (GPLv2). Upstream license texts are included inside the image under `/usr/share/doc/piawg/`.
+- **PiVPN**: CLI design and workflow inspired by the [PiVPN Project](https://github.com/pivpn/pivpn) (MIT License).
