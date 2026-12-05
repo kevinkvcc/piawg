@@ -70,22 +70,22 @@ Because **UniFi Travel Router** does not fully support all AmneziaWG 2.0 extensi
 
 ### Customizing for Strict AWG 1.5 or Full AWG 2.0
 
-- **UniFi Travel Router compatibility**: Keep `H1`–`H4` as single fixed integers—**do not** use `min-max` ranges (`piawg -d` will warn if range syntax is detected).
-- **Strict AWG 1.5** (if a router or older client rejects `S3` / `S4`): Edit `./data/awg0.conf`, remove the `S3` and `S4` lines, then sync and reload:
-  ```bash
-  docker compose restart
-  docker exec -it piawg piawg -obfs
-  ```
-- **Full AWG 2.0** (if you do **not** need UniFi Travel Router compatibility and all your clients support AWG 2.0): Edit `./data/awg0.conf` and replace `H1`–`H4` with four **non-overlapping** 32-bit `min-max` ranges (values `> 4` and `<= 4294967295`), then run `piawg -obfs` to sync all clients and live-reload the server:
+- **UniFi Travel Router compatibility (default)**: Keep `H1`–`H4` as single fixed integers—**do not** use `min-max` ranges (`piawg -d` will warn if range syntax is detected).
+- **Strict AWG 1.5** (if a router or older client rejects `S3` / `S4`): Edit `./data/awg0.conf` and remove the `S3` and `S4` lines.
+- **Full AWG 2.0** (if you do **not** need UniFi Travel Router compatibility and all clients support AWG 2.0): Edit `./data/awg0.conf` and replace `H1`–`H4` with four **non-overlapping** 32-bit `min-max` ranges (`> 4` and `<= 4294967295`):
   ```ini
   H1 = 100000000-199999999
   H2 = 200000000-299999999
   H3 = 300000000-399999999
   H4 = 400000000-499999999
   ```
-  ```bash
-  docker exec -it piawg piawg -obfs
-  ```
+
+After editing `./data/awg0.conf`, restart the container and sync all existing client configs:
+
+```bash
+docker compose restart
+docker exec -it piawg piawg -obfs
+```
 
 ### Built-in TCP MSS Clamping (Fixes Hanging Websites on UTR)
 
