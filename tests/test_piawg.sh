@@ -304,7 +304,21 @@ chmod +x "$MOCK_QR_DIR/qrencode"
 if PATH="$MOCK_QR_DIR:$PATH" PIAWG_DIR="$BOOL_DIR" "$PIAWG_BIN" -qr boolpsk &>/dev/null; then
   fail "piawg -qr succeeded despite qrencode failure"
 fi
-pass "boolean PIAWG_USE_PSK, dynamic egress NIC sync, conntrack rules & qrencode error check"
+
+# Verify PPPoE / point-to-point default route without 'via' (e.g. 'default dev ppp0 scope link') parses 'ppp0'
+MOCK_IP_DIR="$TMP_ROOT/mock_ip_bin"
+mkdir -p "$MOCK_IP_DIR"
+printf '#!/bin/bash\necho "default dev ppp0 scope link"\n' > "$MOCK_IP_DIR/ip"
+chmod +x "$MOCK_IP_DIR/ip"
+PPPOE_DIR="$TMP_ROOT/pppoe_test"
+PATH="$MOCK_IP_DIR:$PATH" \
+PIAWG_ENTRYPOINT_INIT_ONLY=1 \
+PIAWG_DIR="$PPPOE_DIR" \
+PIAWG_HOST="vpn.example.com" \
+REAL_AWG="$MOCK_AWG" \
+  "$ENTRYPOINT_BIN" >/dev/null
+grep -q -- "-o ppp0 -j MASQUERADE" "$PPPOE_DIR/awg0.conf" || fail "entrypoint failed to parse 'dev ppp0' from via-less default route"
+pass "boolean PIAWG_USE_PSK, dynamic/PPPoE egress NIC sync, conntrack rules & qrencode error check"
 
 echo ""
 echo "ALL DOCKER TESTS PASSED!"

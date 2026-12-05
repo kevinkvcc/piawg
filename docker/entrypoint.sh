@@ -94,7 +94,7 @@ is_valid_ipv4_cidr() {
 detect_egress_dev() {
   local dev="${PIAWG_EGRESS_DEV:-}"
   if [[ -z "$dev" ]]; then
-    dev=$(ip route show default 2>/dev/null | awk '{print $5; exit}')
+    dev=$(ip route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
   fi
   dev="${dev:-eth0}"
   if [[ ! "$dev" =~ ^[a-zA-Z0-9_.:@-]{1,15}$ ]]; then
