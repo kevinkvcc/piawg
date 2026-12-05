@@ -21,6 +21,8 @@ services:
       - TZ=${TZ:-UTC}
       - PIAWG_HOST=${PIAWG_HOST:?Please set PIAWG_HOST (your DDNS domain or public IP)}
       - PIAWG_PORT=${PIAWG_PORT:-443}
+      # Optional: public UDP port written to client Endpoint (defaults to PIAWG_PORT; useful for Unraid bridge or asymmetric port forwarding)
+      - PIAWG_ENDPOINT_PORT=${PIAWG_ENDPOINT_PORT:-}
       - PIAWG_DNS1=${PIAWG_DNS1:-1.1.1.1}
       - PIAWG_DNS2=${PIAWG_DNS2:-}
       - PIAWG_SUBNET=${PIAWG_SUBNET:-10.8.1}

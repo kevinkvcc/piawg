@@ -9,6 +9,7 @@ set -euo pipefail
 
 HAS_ENV_HOST="${PIAWG_HOST+1}"
 HAS_ENV_PORT="${PIAWG_PORT+1}"
+HAS_ENV_ENDPOINT_PORT="${PIAWG_ENDPOINT_PORT+1}"
 HAS_ENV_DNS1="${PIAWG_DNS1+1}"
 HAS_ENV_DNS2="${PIAWG_DNS2+1}"
 HAS_ENV_SUBNET="${PIAWG_SUBNET+1}"
@@ -113,6 +114,7 @@ detect_egress_dev() {
 
 HOST="$(normalize_host "${PIAWG_HOST:-}")"
 PORT="${PIAWG_PORT:-443}"
+ENDPOINT_PORT="${PIAWG_ENDPOINT_PORT:-}"
 DNS1="${PIAWG_DNS1:-1.1.1.1}"
 DNS2="${PIAWG_DNS2:-}"
 SUBNET="$(normalize_subnet "${PIAWG_SUBNET:-10.8.1}")"
@@ -132,6 +134,10 @@ if ! is_valid_subnet "$SUBNET"; then
 fi
 if [[ ! "$PORT" =~ ^[0-9]+$ ]] || (( 10#$PORT < 1 || 10#$PORT > 65535 )); then
   log "ERROR: Invalid PIAWG_PORT '${PORT}'. Must be an integer between 1 and 65535."
+  exit 1
+fi
+if [[ -n "$ENDPOINT_PORT" ]] && { [[ ! "$ENDPOINT_PORT" =~ ^[0-9]+$ ]] || (( 10#$ENDPOINT_PORT < 1 || 10#$ENDPOINT_PORT > 65535 )); }; then
+  log "ERROR: Invalid PIAWG_ENDPOINT_PORT '${ENDPOINT_PORT}'. Must be an integer between 1 and 65535."
   exit 1
 fi
 if [[ ! "$MTU" =~ ^[0-9]+$ ]] || (( 10#$MTU < 576 || 10#$MTU > 9000 )); then
@@ -381,6 +387,7 @@ sync_existing_server_conf() {
 sync_existing_setup_vars() {
   if [[ "$HAS_ENV_HOST" == "1" && -n "$HOST" ]]; then upsert_setup_var "$SETUP_VARS" "PIAWG_HOST" "$HOST"; fi
   if [[ "$HAS_ENV_PORT" == "1" && -n "${PIAWG_PORT:-}" ]]; then upsert_setup_var "$SETUP_VARS" "PIAWG_PORT" "$PORT"; fi
+  if [[ "$HAS_ENV_ENDPOINT_PORT" == "1" ]]; then upsert_setup_var "$SETUP_VARS" "PIAWG_ENDPOINT_PORT" "$ENDPOINT_PORT"; fi
   if [[ "$HAS_ENV_DNS1" == "1" && -n "${PIAWG_DNS1:-}" ]]; then upsert_setup_var "$SETUP_VARS" "PIAWG_DNS1" "$DNS1"; fi
   if [[ "$HAS_ENV_DNS2" == "1" ]]; then upsert_setup_var "$SETUP_VARS" "PIAWG_DNS2" "$DNS2"; fi
   if [[ "$HAS_ENV_MTU" == "1" && -n "${PIAWG_MTU:-}" ]]; then upsert_setup_var "$SETUP_VARS" "PIAWG_MTU" "$MTU"; fi
@@ -473,6 +480,7 @@ PIAWG_IFACE="$(escape_dq "$IFACE")"
 PIAWG_DIR="$(escape_dq "$DIR")"
 PIAWG_HOST="$(escape_dq "$HOST")"
 PIAWG_PORT="$(escape_dq "$PORT")"
+PIAWG_ENDPOINT_PORT="$(escape_dq "$ENDPOINT_PORT")"
 PIAWG_DNS1="$(escape_dq "$DNS1")"
 PIAWG_DNS2="$(escape_dq "$DNS2")"
 PIAWG_SUBNET="$(escape_dq "$SUBNET")"

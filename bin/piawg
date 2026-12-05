@@ -24,7 +24,7 @@ load_setup_vars() {
   while IFS= read -r _line || [[ -n "$_line" ]]; do
     _line="${_line%$'\r'}"
     [[ "$_line" =~ ^[[:space:]]*($|#) ]] && continue
-    if [[ "$_line" =~ ^[[:space:]]*(PIAWG_(IFACE|DIR|HOST|PORT|DNS1|DNS2|SUBNET|MTU|ALLOWED_IPS|KEEPALIVE|USE_PSK|BACKUP_DIR|EXPORT_DIR|EXPORT_USER))=(.*)$ ]]; then
+    if [[ "$_line" =~ ^[[:space:]]*(PIAWG_(IFACE|DIR|HOST|PORT|ENDPOINT_PORT|DNS1|DNS2|SUBNET|MTU|ALLOWED_IPS|KEEPALIVE|USE_PSK|BACKUP_DIR|EXPORT_DIR|EXPORT_USER))=(.*)$ ]]; then
       _key="${BASH_REMATCH[1]}"
       _val="${BASH_REMATCH[3]}"
       _val="${_val#"${_val%%[![:space:]]*}"}"
@@ -142,6 +142,7 @@ CONFIGS_DIR="${PIAWG_CONFIGS_DIR:-$DIR/configs}"
 
 HOST="$(normalize_host "${PIAWG_HOST:-}")"
 PORT="${PIAWG_PORT:-}"
+ENDPOINT_PORT="${PIAWG_ENDPOINT_PORT:-}"
 DNS1="${PIAWG_DNS1:-}"
 DNS2="${PIAWG_DNS2:-}"
 SUBNET="$(normalize_subnet "${PIAWG_SUBNET:-10.8.1}")"
@@ -171,6 +172,10 @@ require_setup_vars() {
   fi
   if [[ ! "$HOST" =~ ^[a-zA-Z0-9.:_-]+$ ]]; then
     err "Invalid PIAWG_HOST '${HOST}'. Only hostname, IPv4, or IPv6 characters are allowed."
+    exit 1
+  fi
+  if [[ -n "$ENDPOINT_PORT" ]] && { [[ ! "$ENDPOINT_PORT" =~ ^[0-9]+$ ]] || (( 10#$ENDPOINT_PORT < 1 || 10#$ENDPOINT_PORT > 65535 )); }; then
+    err "Invalid PIAWG_ENDPOINT_PORT '${ENDPOINT_PORT}'. Must be an integer between 1 and 65535."
     exit 1
   fi
   if [[ -z "$DNS1" ]]; then
@@ -1064,13 +1069,14 @@ ADD_HELP
 
   ensure_dirs
 
-  local server_mtu listen_port endpoint dns_line obfs_params
+  local server_mtu listen_port endpoint_port endpoint dns_line obfs_params
   server_mtu=$(get_server_mtu)
   listen_port=$(get_server_listen_port)
+  endpoint_port="${ENDPOINT_PORT:-$listen_port}"
   if [[ "$HOST" == *:* ]]; then
-    endpoint="[${HOST}]:${listen_port}"
+    endpoint="[${HOST}]:${endpoint_port}"
   else
-    endpoint="${HOST}:${listen_port}"
+    endpoint="${HOST}:${endpoint_port}"
   fi
   dns_line="$DNS1"
   if [[ -n "$DNS2" ]]; then

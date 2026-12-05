@@ -357,5 +357,33 @@ grep -q "^Address = 10.50.0.2/32$" "$PARSE_DIR/configs/parseclient.conf" || fail
 grep -q "^MTU = 1360$" "$PARSE_DIR/configs/parseclient.conf" || fail "piawg -a did not pick up inserted MTU 1360"
 pass "parsing hardening: tabs/comments, subnet <=255, awg0.conf Address precedence, missing MTU insert & reordered -o"
 
+# 16. Optional PIAWG_ENDPOINT_PORT override (keeps internal ListenPort=443 while writing :51820 to client Endpoint)
+EP_DIR="$TMP_ROOT/ep_port_test"
+PIAWG_ENTRYPOINT_INIT_ONLY=1 \
+PIAWG_EGRESS_DEV="eth0" \
+PIAWG_DIR="$EP_DIR" \
+PIAWG_HOST="vpn.example.com" \
+PIAWG_PORT="443" \
+PIAWG_ENDPOINT_PORT="51820" \
+REAL_AWG="$MOCK_AWG" \
+  "$ENTRYPOINT_BIN" >/dev/null
+grep -q "^ListenPort = 443$" "$EP_DIR/awg0.conf" || fail "PIAWG_ENDPOINT_PORT altered server ListenPort"
+PIAWG_DIR="$EP_DIR" "$PIAWG_BIN" -a unraidclient -y >/dev/null
+grep -q "^Endpoint = vpn.example.com:51820$" "$EP_DIR/configs/unraidclient.conf" || fail "piawg -a did not use PIAWG_ENDPOINT_PORT=51820"
+
+# Clearing PIAWG_ENDPOINT_PORT="" on restart reverts client Endpoint port back to ListenPort (443)
+PIAWG_ENTRYPOINT_INIT_ONLY=1 \
+PIAWG_DIR="$EP_DIR" \
+PIAWG_ENDPOINT_PORT="" \
+REAL_AWG="$MOCK_AWG" \
+  "$ENTRYPOINT_BIN" >/dev/null
+PIAWG_DIR="$EP_DIR" "$PIAWG_BIN" -a defaultportclient -y >/dev/null
+grep -q "^Endpoint = vpn.example.com:443$" "$EP_DIR/configs/defaultportclient.conf" || fail "clearing PIAWG_ENDPOINT_PORT did not fall back to ListenPort 443"
+
+if PIAWG_ENTRYPOINT_INIT_ONLY=1 PIAWG_DIR="$TMP_ROOT/badep" PIAWG_ENDPOINT_PORT="99999" REAL_AWG="$MOCK_AWG" "$ENTRYPOINT_BIN" &>/dev/null; then
+  fail "entrypoint accepted invalid PIAWG_ENDPOINT_PORT=99999"
+fi
+pass "optional PIAWG_ENDPOINT_PORT override, clear fallback & range validation"
+
 echo ""
 echo "ALL DOCKER TESTS PASSED!"

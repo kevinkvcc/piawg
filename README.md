@@ -41,7 +41,8 @@ docker exec -it piawg piawg -a
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `PIAWG_HOST` | *(required)* | Your public DDNS domain or static IP (IPv4 or IPv6) |
-| `PIAWG_PORT` | `443` | UDP listen port (forward this UDP port on your router) |
+| `PIAWG_PORT` | `443` | UDP listen port inside the container (forward this UDP port on your router) |
+| `PIAWG_ENDPOINT_PORT` | *(empty)* | Optional public UDP port written into client `Endpoint` / QR codes (defaults to `PIAWG_PORT`; useful for Unraid Bridge port remapping or asymmetric router forwarding) |
 | `PIAWG_DNS1` | `1.1.1.1` | Primary DNS pushed to VPN clients |
 | `PIAWG_DNS2` | *(empty)* | Optional secondary DNS |
 | `PIAWG_SUBNET` | `10.8.1` | Client VPN subnet prefix (also accepts `10.8.1.0/24`) |
