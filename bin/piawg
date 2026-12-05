@@ -142,13 +142,17 @@ CONFIGS_DIR="${PIAWG_CONFIGS_DIR:-$DIR/configs}"
 
 HOST="$(normalize_host "${PIAWG_HOST:-}")"
 PORT="${PIAWG_PORT:-}"
+PORT="${PORT//[[:space:]]/}"
 ENDPOINT_PORT="${PIAWG_ENDPOINT_PORT:-}"
+ENDPOINT_PORT="${ENDPOINT_PORT//[[:space:]]/}"
 DNS1="${PIAWG_DNS1:-}"
 DNS2="${PIAWG_DNS2:-}"
 SUBNET="$(normalize_subnet "${PIAWG_SUBNET:-10.8.1}")"
 DEFAULT_MTU="${PIAWG_MTU:-1350}"
+DEFAULT_MTU="${DEFAULT_MTU//[[:space:]]/}"
 CLIENT_ALLOWED_IPS="${PIAWG_ALLOWED_IPS:-0.0.0.0/0}"
 KEEPALIVE="${PIAWG_KEEPALIVE:-25}"
+KEEPALIVE="${KEEPALIVE//[[:space:]]/}"
 USE_PSK="$(normalize_bool "${PIAWG_USE_PSK:-1}")"
 EXPORT_DIR="${PIAWG_EXPORT_DIR:-}"
 EXPORT_USER="${PIAWG_EXPORT_USER:-}"
@@ -174,9 +178,12 @@ require_setup_vars() {
     err "Invalid PIAWG_HOST '${HOST}'. Only hostname, IPv4, or IPv6 characters are allowed."
     exit 1
   fi
-  if [[ -n "$ENDPOINT_PORT" ]] && { [[ ! "$ENDPOINT_PORT" =~ ^[0-9]+$ ]] || (( 10#$ENDPOINT_PORT < 1 || 10#$ENDPOINT_PORT > 65535 )); }; then
-    err "Invalid PIAWG_ENDPOINT_PORT '${ENDPOINT_PORT}'. Must be an integer between 1 and 65535."
-    exit 1
+  if [[ -n "$ENDPOINT_PORT" ]]; then
+    if [[ ! "$ENDPOINT_PORT" =~ ^[0-9]+$ ]] || (( 10#$ENDPOINT_PORT < 1 || 10#$ENDPOINT_PORT > 65535 )); then
+      err "Invalid PIAWG_ENDPOINT_PORT '${ENDPOINT_PORT}'. Must be an integer between 1 and 65535."
+      exit 1
+    fi
+    ENDPOINT_PORT="$((10#$ENDPOINT_PORT))"
   fi
   if [[ -z "$DNS1" ]]; then
     err "PIAWG_DNS1 is not configured. Set PIAWG_DNS1 in .env / container environment or edit '$PIAWG_SETUP_VARS'."
@@ -194,6 +201,7 @@ require_setup_vars() {
     err "Invalid PIAWG_KEEPALIVE '${KEEPALIVE}'. Must be an integer between 0 and 65535."
     exit 1
   fi
+  KEEPALIVE="$((10#$KEEPALIVE))"
   if [[ "$USE_PSK" != "0" && "$USE_PSK" != "1" ]]; then
     err "Invalid PIAWG_USE_PSK '${USE_PSK}'. Expected 1/true/yes or 0/false/no."
     exit 1
@@ -619,6 +627,23 @@ cmd_debug() {
   else
     echo -e "  [\e[1;31mFAIL\e[0m] Nothing listening on UDP port ${listen_port}"
     has_error=1
+  fi
+
+  if [[ -n "$HOST" ]]; then
+    local dbg_ep_port="$listen_port" dbg_ep
+    if [[ -n "$ENDPOINT_PORT" && "$ENDPOINT_PORT" =~ ^[0-9]+$ ]]; then
+      dbg_ep_port="$((10#$ENDPOINT_PORT))"
+    fi
+    if [[ "$HOST" == *:* ]]; then
+      dbg_ep="[${HOST}]:${dbg_ep_port}"
+    else
+      dbg_ep="${HOST}:${dbg_ep_port}"
+    fi
+    if [[ "$dbg_ep_port" != "$listen_port" ]]; then
+      echo -e "  [\e[1;32mOK\e[0m]   Client Endpoint: ${dbg_ep} (mapped -> container UDP ${listen_port})"
+    else
+      echo -e "  [\e[1;32mOK\e[0m]   Client Endpoint: ${dbg_ep}"
+    fi
   fi
 
   local ip_fwd
@@ -1364,8 +1389,18 @@ cmd_sync_obfs() {
 
   (( dry_run == 0 )) && acquire_lock
 
-  local server_mtu obfs_params
+  local server_mtu listen_port ep_port new_endpoint="" obfs_params
   server_mtu=$(get_server_mtu)
+  listen_port=$(get_server_listen_port)
+  ep_port="${ENDPOINT_PORT:-$listen_port}"
+  if [[ -n "$HOST" && "$HOST" =~ ^[a-zA-Z0-9.:_-]+$ && "$ep_port" =~ ^[0-9]+$ ]] && (( 10#$ep_port >= 1 && 10#$ep_port <= 65535 )); then
+    ep_port="$((10#$ep_port))"
+    if [[ "$HOST" == *:* ]]; then
+      new_endpoint="[${HOST}]:${ep_port}"
+    else
+      new_endpoint="${HOST}:${ep_port}"
+    fi
+  fi
   obfs_params=$(awk '
     /^\[Interface\]/ { in_iface=1; next }
     /^\[/ { in_iface=0 }
@@ -1383,14 +1418,14 @@ cmd_sync_obfs() {
       continue
     fi
     if (( dry_run == 1 )); then
-      echo "::: [dry-run] Would sync MTU=${server_mtu} & obfuscation params -> ${conf_file}"
+      echo "::: [dry-run] Would sync MTU=${server_mtu}${new_endpoint:+, Endpoint=${new_endpoint}} & obfuscation params -> ${conf_file}"
       updated=$((updated + 1))
       continue
     fi
 
     tmp_file=$(mktemp "$(dirname "$conf_file")/.${name}.conf.XXXXXX")
-    OBFS_PARAMS="$obfs_params" awk -v mtu="$server_mtu" '
-      BEGIN { in_iface=0; inserted=0; obfs=ENVIRON["OBFS_PARAMS"] }
+    OBFS_PARAMS="$obfs_params" NEW_EP="$new_endpoint" awk -v mtu="$server_mtu" '
+      BEGIN { in_iface=0; inserted=0; obfs=ENVIRON["OBFS_PARAMS"]; new_ep=ENVIRON["NEW_EP"] }
       function emit_params() {
         if (!inserted) {
           print "MTU = " mtu
@@ -1404,6 +1439,10 @@ cmd_sync_obfs() {
         print; next
       }
       in_iface && /^(MTU|Jc|Jmin|Jmax|S1|S2|S3|S4|H1|H2|H3|H4|I1|I2|I3|I4|I5)[ \t]*=/ {
+        next
+      }
+      !in_iface && new_ep != "" && /^Endpoint[ \t]*=/ {
+        print "Endpoint = " new_ep
         next
       }
       in_iface && /^[ \t]*$/ {

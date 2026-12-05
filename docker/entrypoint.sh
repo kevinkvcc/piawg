@@ -114,13 +114,17 @@ detect_egress_dev() {
 
 HOST="$(normalize_host "${PIAWG_HOST:-}")"
 PORT="${PIAWG_PORT:-443}"
+PORT="${PORT//[[:space:]]/}"
 ENDPOINT_PORT="${PIAWG_ENDPOINT_PORT:-}"
+ENDPOINT_PORT="${ENDPOINT_PORT//[[:space:]]/}"
 DNS1="${PIAWG_DNS1:-1.1.1.1}"
 DNS2="${PIAWG_DNS2:-}"
 SUBNET="$(normalize_subnet "${PIAWG_SUBNET:-10.8.1}")"
 MTU="${PIAWG_MTU:-1350}"
+MTU="${MTU//[[:space:]]/}"
 ALLOWED_IPS="${PIAWG_ALLOWED_IPS:-0.0.0.0/0}"
 KEEPALIVE="${PIAWG_KEEPALIVE:-25}"
+KEEPALIVE="${KEEPALIVE//[[:space:]]/}"
 USE_PSK="$(normalize_bool "${PIAWG_USE_PSK:-1}")"
 LAN_BYPASS="${PIAWG_LAN_BYPASS:-}"
 
@@ -136,14 +140,19 @@ if [[ ! "$PORT" =~ ^[0-9]+$ ]] || (( 10#$PORT < 1 || 10#$PORT > 65535 )); then
   log "ERROR: Invalid PIAWG_PORT '${PORT}'. Must be an integer between 1 and 65535."
   exit 1
 fi
-if [[ -n "$ENDPOINT_PORT" ]] && { [[ ! "$ENDPOINT_PORT" =~ ^[0-9]+$ ]] || (( 10#$ENDPOINT_PORT < 1 || 10#$ENDPOINT_PORT > 65535 )); }; then
-  log "ERROR: Invalid PIAWG_ENDPOINT_PORT '${ENDPOINT_PORT}'. Must be an integer between 1 and 65535."
-  exit 1
+PORT="$((10#$PORT))"
+if [[ -n "$ENDPOINT_PORT" ]]; then
+  if [[ ! "$ENDPOINT_PORT" =~ ^[0-9]+$ ]] || (( 10#$ENDPOINT_PORT < 1 || 10#$ENDPOINT_PORT > 65535 )); then
+    log "ERROR: Invalid PIAWG_ENDPOINT_PORT '${ENDPOINT_PORT}'. Must be an integer between 1 and 65535."
+    exit 1
+  fi
+  ENDPOINT_PORT="$((10#$ENDPOINT_PORT))"
 fi
 if [[ ! "$MTU" =~ ^[0-9]+$ ]] || (( 10#$MTU < 576 || 10#$MTU > 9000 )); then
   log "ERROR: Invalid PIAWG_MTU '${MTU}'. Must be an integer between 576 and 9000."
   exit 1
 fi
+MTU="$((10#$MTU))"
 if [[ -z "$DNS1" || ! "$DNS1" =~ ^[a-zA-Z0-9.:,[:space:]_-]+$ ]] || [[ -n "$DNS2" && ! "$DNS2" =~ ^[a-zA-Z0-9.:,[:space:]_-]+$ ]]; then
   log "ERROR: Invalid PIAWG_DNS1 or PIAWG_DNS2 format."
   exit 1
@@ -156,6 +165,7 @@ if [[ ! "$KEEPALIVE" =~ ^[0-9]+$ ]] || (( 10#$KEEPALIVE > 65535 )); then
   log "ERROR: Invalid PIAWG_KEEPALIVE '${KEEPALIVE}'. Must be an integer between 0 and 65535."
   exit 1
 fi
+KEEPALIVE="$((10#$KEEPALIVE))"
 if [[ "$USE_PSK" != "0" && "$USE_PSK" != "1" ]]; then
   log "ERROR: Invalid PIAWG_USE_PSK '${PIAWG_USE_PSK:-}'. Expected 1/true/yes or 0/false/no."
   exit 1
