@@ -255,25 +255,58 @@ resolve_server_pub() {
   fi
 }
 
+is_valid_subnet() {
+  local s="$1"
+  [[ "$s" =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]] || return 1
+  local o1 o2 o3
+  IFS='.' read -r o1 o2 o3 <<< "$s"
+  (( 10#$o1 <= 255 && 10#$o2 <= 255 && 10#$o3 <= 255 ))
+}
+
+read_iface_key() {
+  local key="$1"
+  KEY="$key" awk '
+    BEGIN { k = ENVIRON["KEY"] }
+    /^\[Interface\][ \t]*(#.*)?$/ { in_i=1; next }
+    /^\[/ { in_i=0; next }
+    in_i {
+      line = $0
+      sub(/[ \t]*#.*$/, "", line)
+      if (line ~ "^[ \t]*" k "[ \t]*=") {
+        sub("^[ \t]*" k "[ \t]*=[ \t]*", "", line)
+        gsub(/[ \t\r]+$/, "", line)
+        print line
+        exit
+      }
+    }
+  ' "$CONF"
+}
+
 get_server_listen_port() {
   local p
-  p=$(awk -F' *= *' '/^ListenPort[ \t]*=/{print $2; exit}' "$CONF" | tr -d ' \r')
+  p="$(read_iface_key "ListenPort")"
   echo "${p:-${PORT:-443}}"
 }
 
 get_server_mtu() {
   local mtu
-  mtu=$(awk '
-    /^\[Interface\]/ { in_i=1; next }
-    /^\[/ { in_i=0 }
-    in_i && /^MTU[ \t]*=/ {
-      sub(/^MTU[ \t]*=[ \t]*/, "", $0)
-      gsub(/[ \t\r]+$/, "", $0)
-      print $0
-      exit
-    }
-  ' "$CONF")
+  mtu="$(read_iface_key "MTU")"
   echo "${mtu:-$DEFAULT_MTU}"
+}
+
+get_server_subnet() {
+  local addr sub=""
+  addr="$(read_iface_key "Address")"
+  if [[ -n "$addr" ]]; then
+    sub="${addr%%,*}"
+    sub="${sub%%/*}"
+    if [[ "$sub" =~ ^([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3})\.[0-9]{1,3}$ ]]; then
+      sub="${BASH_REMATCH[1]}"
+    else
+      sub=""
+    fi
+  fi
+  echo "${sub:-$SUBNET}"
 }
 
 sync_awg() {
@@ -569,7 +602,7 @@ cmd_debug() {
   local listen_port
   listen_port=$(get_server_listen_port)
 
-  if ip link show "$IFACE" &>/dev/null && ip link show "$IFACE" | grep -q "UP"; then
+  if ip link show "$IFACE" &>/dev/null && ip link show "$IFACE" | grep -qE "<([^>]*,)?UP(,|>)"; then
     echo -e "  [\e[1;32mOK\e[0m]   Interface ${IFACE} is UP"
   else
     echo -e "  [\e[1;31mFAIL\e[0m] Interface ${IFACE} is DOWN or missing"
@@ -1017,8 +1050,9 @@ ADD_HELP
     exit 1
   fi
 
-  if [[ ! "$SUBNET" =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]]; then
-    err "Invalid PIAWG_SUBNET '${SUBNET}'. Expected 3-octet IPv4 prefix (e.g. 10.8.1)."
+  SUBNET="$(get_server_subnet)"
+  if ! is_valid_subnet "$SUBNET"; then
+    err "Invalid subnet '${SUBNET}'. Expected valid 3-octet IPv4 prefix (e.g. 10.8.1)."
     exit 1
   fi
 

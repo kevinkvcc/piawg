@@ -79,6 +79,14 @@ escape_dq() {
   printf '%s' "$s"
 }
 
+is_valid_subnet() {
+  local s="$1"
+  [[ "$s" =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]] || return 1
+  local o1 o2 o3
+  IFS='.' read -r o1 o2 o3 <<< "$s"
+  (( 10#$o1 <= 255 && 10#$o2 <= 255 && 10#$o3 <= 255 ))
+}
+
 is_valid_ipv4_cidr() {
   local cidr="$1"
   [[ "$cidr" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}(/[0-9]{1,2})?$ ]] || return 1
@@ -118,8 +126,8 @@ if [[ -n "$HOST" && ! "$HOST" =~ ^[a-zA-Z0-9.:_-]+$ ]]; then
   log "ERROR: Invalid PIAWG_HOST '${HOST}'. Only hostname, IPv4, or IPv6 characters are allowed."
   exit 1
 fi
-if [[ ! "$SUBNET" =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]]; then
-  log "ERROR: Invalid PIAWG_SUBNET '${PIAWG_SUBNET:-}'. Use a 3-octet IPv4 prefix (e.g. 10.8.1) or /24 CIDR (e.g. 10.8.1.0/24)."
+if ! is_valid_subnet "$SUBNET"; then
+  log "ERROR: Invalid PIAWG_SUBNET '${PIAWG_SUBNET:-}'. Use a valid 3-octet IPv4 prefix (e.g. 10.8.1) or /24 CIDR (e.g. 10.8.1.0/24)."
   exit 1
 fi
 if [[ ! "$PORT" =~ ^[0-9]+$ ]] || (( 10#$PORT < 1 || 10#$PORT > 65535 )); then
@@ -232,11 +240,61 @@ upsert_setup_var() {
   mv -f "$tmp_sv" "$file"
 }
 
+read_iface_key() {
+  local file="$1" key="$2"
+  KEY="$key" awk '
+    BEGIN { k = ENVIRON["KEY"] }
+    /^\[Interface\][ \t]*(#.*)?$/ { in_i=1; next }
+    /^\[/ { in_i=0; next }
+    in_i {
+      line = $0
+      sub(/[ \t]*#.*$/, "", line)
+      if (line ~ "^[ \t]*" k "[ \t]*=") {
+        sub("^[ \t]*" k "[ \t]*=[ \t]*", "", line)
+        gsub(/[ \t\r]+$/, "", line)
+        print line
+        exit
+      }
+    }
+  ' "$file"
+}
+
+upsert_iface_key() {
+  local file="$1" key="$2" val="$3"
+  local tmp_conf
+  tmp_conf=$(mktemp "${DIR}/.${IFACE}.conf.XXXXXX")
+  KEY="$key" VAL="$val" awk '
+    BEGIN { k = ENVIRON["KEY"]; v = ENVIRON["VAL"]; in_i = 0; replaced = 0 }
+    /^\[Interface\][ \t]*(#.*)?$/ { in_i = 1; print; next }
+    /^\[/ {
+      if (in_i && !replaced) { print k " = " v; replaced = 1 }
+      in_i = 0; print; next
+    }
+    in_i && $0 ~ "^[ \t]*" k "[ \t]*=" {
+      if (!replaced) { print k " = " v; replaced = 1 }
+      next
+    }
+    { print }
+    END {
+      if (in_i && !replaced) print k " = " v
+    }
+  ' "$file" > "$tmp_conf"
+  chmod 600 "$tmp_conf" 2>/dev/null || true
+  mv -f "$tmp_conf" "$file"
+}
+
 sync_existing_server_conf() {
-  local egress_dev cur_port cur_mtu cur_sub tmp_conf
-  cur_port=$(awk -F' *= *' '/^ListenPort[ \t]*=/{print $2; exit}' "$CONF" | tr -d ' \r')
-  cur_mtu=$(awk '/^\[Interface\]/{i=1;next}/^\[/{i=0} i && /^MTU[ \t]*=/{sub(/^MTU[ \t]*=[ \t]*/,""); gsub(/[ \t\r]+$/,""); print; exit}' "$CONF")
-  cur_sub=$(awk '/^\[Interface\]/{i=1;next}/^\[/{i=0} i && /^Address[ \t]*=/{sub(/^Address[ \t]*=[ \t]*/,""); sub(/\/.*/,""); sub(/\.[0-9]+$/,""); print; exit}' "$CONF")
+  local egress_dev cur_port cur_mtu cur_addr cur_sub tmp_conf
+  cur_port="$(read_iface_key "$CONF" "ListenPort")"
+  cur_mtu="$(read_iface_key "$CONF" "MTU")"
+  cur_addr="$(read_iface_key "$CONF" "Address")"
+  cur_sub="${cur_addr%%,*}"
+  cur_sub="${cur_sub%%/*}"
+  if [[ "$cur_sub" =~ ^([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3})\.[0-9]{1,3}$ ]]; then
+    cur_sub="${BASH_REMATCH[1]}"
+  else
+    cur_sub=""
+  fi
   cur_sub="${cur_sub:-$SUBNET}"
 
   if [[ "$HAS_ENV_SUBNET" == "1" && -n "${PIAWG_SUBNET:-}" && "$SUBNET" != "$cur_sub" ]]; then
@@ -244,28 +302,12 @@ sync_existing_server_conf() {
   fi
 
   if [[ "$HAS_ENV_PORT" == "1" && -n "${PIAWG_PORT:-}" && "$PORT" != "$cur_port" ]]; then
-    tmp_conf=$(mktemp "${DIR}/.${IFACE}.conf.XXXXXX")
-    awk -v p="$PORT" '
-      /^\[Interface\]/ { in_i=1; print; next }
-      /^\[/ { in_i=0; print; next }
-      in_i && /^ListenPort[ \t]*=/ { print "ListenPort = " p; next }
-      { print }
-    ' "$CONF" > "$tmp_conf"
-    chmod 600 "$tmp_conf" 2>/dev/null || true
-    mv -f "$tmp_conf" "$CONF"
+    upsert_iface_key "$CONF" "ListenPort" "$PORT"
     log "Updated ListenPort in ${CONF}: ${cur_port:-unset} -> ${PORT} (remember to update Endpoint port on existing clients if any)"
   fi
 
   if [[ "$HAS_ENV_MTU" == "1" && -n "${PIAWG_MTU:-}" && "$MTU" != "$cur_mtu" ]]; then
-    tmp_conf=$(mktemp "${DIR}/.${IFACE}.conf.XXXXXX")
-    awk -v m="$MTU" '
-      /^\[Interface\]/ { in_i=1; print; next }
-      /^\[/ { in_i=0; print; next }
-      in_i && /^MTU[ \t]*=/ { print "MTU = " m; next }
-      { print }
-    ' "$CONF" > "$tmp_conf"
-    chmod 600 "$tmp_conf" 2>/dev/null || true
-    mv -f "$tmp_conf" "$CONF"
+    upsert_iface_key "$CONF" "MTU" "$MTU"
     log "Updated MTU in ${CONF}: ${cur_mtu:-unset} -> ${MTU} (run 'piawg -obfs' to sync existing client configs)"
   fi
 
@@ -275,12 +317,12 @@ sync_existing_server_conf() {
     POST_DOWN_RULE=""
     build_nat_rules "$cur_sub" "$egress_dev" "$LAN_BYPASS"
     local cur_postup
-    cur_postup=$(awk '/^\[Interface\]/{i=1;next}/^\[/{i=0} i && /^PostUp[ \t]*=.*MASQUERADE/{sub(/^PostUp[ \t]*=[ \t]*/,""); print; exit}' "$CONF")
+    cur_postup=$(awk '/^\[Interface\][ \t]*(#.*)?$/{i=1;next}/^\[/{i=0} i && /^PostUp[ \t]*=.*MASQUERADE/{sub(/^PostUp[ \t]*=[ \t]*/,""); gsub(/[ \t\r]+$/,""); print; exit}' "$CONF")
     if [[ -n "$cur_postup" && "$cur_postup" != "$POST_UP_RULE" ]]; then
       tmp_conf=$(mktemp "${DIR}/.${IFACE}.conf.XXXXXX")
       NEW_UP="$POST_UP_RULE" NEW_DOWN="$POST_DOWN_RULE" awk '
         BEGIN { up = ENVIRON["NEW_UP"]; down = ENVIRON["NEW_DOWN"] }
-        /^\[Interface\]/ { in_i=1; print; next }
+        /^\[Interface\][ \t]*(#.*)?$/ { in_i=1; print; next }
         /^\[/ { in_i=0; print; next }
         in_i && /^PostUp[ \t]*=.*MASQUERADE/ { print "PostUp = " up; next }
         in_i && /^PostDown[ \t]*=.*MASQUERADE/ { print "PostDown = " down; next }
@@ -292,15 +334,39 @@ sync_existing_server_conf() {
     fi
   else
     local cur_egress
-    cur_egress=$(awk '/^\[Interface\]/{i=1;next}/^\[/{i=0} i && /^PostUp[ \t]*=.*MASQUERADE/{if (match($0, /-o [^ ]+ -j MASQUERADE/)) { s=substr($0, RSTART+3, RLENGTH-17); print s; exit }}' "$CONF")
+    cur_egress=$(awk '
+      /^\[Interface\][ \t]*(#.*)?$/ { in_i=1; next }
+      /^\[/ { in_i=0; next }
+      in_i && /^PostUp[ \t]*=.*MASQUERADE/ {
+        n = split($0, cmds, ";")
+        for (c = 1; c <= n; c++) {
+          if (cmds[c] ~ /MASQUERADE/) {
+            m = split(cmds[c], tok, /[ \t]+/)
+            for (j = 1; j < m; j++) {
+              if (tok[j] == "-o") { print tok[j+1]; exit }
+            }
+          }
+        }
+      }
+    ' "$CONF")
     if [[ -n "$cur_egress" && "$cur_egress" != "$egress_dev" ]]; then
       tmp_conf=$(mktemp "${DIR}/.${IFACE}.conf.XXXXXX")
-      awk -v dev="$egress_dev" '
-        /^\[Interface\]/ { in_i=1; print; next }
+      OLD_DEV="$cur_egress" NEW_DEV="$egress_dev" awk '
+        BEGIN { old_d = ENVIRON["OLD_DEV"]; new_d = ENVIRON["NEW_DEV"] }
+        /^\[Interface\][ \t]*(#.*)?$/ { in_i=1; print; next }
         /^\[/ { in_i=0; print; next }
         in_i && /^Post(Up|Down)[ \t]*=.*MASQUERADE/ {
-          sub(/-o [^ ]+ -j MASQUERADE/, "-o " dev " -j MASQUERADE")
-          print
+          n = split($0, cmds, ";")
+          out = ""
+          for (c = 1; c <= n; c++) {
+            seg = cmds[c]
+            if (seg ~ /MASQUERADE/) {
+              sub("-o[ \t]+" old_d "([ \t]|$)", "-o " new_d " ", seg)
+              gsub(/[ \t]+$/, "", seg)
+            }
+            out = (c == 1 ? seg : out ";" seg)
+          }
+          print out
           next
         }
         { print }

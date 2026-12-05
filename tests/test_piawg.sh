@@ -320,5 +320,42 @@ REAL_AWG="$MOCK_AWG" \
 grep -q -- "-o ppp0 -j MASQUERADE" "$PPPOE_DIR/awg0.conf" || fail "entrypoint failed to parse 'dev ppp0' from via-less default route"
 pass "boolean PIAWG_USE_PSK, dynamic/PPPoE egress NIC sync, conntrack rules & qrencode error check"
 
+# 15. Parsing hardening: tabs/inline comments, octet <= 255, awg0.conf Address precedence, missing MTU insert, reordered -o egress
+PARSE_DIR="$TMP_ROOT/parse_hardening"
+PIAWG_ENTRYPOINT_INIT_ONLY=1 \
+PIAWG_EGRESS_DEV="eth0" \
+PIAWG_DIR="$PARSE_DIR" \
+PIAWG_HOST="vpn.example.com" \
+REAL_AWG="$MOCK_AWG" \
+  "$ENTRYPOINT_BIN" >/dev/null
+
+# Reject out-of-range IPv4 octets in PIAWG_SUBNET
+if PIAWG_ENTRYPOINT_INIT_ONLY=1 PIAWG_DIR="$TMP_ROOT/badsub" PIAWG_SUBNET="300.1.1" REAL_AWG="$MOCK_AWG" "$ENTRYPOINT_BIN" &>/dev/null; then
+  fail "entrypoint accepted out-of-range PIAWG_SUBNET=300.1.1"
+fi
+
+# Tab + inline comment on ListenPort, hand-edited Address subnet, missing MTU, reordered -o flag
+sed -i 's/^ListenPort = 443$/ListenPort\t=\t51822   # custom port/' "$PARSE_DIR/awg0.conf"
+sed -i 's|^Address = 10.8.1.1/24$|Address = 10.50.0.1/24 # custom subnet|' "$PARSE_DIR/awg0.conf"
+sed -i '/^MTU = /d' "$PARSE_DIR/awg0.conf"
+sed -i 's|-o eth0 -j MASQUERADE|-j MASQUERADE   -o   eth0|' "$PARSE_DIR/awg0.conf"
+
+# Restart with PIAWG_MTU=1360 & new egress ens18 -> inserts missing MTU and swaps reordered -o eth0 -> ens18
+PIAWG_ENTRYPOINT_INIT_ONLY=1 \
+PIAWG_EGRESS_DEV="ens18" \
+PIAWG_MTU="1360" \
+PIAWG_DIR="$PARSE_DIR" \
+REAL_AWG="$MOCK_AWG" \
+  "$ENTRYPOINT_BIN" >/dev/null
+grep -q "^MTU = 1360$" "$PARSE_DIR/awg0.conf" || fail "entrypoint did not insert missing MTU into existing awg0.conf"
+grep -q -- "-o ens18" "$PARSE_DIR/awg0.conf" || fail "entrypoint did not update reordered -o eth0 to ens18"
+
+# piawg -a must parse clean port 51822 (no tab/comment) and follow awg0.conf subnet 10.50.0
+PIAWG_DIR="$PARSE_DIR" "$PIAWG_BIN" -a parseclient -y >/dev/null
+grep -q "^Endpoint = vpn.example.com:51822$" "$PARSE_DIR/configs/parseclient.conf" || fail "piawg -a failed to strip tab/comment from ListenPort"
+grep -q "^Address = 10.50.0.2/32$" "$PARSE_DIR/configs/parseclient.conf" || fail "piawg -a did not follow awg0.conf Address subnet 10.50.0"
+grep -q "^MTU = 1360$" "$PARSE_DIR/configs/parseclient.conf" || fail "piawg -a did not pick up inserted MTU 1360"
+pass "parsing hardening: tabs/comments, subnet <=255, awg0.conf Address precedence, missing MTU insert & reordered -o"
+
 echo ""
 echo "ALL DOCKER TESTS PASSED!"

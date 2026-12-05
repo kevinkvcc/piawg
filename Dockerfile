@@ -37,7 +37,7 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends \
     bash \
     bash-completion \
-    bsdmainutils \
+    bsdextrautils \
     ca-certificates \
     iproute2 \
     iptables \
