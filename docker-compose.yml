@@ -30,3 +30,5 @@ services:
       - PIAWG_USE_PSK=${PIAWG_USE_PSK:-1}
       # Optional: comma-separated LAN CIDRs to bypass NAT (e.g. 192.168.1.0/24)
       - PIAWG_LAN_BYPASS=${PIAWG_LAN_BYPASS:-}
+      # Optional: override auto-detected egress interface for NAT (mainly for multi-NIC host mode)
+      - PIAWG_EGRESS_DEV=${PIAWG_EGRESS_DEV:-}
