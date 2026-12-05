@@ -89,9 +89,9 @@ docker exec -it piawg piawg -obfs
 
 ### Built-in TCP MSS Clamping (Fixes Hanging Websites on UTR)
 
-Because AmneziaWG obfuscation adds extra UDP header overhead (and travel networks such as hotel Wi-Fi or LTE often have lower path MTUs), clients behind a **UniFi Travel Router** can suffer from packet fragmentation where the VPN connects and pings succeed, but certain HTTPS websites or apps fail to load.
+When using a **UniFi Travel Router** over VPN (even with standard WireGuard, and especially with AmneziaWG's extra obfuscation overhead on hotel Wi-Fi or LTE), devices behind the router often experience Path MTU issues where the VPN connects and pings succeed, but certain HTTPS websites or apps hang or fail to load.
 
-PiAWG automatically configures **TCP MSS Clamping** (`iptables -I FORWARD 1 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu`) alongside the default `MTU = 1350`, dynamically adjusting TCP packet sizes to fit the tunnel without manual router tweaking.
+PiAWG automatically configures server-side **TCP MSS Clamping** (`iptables -I FORWARD 1 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu`) alongside the default `MTU = 1350`, dynamically adjusting TCP packet sizes to fit the tunnel without manual router tweaking.
 
 ### Optional: UniFi Travel Router (UTR) TTL Tip
 
