@@ -68,12 +68,22 @@ Because **UniFi Travel Router** does not fully support all AmneziaWG 2.0 extensi
 | `I1` | AWG 1.5 | QUIC-like Custom Protocol Signature (CPS) packet |
 | `S3`, `S4` | AWG 2.0 | Standard padding (`S3 = 16`, `S4 = 24`) |
 
-### Customizing for Strict AWG 1.5 or Other Routers
+### Customizing for Strict AWG 1.5 or Full AWG 2.0
 
-- **Do not use range syntax (`min-max`) in `H1`–`H4`** if you connect from a UniFi Travel Router (`piawg -d` will warn if range syntax is detected).
-- If your firmware or client requires strict **AWG 1.5** (for example, if it rejects `S3` / `S4`), edit `./data/awg0.conf`, remove the `S3` and `S4` lines, restart the container, and sync all existing client configs automatically:
+- **UniFi Travel Router compatibility**: Keep `H1`–`H4` as single fixed integers—**do not** use `min-max` ranges (`piawg -d` will warn if range syntax is detected).
+- **Strict AWG 1.5** (if a router or older client rejects `S3` / `S4`): Edit `./data/awg0.conf`, remove the `S3` and `S4` lines, then sync and reload:
   ```bash
   docker compose restart
+  docker exec -it piawg piawg -obfs
+  ```
+- **Full AWG 2.0** (if you do **not** need UniFi Travel Router compatibility and all your clients support AWG 2.0): Edit `./data/awg0.conf` and replace `H1`–`H4` with four **non-overlapping** 32-bit `min-max` ranges (values `> 4` and `<= 4294967295`), then run `piawg -obfs` to sync all clients and live-reload the server:
+  ```ini
+  H1 = 100000000-199999999
+  H2 = 200000000-299999999
+  H3 = 300000000-399999999
+  H4 = 400000000-499999999
+  ```
+  ```bash
   docker exec -it piawg piawg -obfs
   ```
 
