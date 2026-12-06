@@ -87,7 +87,7 @@ After editing `./data/awg0.conf`, restart the container and sync all existing cl
 
 ```bash
 docker compose restart
-docker exec -it piawg piawg -obfs
+docker exec -it piawg piawg -sync
 ```
 
 ### Built-in TCP MSS Clamping (Fixes Hanging Websites on UTR)
@@ -116,7 +116,7 @@ piawg -off, off      Disable one or more clients without deleting keys (-v to li
 piawg -on,  on       Re-enable one or more disabled clients (-v to list disabled)
 piawg -bk, backup    Backup /etc/amnezia/amneziawg/ to ./data/backups/ (600 .tgz archive)
 piawg -rs, restore   Restore server config, keys & clients from ./data/backups/
-piawg -obfs, obfs    Sync server obfuscation params & MTU to all existing client .conf files
+piawg -sync, sync    Sync server Endpoint, MTU & obfuscation params to all client .conf files
 piawg -h,  help      Show help dialog
 ```
 

@@ -276,6 +276,33 @@ upsert_setup_var() {
   mv -f "$tmp_sv" "$file"
 }
 
+read_setup_var() {
+  local file="$1" key="$2"
+  [[ -f "$file" ]] || return 0
+  KEY="$key" awk '
+    BEGIN { k = ENVIRON["KEY"] }
+    index($0, k "=") == 1 {
+      v = substr($0, length(k) + 2)
+      sub(/\r$/, "", v)
+      gsub(/^[ \t]+|[ \t]+$/, "", v)
+      if ((substr(v, 1, 1) == "\"" && substr(v, length(v), 1) == "\"") || (substr(v, 1, 1) == "\x27" && substr(v, length(v), 1) == "\x27")) {
+        v = substr(v, 2, length(v) - 2)
+      }
+      print v
+      exit
+    }
+  ' "$file"
+}
+
+format_endpoint() {
+  local h="$1" p="$2"
+  if [[ "$h" == *:* ]]; then
+    printf '[%s]:%s\n' "$h" "$p"
+  else
+    printf '%s:%s\n' "$h" "$p"
+  fi
+}
+
 read_iface_key() {
   local file="$1" key="$2"
   KEY="$key" awk '
@@ -339,12 +366,12 @@ sync_existing_server_conf() {
 
   if [[ "$HAS_ENV_PORT" == "1" && -n "${PIAWG_PORT:-}" && "$PORT" != "$cur_port" ]]; then
     upsert_iface_key "$CONF" "ListenPort" "$PORT"
-    log "Updated ListenPort in ${CONF}: ${cur_port:-unset} -> ${PORT} (remember to update Endpoint port on existing clients if any)"
+    log "Updated ListenPort in ${CONF}: ${cur_port:-unset} -> ${PORT}"
   fi
 
   if [[ "$HAS_ENV_MTU" == "1" && -n "${PIAWG_MTU:-}" && "$MTU" != "$cur_mtu" ]]; then
     upsert_iface_key "$CONF" "MTU" "$MTU"
-    log "Updated MTU in ${CONF}: ${cur_mtu:-unset} -> ${MTU} (run 'piawg -obfs' to sync existing client configs)"
+    log "Updated MTU in ${CONF}: ${cur_mtu:-unset} -> ${MTU} (run 'piawg -sync' to sync existing client configs)"
   fi
 
   egress_dev="$(detect_egress_dev)"
@@ -460,6 +487,21 @@ init_if_needed() {
   chown 0:0 "$DIR" "$KEYS_DIR" "$CONFIGS_DIR" "$BACKUP_DIR" 2>/dev/null || true
   chmod 700 "$DIR" "$KEYS_DIR" "$CONFIGS_DIR" "$BACKUP_DIR" 2>/dev/null || true
 
+  # Snapshot existing effective external Endpoint before syncing so we can warn if it changed
+  local had_existing=0 old_host="" old_listen_port="" old_ep_port="" old_pub_port="" old_endpoint=""
+  if [[ -f "$CONF" && -f "$SETUP_VARS" ]]; then
+    had_existing=1
+    old_host="$(read_setup_var "$SETUP_VARS" "PIAWG_HOST")"
+    old_listen_port="$(read_iface_key "$CONF" "ListenPort")"
+    old_listen_port="${old_listen_port:-$(read_setup_var "$SETUP_VARS" "PIAWG_PORT")}"
+    old_listen_port="${old_listen_port:-443}"
+    old_ep_port="$(read_setup_var "$SETUP_VARS" "PIAWG_ENDPOINT_PORT")"
+    old_pub_port="${old_ep_port:-$old_listen_port}"
+    if [[ -n "$old_host" ]]; then
+      old_endpoint="$(format_endpoint "$old_host" "$old_pub_port")"
+    fi
+  fi
+
   # 1. Server keys
   if [[ ! -f "$KEYS_DIR/server_priv" || ! -f "$KEYS_DIR/server_pub" ]]; then
     log "Generating server keypair..."
@@ -541,6 +583,21 @@ EOF
     fi
   else
     sync_existing_setup_vars
+  fi
+
+  if (( had_existing == 1 )) && [[ -n "$old_endpoint" ]]; then
+    local new_host new_listen_port new_ep_port new_pub_port new_endpoint=""
+    new_host="$(read_setup_var "$SETUP_VARS" "PIAWG_HOST")"
+    new_listen_port="$(read_iface_key "$CONF" "ListenPort")"
+    new_listen_port="${new_listen_port:-443}"
+    new_ep_port="$(read_setup_var "$SETUP_VARS" "PIAWG_ENDPOINT_PORT")"
+    new_pub_port="${new_ep_port:-$new_listen_port}"
+    if [[ -n "$new_host" ]]; then
+      new_endpoint="$(format_endpoint "$new_host" "$new_pub_port")"
+      if [[ "$new_endpoint" != "$old_endpoint" ]]; then
+        log "Updated Client Endpoint: ${old_endpoint} -> ${new_endpoint} (run 'piawg -sync' to update existing client configs & QR codes)"
+      fi
+    fi
   fi
 }
 

@@ -25,8 +25,8 @@ _piawg() {
   cur="${COMP_WORDS[COMP_CWORD]}"
   cmd="${COMP_WORDS[1]:-}"
 
-  dashopts="-a -c -d -l -qr -s -r -off -on -bk -rs -obfs -h"
-  wordopts="add clients debug list qrcode show remove off on backup restore obfs help"
+  dashopts="-a -c -d -l -qr -s -r -off -on -bk -rs -sync -h"
+  wordopts="add clients debug list qrcode show remove off on backup restore sync help"
 
   if (( COMP_CWORD == 1 )); then
     if [[ "$cur" == -* ]]; then
@@ -86,7 +86,7 @@ _piawg() {
       mapfile -t COMPREPLY < <(compgen -W "-n --name --psk --no-psk -y --yes -h --help" -- "$cur")
       return 0
       ;;
-    -obfs|--obfs|obfs)
+    -sync|--sync|sync)
       mapfile -t COMPREPLY < <(compgen -W "--dry-run -h --help" -- "$cur")
       return 0
       ;;

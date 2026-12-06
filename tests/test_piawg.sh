@@ -147,19 +147,22 @@ show_multi=$("$PIAWG_BIN" -s alice bob)
 echo "$show_multi" | grep -q "Address = 10.9.0.2/32" && echo "$show_multi" | grep -q "Address = 10.9.0.3/32" || fail "piawg -s alice bob failed"
 pass "list (-l) and show (-s) support name, direct index, and multi-client"
 
-# 7. Sync obfuscation params & MTU (-obfs): preserves backslashes in I1 and original mtime
+# 7. Sync server Endpoint, MTU & obfuscation params (-sync): preserves backslashes in I1 and original mtime
 touch -d "2025-01-02 03:04:05" "$TEST_DIR/configs/alice.conf"
 orig_mtime=$(stat -c '%Y' "$TEST_DIR/configs/alice.conf")
 sed -i 's/^MTU = 1320$/MTU = 1340/' "$TEST_DIR/awg0.conf"
 sed -i 's/^I1 = .*/I1 = <b 0x01><t \\n\\t>/' "$TEST_DIR/awg0.conf"
-"$PIAWG_BIN" -obfs --dry-run >/dev/null
-grep -q "MTU = 1320" "$TEST_DIR/configs/alice.conf" || fail "-obfs --dry-run modified alice.conf"
-"$PIAWG_BIN" -obfs >/dev/null
-grep -q "MTU = 1340" "$TEST_DIR/configs/alice.conf" || fail "-obfs did not update MTU in alice.conf"
-grep -Fq 'I1 = <b 0x01><t \n\t>' "$TEST_DIR/configs/alice.conf" || fail "-obfs mangled backslashes in I1"
-[[ "$(stat -c '%Y' "$TEST_DIR/configs/alice.conf")" == "$orig_mtime" ]] || fail "-obfs overwrote alice.conf mtime"
-grep -q "MTU = 1340" "$EXPORT_DIR/alice.conf" || fail "-obfs did not update exported alice.conf"
-pass "-obfs updates MTU & obfs params (preserving backslashes, mtime, keys, PSK)"
+"$PIAWG_BIN" -sync --dry-run >/dev/null
+grep -q "MTU = 1320" "$TEST_DIR/configs/alice.conf" || fail "-sync --dry-run modified alice.conf"
+"$PIAWG_BIN" -sync >/dev/null
+grep -q "MTU = 1340" "$TEST_DIR/configs/alice.conf" || fail "-sync did not update MTU in alice.conf"
+grep -Fq 'I1 = <b 0x01><t \n\t>' "$TEST_DIR/configs/alice.conf" || fail "-sync mangled backslashes in I1"
+[[ "$(stat -c '%Y' "$TEST_DIR/configs/alice.conf")" == "$orig_mtime" ]] || fail "-sync overwrote alice.conf mtime"
+grep -q "MTU = 1340" "$EXPORT_DIR/alice.conf" || fail "-sync did not update exported alice.conf"
+if "$PIAWG_BIN" -obfs &>/dev/null; then
+  fail "removed -obfs command should fail"
+fi
+pass "-sync updates MTU & obfs params (preserving backslashes, mtime, keys, PSK) and removes -obfs"
 
 # 8. Off / On toggle (multi-client, -v disabled list, multi-index snapshot, empty disabled prompt)
 "$PIAWG_BIN" -off alice bob -y >/dev/null
@@ -357,7 +360,7 @@ grep -q "^Address = 10.50.0.2/32$" "$PARSE_DIR/configs/parseclient.conf" || fail
 grep -q "^MTU = 1360$" "$PARSE_DIR/configs/parseclient.conf" || fail "piawg -a did not pick up inserted MTU 1360"
 pass "parsing hardening: tabs/comments, subnet <=255, awg0.conf Address precedence, missing MTU insert & reordered -o"
 
-# 16. Optional PIAWG_ENDPOINT_PORT override (whitespace/leading-zero safe, piawg -d display & piawg -obfs Endpoint sync)
+# 16. Optional PIAWG_ENDPOINT_PORT override (whitespace/leading-zero safe, piawg -d display, entrypoint Endpoint change notice & piawg -sync)
 EP_DIR="$TMP_ROOT/ep_port_test"
 PIAWG_ENTRYPOINT_INIT_ONLY=1 \
 PIAWG_EGRESS_DEV="eth0" \
@@ -373,21 +376,31 @@ grep -q "^Endpoint = vpn.example.com:51820$" "$EP_DIR/configs/unraidclient.conf"
 dbg_ep_out=$(PIAWG_DIR="$EP_DIR" "$PIAWG_BIN" -d 2>&1 || true)
 echo "$dbg_ep_out" | grep -q "Client Endpoint: vpn.example.com:51820 (mapped -> container UDP 443)" || fail "piawg -d did not display mapped Client Endpoint"
 
-# Clearing PIAWG_ENDPOINT_PORT="   " (blank spaces) + running piawg -obfs updates existing unraidclient.conf back to :443
-PIAWG_ENTRYPOINT_INIT_ONLY=1 \
+# Re-running with identical Endpoint should NOT emit Endpoint change warning
+no_chg_log=$(PIAWG_ENTRYPOINT_INIT_ONLY=1 PIAWG_DIR="$EP_DIR" PIAWG_HOST="vpn.example.com" PIAWG_PORT="443" PIAWG_ENDPOINT_PORT="51820" REAL_AWG="$MOCK_AWG" "$ENTRYPOINT_BIN")
+! echo "$no_chg_log" | grep -q "Updated Client Endpoint:" || fail "entrypoint falsely warned when Endpoint did not change"
+
+# Clearing PIAWG_ENDPOINT_PORT="   " (blank spaces) emits piawg -sync notice (51820 -> 443) and running piawg -sync updates existing unraidclient.conf back to :443
+clr_log=$(PIAWG_ENTRYPOINT_INIT_ONLY=1 \
 PIAWG_DIR="$EP_DIR" \
 PIAWG_ENDPOINT_PORT="   " \
 REAL_AWG="$MOCK_AWG" \
-  "$ENTRYPOINT_BIN" >/dev/null
-PIAWG_DIR="$EP_DIR" "$PIAWG_BIN" -obfs >/dev/null
-grep -q "^Endpoint = vpn.example.com:443$" "$EP_DIR/configs/unraidclient.conf" || fail "piawg -obfs did not sync updated Endpoint port to existing client"
+  "$ENTRYPOINT_BIN")
+echo "$clr_log" | grep -q "Updated Client Endpoint: vpn.example.com:51820 -> vpn.example.com:443 (run 'piawg -sync'" || fail "entrypoint did not emit piawg -sync notice on Endpoint port change"
+PIAWG_DIR="$EP_DIR" "$PIAWG_BIN" -sync >/dev/null
+grep -q "^Endpoint = vpn.example.com:443$" "$EP_DIR/configs/unraidclient.conf" || fail "piawg -sync did not sync updated Endpoint port to existing client"
+
+# Changing PIAWG_HOST and PIAWG_PORT (host/br0 style with empty PIAWG_ENDPOINT_PORT) also emits piawg -sync notice
+host_port_log=$(PIAWG_ENTRYPOINT_INIT_ONLY=1 PIAWG_DIR="$EP_DIR" PIAWG_HOST="new.example.com" PIAWG_PORT="51820" PIAWG_ENDPOINT_PORT="" REAL_AWG="$MOCK_AWG" "$ENTRYPOINT_BIN")
+echo "$host_port_log" | grep -q "Updated Client Endpoint: vpn.example.com:443 -> new.example.com:51820 (run 'piawg -sync'" || fail "entrypoint did not emit piawg -sync notice on Host/ListenPort change"
+PIAWG_ENTRYPOINT_INIT_ONLY=1 PIAWG_DIR="$EP_DIR" PIAWG_HOST="vpn.example.com" PIAWG_PORT="443" PIAWG_ENDPOINT_PORT="" REAL_AWG="$MOCK_AWG" "$ENTRYPOINT_BIN" >/dev/null
 PIAWG_DIR="$EP_DIR" "$PIAWG_BIN" -a defaultportclient -y >/dev/null
 grep -q "^Endpoint = vpn.example.com:443$" "$EP_DIR/configs/defaultportclient.conf" || fail "clearing PIAWG_ENDPOINT_PORT did not fall back to ListenPort 443"
 
 if PIAWG_ENTRYPOINT_INIT_ONLY=1 PIAWG_DIR="$TMP_ROOT/badep" PIAWG_ENDPOINT_PORT="99999" REAL_AWG="$MOCK_AWG" "$ENTRYPOINT_BIN" &>/dev/null; then
   fail "entrypoint accepted invalid PIAWG_ENDPOINT_PORT=99999"
 fi
-pass "optional PIAWG_ENDPOINT_PORT (whitespace/leading-zero safe, piawg -d display & -obfs Endpoint sync)"
+pass "optional PIAWG_ENDPOINT_PORT (whitespace/leading-zero safe, piawg -d display, Endpoint change notice & -sync)"
 
 # 17. Startup log filter removes expected userspace-fallback boilerplate while preserving real errors & exit codes
 MOCK_AWG_QUICK="$TMP_ROOT/mock_awg_quick"

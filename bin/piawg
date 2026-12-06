@@ -571,7 +571,7 @@ cmd_help() {
 :::   -on, on               Enable a client
 :::   -bk, backup           Backup AmneziaWG configs and client profiles
 :::   -rs, restore          Restore AmneziaWG configs and client profiles from backup
-::: -obfs, obfs             Sync server obfuscation params & MTU to all client confs
+::: -sync, sync             Sync server Endpoint, MTU & obfuscation params to all client confs
 :::    -h, help             Show this help dialog
 HELP
 }
@@ -1982,26 +1982,26 @@ PY
       echo "::: Run 'docker restart <container>' (or restart PiAWG in Unraid) so entrypoint.sh automatically:"
       echo "    1. Re-detects this host/Network Type's egress interface and re-applies PostUp/NAT rules."
       echo "    2. Re-syncs container environment variables (PIAWG_HOST, PIAWG_PORT, PIAWG_ENDPOINT_PORT, PIAWG_LAN_BYPASS)."
-      echo "::: If PIAWG_HOST or Endpoint port changed after migrating hosts/Network Type, also run 'piawg -obfs' afterward."
+      echo "::: If PIAWG_HOST or Endpoint port changed after migrating hosts/Network Type, also run 'piawg -sync' afterward."
     else
       echo "::: Run 'sudo systemctl restart awg-quick@${IFACE}' to apply all restored [Interface] and NAT rules."
     fi
   fi
 }
 
-cmd_sync_obfs() {
+cmd_sync() {
   require_conf
   local dry_run=0
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --dry-run) dry_run=1; shift ;;
       -h|--help)
-        echo "::: Usage: piawg -obfs [--dry-run]"
-        echo "::: Syncs active obfuscation params (Jc..I5) and MTU from ${IFACE}.conf to all client .conf files."
+        echo "::: Usage: piawg -sync [--dry-run]"
+        echo "::: Syncs active Endpoint, MTU, and obfuscation params (Jc..I5) from server config to all client .conf files."
         exit 0
         ;;
       *)
-        err "Unknown option '$1' for -obfs."
+        err "Unknown option '$1' for -sync."
         exit 1
         ;;
     esac
@@ -2417,10 +2417,10 @@ case "${1:-}" in
     shift
     cmd_restore "$@"
     ;;
-  -obfs|--obfs|obfs)
+  -sync|--sync|sync)
     [[ $EUID -ne 0 && "${PIAWG_NO_SUDO:-0}" != "1" ]] && exec sudo "$0" "$@"
     shift
-    cmd_sync_obfs "$@"
+    cmd_sync "$@"
     ;;
   -h|--help|help|"")
     cmd_help
