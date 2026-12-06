@@ -1,6 +1,7 @@
 .git
 .gitignore
 .github
+assets
 tests
 README.md
 docker-compose.yml

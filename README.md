@@ -1,6 +1,14 @@
-# PiAWG Docker (`piawg`)
+<p align="center">
+  <img src="assets/piawg-icon.png" alt="PiAWG Logo" width="128" height="128" />
+</p>
 
-Universal multi-arch (`linux/amd64` + `linux/arm64`) Docker image for **AmneziaWG** (`amneziawg-go` + `amneziawg-tools`) with a PiVPN-style management CLI (`piawg`), automatic key & obfuscation generation, QR code support, and **UniFi Travel Router** compatibility.
+<h1 align="center">PiAWG Docker (<code>piawg</code>)</h1>
+
+<p align="center">
+  Universal multi-arch (<code>linux/amd64</code> + <code>linux/arm64</code>) Docker image for <strong>AmneziaWG</strong> (<code>amneziawg-go</code> + <code>amneziawg-tools</code>) with a PiVPN-style management CLI (<code>piawg</code>), automatic key &amp; obfuscation generation, QR code support, and <strong>UniFi Travel Router</strong> compatibility.
+</p>
+
+---
 
 ## Features
 
@@ -156,6 +164,8 @@ sudo sysctl --system
 .
 ├── .github/workflows/
 │   └── docker-publish.yml   # Multi-arch (amd64 + arm64) auto-build & publish to GHCR
+├── assets/
+│   └── piawg-icon.png       # Project icon (256x256 RGBA PNG)
 ├── bin/
 │   └── piawg                # PiVPN-style management CLI bundled in the image
 ├── completions/
