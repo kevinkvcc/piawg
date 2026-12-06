@@ -1336,11 +1336,17 @@ cmd_backup() {
   base_dir_name="$(basename "$DIR")"
   local -a tar_excludes=(
     "--exclude=${base_dir_name}/backups"
-    "--exclude=${base_dir_name}/.piawg.lock"
+    "--exclude=${base_dir_name}/.*"
+    "--exclude=.DS_Store"
+    "--exclude=Thumbs.db"
+    "--exclude=desktop.ini"
+    "--exclude=._*"
   )
   if [[ "$target_dir" == "${DIR}/"* ]]; then
     tar_excludes+=("--exclude=${base_dir_name}/${target_dir#"${DIR}/"}")
   fi
+
+  acquire_lock
 
   local ts archive
   ts=$(date +%Y%m%d-%H%M%S)
@@ -1348,19 +1354,10 @@ cmd_backup() {
 
   # Record current Network Type (host / bridge / br0/macvlan) into setupVars.conf before archiving
   if [[ -f "$PIAWG_SETUP_VARS" && ! -L "$PIAWG_SETUP_VARS" ]]; then
-    local bk_net_mode tmp_sv
+    local bk_net_mode
     bk_net_mode="$(detect_net_mode)"
     if [[ -n "$bk_net_mode" && "$bk_net_mode" != "unknown" ]]; then
-      tmp_sv=$(mktemp "${DIR}/.setupVars.XXXXXX")
-      VAL="$bk_net_mode" awk '
-        BEGIN { v = ENVIRON["VAL"]; found = 0 }
-        index($0, "PIAWG_NET_MODE=") == 1 { print "PIAWG_NET_MODE=\"" v "\""; found = 1; next }
-        { print }
-        END { if (!found) print "PIAWG_NET_MODE=\"" v "\"" }
-      ' "$PIAWG_SETUP_VARS" > "$tmp_sv"
-      chmod 600 "$tmp_sv" 2>/dev/null || true
-      [[ $EUID -eq 0 ]] && chown 0:0 "$tmp_sv" 2>/dev/null || true
-      mv -f "$tmp_sv" "$PIAWG_SETUP_VARS"
+      upsert_setup_var_file "$PIAWG_SETUP_VARS" "PIAWG_NET_MODE" "$bk_net_mode"
     fi
   fi
 
@@ -1412,6 +1409,10 @@ detect_net_mode() {
     printf '%s\n' "$PIAWG_TEST_NET_MODE"
     return 0
   fi
+  if ip link show docker0 &>/dev/null; then
+    printf 'host\n'
+    return 0
+  fi
   local dev detail=""
   dev=$(ip route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
   if [[ -n "$dev" ]]; then
@@ -1421,11 +1422,28 @@ detect_net_mode() {
     elif [[ "$detail" =~ [[:space:]]veth[[:space:]] ]]; then
       printf 'bridge\n'; return 0
     fi
-  fi
-  if ip link show docker0 &>/dev/null || [[ -n "$dev" ]]; then
-    printf 'host\n'; return 0
+    printf 'host\n'
+    return 0
   fi
   printf 'unknown\n'
+}
+
+upsert_setup_var_file() {
+  local file="$1" key="$2" raw_val="$3"
+  [[ -f "$file" && ! -L "$file" ]] || return 0
+  local esc_val tmp_sv
+  esc_val="${raw_val//\\/\\\\}"
+  esc_val="${esc_val//\"/\\\"}"
+  tmp_sv=$(mktemp "${DIR}/.setupVars.XXXXXX")
+  KEY="$key" VAL="$esc_val" awk '
+    BEGIN { k = ENVIRON["KEY"]; v = ENVIRON["VAL"]; found = 0 }
+    index($0, k "=") == 1 { print k "=\"" v "\""; found = 1; next }
+    { print }
+    END { if (!found) print k "=\"" v "\"" }
+  ' "$file" > "$tmp_sv"
+  chmod 600 "$tmp_sv" 2>/dev/null || true
+  [[ $EUID -eq 0 ]] && chown 0:0 "$tmp_sv" 2>/dev/null || true
+  mv -f "$tmp_sv" "$file"
 }
 
 read_setup_var_from_file() {
@@ -1614,7 +1632,11 @@ PY
       exit 1
     fi
     echo ""
-    read -r -p "Select backup number to restore (1-${#backup_files[@]}, or q to cancel): " selection
+    if ! read -r -p "Select backup number to restore (1-${#backup_files[@]}, or q to cancel): " selection; then
+      echo ""
+      echo "::: Restore cancelled."
+      exit 0
+    fi
     if [[ -z "$selection" || "$selection" == "q" || "$selection" == "Q" ]]; then
       echo "::: Restore cancelled."
       exit 0
@@ -1653,36 +1675,42 @@ PY
     exit 1
   fi
 
-  if (( auto_yes == 0 )); then
-    local confirm=""
-    read -r -p "Restore '${chosen_name}' into '${DIR}'? This overwrites current configs and keys. [y/N]: " confirm
-    if [[ ! "$confirm" =~ ^[Yy]([Ee][Ss])?$ ]]; then
-      echo "::: Restore cancelled."
-      exit 0
-    fi
-  fi
-
   acquire_lock
+
+  if [[ -L "$DIR" || -L "$CONF" || -L "$PIAWG_SETUP_VARS" || -L "$KEYS_DIR" || -L "$CONFIGS_DIR" ]]; then
+    err "Refusing to restore: target directory or config path under '${DIR}' is a symlink."
+    exit 1
+  fi
 
   local stage_dir=""
   stage_dir=$(mktemp -d "${DIR}/.restore.XXXXXX")
   chmod 700 "$stage_dir"
   trap 'rm -rf "${stage_dir:-}"' RETURN
 
-  # Validate archive security (no path traversal, no symlinks/hardlinks/devices,
-  # whitelisted files only, size/count caps) and extract safely into staging dir.
+  # Validate archive security (compressed/uncompressed size caps, bounded header scan,
+  # no path traversal, no symlinks/hardlinks/devices, no duplicate paths, whitelisted files only)
+  # and extract safely into staging dir using O_NOFOLLOW BEFORE prompting for confirmation.
   if ! python3 - "$archive_path" "$stage_dir" "$IFACE" << 'PY'
-import os, posixpath, re, sys, tarfile
+import os, re, sys, tarfile
 
 archive_path, stage_dir, iface = sys.argv[1], sys.argv[2], sys.argv[3]
+MAX_ARCHIVE_BYTES = 20 * 1024 * 1024  # 20 MiB compressed cap
 MAX_MEMBERS = 2000
-MAX_BYTES = 50 * 1024 * 1024  # 50 MiB
+MAX_BYTES = 50 * 1024 * 1024          # 50 MiB uncompressed cap
 SAFE_FILE_RE = re.compile(r'^[A-Za-z0-9._-]{1,128}$')
 ALLOWED_ROOTS = {f"{iface}.conf", "setupVars.conf", "keys", "configs"}
+IGNORED_OS_JUNK = {".DS_Store", "Thumbs.db", "desktop.ini"}
 
 def fail(msg):
     sys.stderr.write(f"::: Error: Archive validation failed: {msg}\n")
     sys.exit(1)
+
+try:
+    st = os.lstat(archive_path)
+except OSError as e:
+    fail(f"cannot stat archive ({e})")
+if st.st_size > MAX_ARCHIVE_BYTES:
+    fail(f"archive file size exceeds safety limit ({MAX_ARCHIVE_BYTES // (1024*1024)} MiB)")
 
 try:
     tf = tarfile.open(archive_path, "r:gz")
@@ -1690,15 +1718,20 @@ except Exception as e:
     fail(f"cannot open gzip tar archive ({e})")
 
 with tf:
-    members = tf.getmembers()
-    if not members:
-        fail("archive is empty")
-    if len(members) > MAX_MEMBERS:
-        fail(f"too many archive entries ({len(members)} > {MAX_MEMBERS})")
-
-    total_bytes = 0
+    total_header_bytes = 0
     raw_items = []
-    for m in members:
+    member_count = 0
+    while True:
+        try:
+            m = tf.next()
+        except Exception as e:
+            fail(f"corrupt tar header ({e})")
+        if m is None:
+            break
+        member_count += 1
+        if member_count > MAX_MEMBERS:
+            fail(f"too many archive entries (> {MAX_MEMBERS})")
+
         if "\x00" in m.name:
             fail("null byte in member path")
         if m.issym() or m.islnk() or m.isdev() or m.ischr() or m.isblk() or m.isfifo():
@@ -1715,8 +1748,8 @@ with tf:
         if not parts:
             continue
 
-        total_bytes += max(0, m.size)
-        if total_bytes > MAX_BYTES:
+        total_header_bytes += max(0, m.size)
+        if total_header_bytes > MAX_BYTES:
             fail(f"uncompressed archive exceeds safety limit ({MAX_BYTES // (1024*1024)} MiB)")
         raw_items.append((m, parts))
 
@@ -1728,15 +1761,26 @@ with tf:
     strip_prefix = len(first_parts) == 1 and next(iter(first_parts)) not in ALLOWED_ROOTS
 
     validated = []
+    seen_files = set()
     has_iface_conf = False
     for m, parts in raw_items:
         rel_parts = parts[1:] if strip_prefix else parts
         if not rel_parts:
             continue
 
+        leaf = rel_parts[-1]
+        if m.isfile() and (leaf in IGNORED_OS_JUNK or leaf.startswith("._")):
+            continue
+
         top = rel_parts[0]
         if top not in ALLOWED_ROOTS:
             fail(f"unexpected path in archive: '{'/'.join(rel_parts)}'")
+
+        rel_key = "/".join(rel_parts)
+        if m.isfile():
+            if rel_key in seen_files:
+                fail(f"duplicate file entry in archive: '{rel_key}'")
+            seen_files.add(rel_key)
 
         if top in (f"{iface}.conf", "setupVars.conf"):
             if len(rel_parts) != 1 or not m.isfile():
@@ -1762,10 +1806,12 @@ with tf:
     if not has_iface_conf:
         fail(f"archive does not contain '{iface}.conf'")
 
-    # Safe byte-copy extraction into staging directory (no tar.extractall)
+    # Safe byte-copy extraction into staging directory (no tar.extractall, O_NOFOLLOW + actual byte cap)
     os.makedirs(os.path.join(stage_dir, "keys"), mode=0o700, exist_ok=True)
     os.makedirs(os.path.join(stage_dir, "configs"), mode=0o700, exist_ok=True)
     stage_real = os.path.realpath(stage_dir)
+    open_flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    written_bytes = 0
 
     for m, rel_parts in validated:
         dest = os.path.join(stage_dir, *rel_parts)
@@ -1778,12 +1824,15 @@ with tf:
             src = tf.extractfile(m)
             if src is None:
                 fail(f"failed to read '{m.name}' from archive")
-            fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            fd = os.open(dest, open_flags, 0o600)
             with os.fdopen(fd, "wb") as out:
                 while True:
                     chunk = src.read(65536)
                     if not chunk:
                         break
+                    written_bytes += len(chunk)
+                    if written_bytes > MAX_BYTES:
+                        fail(f"extracted data exceeds safety limit ({MAX_BYTES // (1024*1024)} MiB)")
                     out.write(chunk)
 PY
   then
@@ -1830,6 +1879,18 @@ PY
     exit 1
   fi
 
+  if (( auto_yes == 0 )); then
+    local confirm=""
+    if ! read -r -p "Restore '${chosen_name}' into '${DIR}'? This overwrites current configs and keys. [y/N]: " confirm; then
+      echo ""
+      confirm=""
+    fi
+    if [[ ! "$confirm" =~ ^[Yy]([Ee][Ss])?$ ]]; then
+      echo "::: Restore cancelled."
+      exit 0
+    fi
+  fi
+
   # Apply staged files atomically/cleanly
   mkdir -p "$DIR" "$KEYS_DIR" "$CONFIGS_DIR"
   chmod 600 "${stage_dir}/${IFACE}.conf"
@@ -1838,6 +1899,19 @@ PY
   if [[ -f "${stage_dir}/setupVars.conf" ]]; then
     chmod 600 "${stage_dir}/setupVars.conf"
     mv -f "${stage_dir}/setupVars.conf" "$PIAWG_SETUP_VARS"
+    if (( _IS_DOCKER == 1 )); then
+      upsert_setup_var_file "$PIAWG_SETUP_VARS" "PIAWG_DIR" "$DIR"
+      upsert_setup_var_file "$PIAWG_SETUP_VARS" "PIAWG_BACKUP_DIR" "${DIR}/backups"
+      local restored_exp_user
+      restored_exp_user="$(read_setup_var_from_file "$PIAWG_SETUP_VARS" "PIAWG_EXPORT_USER")"
+      if [[ -n "$restored_exp_user" ]] && ! id "$restored_exp_user" &>/dev/null; then
+        upsert_setup_var_file "$PIAWG_SETUP_VARS" "PIAWG_EXPORT_USER" ""
+        upsert_setup_var_file "$PIAWG_SETUP_VARS" "PIAWG_EXPORT_DIR" ""
+      fi
+    fi
+    if [[ -n "$cur_net_mode" && "$cur_net_mode" != "unknown" ]]; then
+      upsert_setup_var_file "$PIAWG_SETUP_VARS" "PIAWG_NET_MODE" "$cur_net_mode"
+    fi
   fi
 
   # Replace keys/ and configs/ contents cleanly without leaving stale files behind
@@ -1898,9 +1972,8 @@ PY
     sync_awg
     echo "::: Restore complete (live reload applied)."
   else
-    sync_awg || true
     echo ""
-    echo "::: WARNING: Container/service restart recommended!"
+    echo "::: WARNING: Config & keys restored — container/service restart required to apply all changes!"
     local reason
     for reason in "${restart_reasons[@]}"; do
       echo "    - ${reason}"

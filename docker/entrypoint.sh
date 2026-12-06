@@ -113,6 +113,10 @@ detect_egress_dev() {
 }
 
 detect_net_mode() {
+  if ip link show docker0 &>/dev/null; then
+    printf 'host\n'
+    return 0
+  fi
   local dev detail=""
   dev=$(ip route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
   if [[ -n "$dev" ]]; then
@@ -122,9 +126,8 @@ detect_net_mode() {
     elif [[ "$detail" =~ [[:space:]]veth[[:space:]] ]]; then
       printf 'bridge\n'; return 0
     fi
-  fi
-  if ip link show docker0 &>/dev/null || [[ -n "$dev" ]]; then
-    printf 'host\n'; return 0
+    printf 'host\n'
+    return 0
   fi
   printf 'unknown\n'
 }
@@ -421,8 +424,13 @@ sync_existing_setup_vars() {
   if [[ "$HAS_ENV_ALLOWED_IPS" == "1" && -n "${PIAWG_ALLOWED_IPS:-}" ]]; then upsert_setup_var "$SETUP_VARS" "PIAWG_ALLOWED_IPS" "$ALLOWED_IPS"; fi
   if [[ "$HAS_ENV_KEEPALIVE" == "1" && -n "${PIAWG_KEEPALIVE:-}" ]]; then upsert_setup_var "$SETUP_VARS" "PIAWG_KEEPALIVE" "$KEEPALIVE"; fi
   if [[ "$HAS_ENV_USE_PSK" == "1" && -n "${PIAWG_USE_PSK:-}" ]]; then upsert_setup_var "$SETUP_VARS" "PIAWG_USE_PSK" "$USE_PSK"; fi
-  if ! grep -q '^PIAWG_BACKUP_DIR=' "$SETUP_VARS" 2>/dev/null; then
-    upsert_setup_var "$SETUP_VARS" "PIAWG_BACKUP_DIR" "$BACKUP_DIR"
+  upsert_setup_var "$SETUP_VARS" "PIAWG_DIR" "$DIR"
+  upsert_setup_var "$SETUP_VARS" "PIAWG_BACKUP_DIR" "$BACKUP_DIR"
+  local exp_user
+  exp_user=$(awk -F'=' '/^PIAWG_EXPORT_USER=/{v=substr($0,19); gsub(/^["'\'' \t]+|["'\'' \t\r]+$/,"",v); print v; exit}' "$SETUP_VARS" 2>/dev/null || true)
+  if [[ -n "$exp_user" ]] && ! id "$exp_user" &>/dev/null; then
+    upsert_setup_var "$SETUP_VARS" "PIAWG_EXPORT_USER" ""
+    upsert_setup_var "$SETUP_VARS" "PIAWG_EXPORT_DIR" ""
   fi
   local cur_net_mode
   cur_net_mode="$(detect_net_mode)"

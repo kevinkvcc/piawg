@@ -431,10 +431,14 @@ run_rs_piawg() {
 }
 
 run_rs_piawg -a -n alice -y >/dev/null
+# Drop macOS/Windows junk files before backup to ensure -bk excludes them cleanly
+touch "$RS_DIR/.DS_Store" "$RS_DIR/configs/.DS_Store" "$RS_DIR/._junk"
 run_rs_piawg -bk >/dev/null
+rm -f "$RS_DIR/.DS_Store" "$RS_DIR/configs/.DS_Store" "$RS_DIR/._junk"
 bk_file=$(find "$RS_DIR/backups" -maxdepth 1 -type f -name 'piawg-backup-*.tgz' | head -n 1)
 [[ -n "$bk_file" ]] || fail "piawg -bk did not create backup archive in restore test"
 grep -q '^PIAWG_NET_MODE="host"' "$RS_DIR/setupVars.conf" || fail "piawg -bk did not record PIAWG_NET_MODE=host"
+! tar -tzf "$bk_file" | grep -qE '\.DS_Store|\._junk' || fail "piawg -bk included OS junk dotfiles in archive"
 
 # Mutate state after backup: remove alice and add stale client bob
 run_rs_piawg -r alice -y >/dev/null
@@ -442,9 +446,9 @@ run_rs_piawg -a -n bob -y >/dev/null
 [[ ! -f "$RS_DIR/configs/alice.conf" ]] || fail "alice.conf should be removed before restore"
 [[ -f "$RS_DIR/configs/bob.conf" ]] || fail "bob.conf should exist before restore"
 
-# Restore backup #1 under mismatched Network Type (host -> bridge): must refuse and keep bob intact
+# Restore backup #1 under mismatched Network Type (host -> bridge) WITHOUT -y: must refuse BEFORE confirm prompt and keep bob intact
 mismatch_rc=0
-mismatch_out=$(TEST_NET_MODE="bridge" run_rs_piawg -rs 1 -y 2>&1) || mismatch_rc=$?
+mismatch_out=$(TEST_NET_MODE="bridge" run_rs_piawg -rs 1 </dev/null 2>&1) || mismatch_rc=$?
 (( mismatch_rc != 0 )) || fail "piawg -rs should refuse restore when Network Type mismatches (host -> bridge)"
 echo "$mismatch_out" | grep -q "Network Type mismatch" || fail "mismatch output missing error header"
 echo "$mismatch_out" | grep -q "Backup Network Type  : host" || fail "mismatch output missing backup net mode"
@@ -453,6 +457,11 @@ echo "$mismatch_out" | grep -q "PIAWG_PORT          : 443" || fail "mismatch out
 echo "$mismatch_out" | grep -q "PIAWG_ENDPOINT_PORT : (not set, uses 443)" || fail "mismatch output missing backup PIAWG_ENDPOINT_PORT"
 echo "$mismatch_out" | grep -q "PIAWG_SUBNET        : 10.8.1.0/24" || fail "mismatch output missing backup PIAWG_SUBNET"
 [[ -f "$RS_DIR/configs/bob.conf" && ! -f "$RS_DIR/configs/alice.conf" ]] || fail "aborted restore modified live files"
+
+# Non-interactive EOF without -y cancels cleanly with exit 0
+eof_out=$(TEST_NET_MODE="host" run_rs_piawg -rs 1 </dev/null 2>&1)
+echo "$eof_out" | grep -q "Restore cancelled" || fail "EOF on confirm prompt did not cancel cleanly"
+[[ -f "$RS_DIR/configs/bob.conf" ]] || fail "cancelled restore modified live files"
 
 # Restore backup #1 under matching Network Type (host -> host): verify timezone listing, live reload, alice restored, stale bob removed, perms locked
 rs_out=$(TEST_NET_MODE="host" run_rs_piawg -rs 1 -y)
@@ -464,21 +473,25 @@ echo "$rs_out" | grep -q "Restore complete (live reload applied)" || fail "piawg
 [[ "$(stat -c '%a' "$RS_DIR/configs/alice.conf")" == "600" ]] || fail "restored alice.conf permissions not 600"
 [[ "$(stat -c '%a' "$RS_DIR/keys")" == "700" ]] || fail "restored keys dir permissions not 700"
 
-# Mismatched Network Type with explicit --force succeeds
+# Mismatched Network Type with explicit --force succeeds and updates PIAWG_NET_MODE to current mode
 force_out=$(TEST_NET_MODE="bridge" run_rs_piawg -rs 1 -y --force)
 echo "$force_out" | grep -q "Restored backup:" || fail "piawg -rs --force did not restore across mismatched Network Type"
+grep -q '^PIAWG_NET_MODE="bridge"' "$RS_DIR/setupVars.conf" || fail "--force restore did not update PIAWG_NET_MODE to bridge"
 
-# Interface / Network Type change detection: modify current awg0.conf PostUp egress & MTU, then restore original backup
+# Interface / Network Type change detection: modify current awg0.conf MTU, then restore backup (no partial sync_awg)
 sed -i 's/MTU = 1350/MTU = 1400/' "$RS_DIR/awg0.conf"
-rs_chg_out=$(run_rs_piawg -rs 1 -y)
-echo "$rs_chg_out" | grep -q "Container/service restart recommended" || fail "piawg -rs did not warn when [Interface] changed"
+rs_chg_out=$(TEST_NET_MODE="bridge" run_rs_piawg -rs "$(basename "$bk_file")" -y --force)
+echo "$rs_chg_out" | grep -q "restart required to apply all changes" || fail "piawg -rs did not warn when [Interface] changed"
+! echo "$rs_chg_out" | grep -q "AmneziaWG reloaded" || fail "piawg -rs ran partial sync_awg when restart was required"
 echo "$rs_chg_out" | grep -q "docker restart" || fail "piawg -rs did not advise docker restart in Docker mode"
 
-# Security validation tests: path traversal, symlink, unexpected file, missing awg0.conf
-python3 - "$RS_DIR/backups" << 'PY'
+# Security & cross-environment sanitization tests: path traversal, symlink, unexpected file, missing awg0.conf, duplicate entry, native setupVars sanitization & .DS_Store ignore
+python3 - "$RS_DIR/backups" "$RS_DIR/awg0.conf" << 'PY'
 import io, os, tarfile, sys
 
-bdir = sys.argv[1]
+bdir, real_conf = sys.argv[1], sys.argv[2]
+with open(real_conf, "r") as f:
+    conf_body = f.read()
 
 def make_tgz(name, entries):
     with tarfile.open(os.path.join(bdir, name), "w:gz") as tf:
@@ -493,13 +506,20 @@ def make_tgz(name, entries):
                 ti.linkname = content
                 tf.addfile(ti)
 
-make_tgz("evil-traversal.tgz", [("../pwned.txt", "boom", "file"), ("awg0.conf", "[Interface]\n", "file")])
-make_tgz("evil-symlink.tgz", [("amneziawg/awg0.conf", "[Interface]\n", "file"), ("amneziawg/keys/link", "/etc/passwd", "sym")])
-make_tgz("evil-unexpected.tgz", [("amneziawg/awg0.conf", "[Interface]\n", "file"), ("amneziawg/evil.sh", "rm -rf /", "file")])
+make_tgz("evil-traversal.tgz", [("../pwned.txt", "boom", "file"), ("awg0.conf", conf_body, "file")])
+make_tgz("evil-symlink.tgz", [("amneziawg/awg0.conf", conf_body, "file"), ("amneziawg/keys/link", "/etc/passwd", "sym")])
+make_tgz("evil-unexpected.tgz", [("amneziawg/awg0.conf", conf_body, "file"), ("amneziawg/evil.sh", "rm -rf /", "file")])
 make_tgz("evil-noconf.tgz", [("amneziawg/setupVars.conf", "PIAWG_HOST=x\n", "file")])
+make_tgz("evil-dup.tgz", [("amneziawg/awg0.conf", conf_body, "file"), ("amneziawg/awg0.conf", conf_body, "file")])
+make_tgz("native-with-junk.tgz", [
+    ("amneziawg/awg0.conf", conf_body, "file"),
+    ("amneziawg/.DS_Store", "junk", "file"),
+    ("amneziawg/configs/.DS_Store", "junk", "file"),
+    ("amneziawg/setupVars.conf", 'PIAWG_HOST="vpn.example.com"\nPIAWG_DIR="/old/dir"\nPIAWG_BACKUP_DIR="/home/ghost/piawgbackup"\nPIAWG_EXPORT_DIR="/home/ghost/configs"\nPIAWG_EXPORT_USER="ghost_nonexistent_user_999"\n', "file"),
+])
 PY
 
-for bad in evil-traversal.tgz evil-symlink.tgz evil-unexpected.tgz evil-noconf.tgz; do
+for bad in evil-traversal.tgz evil-symlink.tgz evil-unexpected.tgz evil-noconf.tgz evil-dup.tgz; do
   if run_rs_piawg -rs "$bad" -y &>/dev/null; then
     fail "piawg -rs accepted unsafe archive '$bad'"
   fi
@@ -507,6 +527,12 @@ done
 if run_rs_piawg -rs "../evil-traversal.tgz" -y &>/dev/null; then
   fail "piawg -rs accepted path traversal in CLI filename argument"
 fi
+
+# Verify native backup with .DS_Store & foreign paths/user restores cleanly into Docker and sanitizes paths
+run_rs_piawg -rs "native-with-junk.tgz" -y >/dev/null
+[[ ! -f "$RS_DIR/.DS_Store" && ! -f "$RS_DIR/configs/.DS_Store" ]] || fail ".DS_Store was extracted during restore"
+grep -q "^PIAWG_BACKUP_DIR=\"${RS_DIR}/backups\"$" "$RS_DIR/setupVars.conf" || fail "Docker restore did not sanitize foreign PIAWG_BACKUP_DIR"
+grep -q '^PIAWG_EXPORT_USER=""$' "$RS_DIR/setupVars.conf" || fail "Docker restore did not clear nonexistent PIAWG_EXPORT_USER"
 pass "piawg -rs (timezone listing, archive security validation, permission lockdown & interface/network-mode restart guidance)"
 
 echo ""
