@@ -112,6 +112,23 @@ detect_egress_dev() {
   printf '%s\n' "$dev"
 }
 
+detect_net_mode() {
+  local dev detail=""
+  dev=$(ip route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
+  if [[ -n "$dev" ]]; then
+    detail=$(ip -d -o link show "$dev" 2>/dev/null || true)
+    if [[ "$detail" =~ [[:space:]](macvlan|ipvlan)[[:space:]] ]]; then
+      printf 'br0/macvlan\n'; return 0
+    elif [[ "$detail" =~ [[:space:]]veth[[:space:]] ]]; then
+      printf 'bridge\n'; return 0
+    fi
+  fi
+  if ip link show docker0 &>/dev/null || [[ -n "$dev" ]]; then
+    printf 'host\n'; return 0
+  fi
+  printf 'unknown\n'
+}
+
 HOST="$(normalize_host "${PIAWG_HOST:-}")"
 PORT="${PIAWG_PORT:-443}"
 PORT="${PORT//[[:space:]]/}"
@@ -407,6 +424,11 @@ sync_existing_setup_vars() {
   if ! grep -q '^PIAWG_BACKUP_DIR=' "$SETUP_VARS" 2>/dev/null; then
     upsert_setup_var "$SETUP_VARS" "PIAWG_BACKUP_DIR" "$BACKUP_DIR"
   fi
+  local cur_net_mode
+  cur_net_mode="$(detect_net_mode)"
+  if [[ "$cur_net_mode" != "unknown" ]]; then
+    upsert_setup_var "$SETUP_VARS" "PIAWG_NET_MODE" "$cur_net_mode"
+  fi
   chown 0:0 "$SETUP_VARS" 2>/dev/null || true
   chmod 600 "$SETUP_VARS" 2>/dev/null || true
 }
@@ -499,6 +521,7 @@ PIAWG_ALLOWED_IPS="$(escape_dq "$ALLOWED_IPS")"
 PIAWG_KEEPALIVE="$(escape_dq "$KEEPALIVE")"
 PIAWG_USE_PSK="$(escape_dq "$USE_PSK")"
 PIAWG_BACKUP_DIR="$(escape_dq "$BACKUP_DIR")"
+PIAWG_NET_MODE="$(escape_dq "$(detect_net_mode)")"
 PIAWG_EXPORT_DIR=""
 PIAWG_EXPORT_USER=""
 EOF

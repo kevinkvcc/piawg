@@ -423,5 +423,91 @@ fail_out=$(MOCK_FAIL=1 PIAWG_ENTRYPOINT_INIT_ONLY=1 PIAWG_TEST_UP_FILTER=1 PIAWG
 echo "$fail_out" | grep -q "REAL_ERROR: invalid PostUp rule" || fail "startup filter hid real error line"
 pass "startup log filter strips kmod fallback noise while preserving real errors and exit codes"
 
+# 18. piawg -rs (restore): timezone listing, security validation, permission lockdown & interface/network-mode change detection
+RS_DIR="$TMP_ROOT/restore_test"
+PIAWG_ENTRYPOINT_INIT_ONLY=1 PIAWG_DIR="$RS_DIR" PIAWG_HOST="vpn.example.com" PIAWG_PORT="443" REAL_AWG="$MOCK_AWG" "$ENTRYPOINT_BIN" >/dev/null
+run_rs_piawg() {
+  TZ="Asia/Hong_Kong" PIAWG_TEST_DOCKER=1 PIAWG_TEST_NET_MODE="${TEST_NET_MODE:-host}" PIAWG_NO_SUDO=1 PIAWG_SKIP_SYNC=1 PIAWG_DIR="$RS_DIR" REAL_AWG="$MOCK_AWG" "$PIAWG_BIN" "$@"
+}
+
+run_rs_piawg -a -n alice -y >/dev/null
+run_rs_piawg -bk >/dev/null
+bk_file=$(find "$RS_DIR/backups" -maxdepth 1 -type f -name 'piawg-backup-*.tgz' | head -n 1)
+[[ -n "$bk_file" ]] || fail "piawg -bk did not create backup archive in restore test"
+grep -q '^PIAWG_NET_MODE="host"' "$RS_DIR/setupVars.conf" || fail "piawg -bk did not record PIAWG_NET_MODE=host"
+
+# Mutate state after backup: remove alice and add stale client bob
+run_rs_piawg -r alice -y >/dev/null
+run_rs_piawg -a -n bob -y >/dev/null
+[[ ! -f "$RS_DIR/configs/alice.conf" ]] || fail "alice.conf should be removed before restore"
+[[ -f "$RS_DIR/configs/bob.conf" ]] || fail "bob.conf should exist before restore"
+
+# Restore backup #1 under mismatched Network Type (host -> bridge): must refuse and keep bob intact
+mismatch_rc=0
+mismatch_out=$(TEST_NET_MODE="bridge" run_rs_piawg -rs 1 -y 2>&1) || mismatch_rc=$?
+(( mismatch_rc != 0 )) || fail "piawg -rs should refuse restore when Network Type mismatches (host -> bridge)"
+echo "$mismatch_out" | grep -q "Network Type mismatch" || fail "mismatch output missing error header"
+echo "$mismatch_out" | grep -q "Backup Network Type  : host" || fail "mismatch output missing backup net mode"
+echo "$mismatch_out" | grep -q "Current Network Type : bridge" || fail "mismatch output missing current net mode"
+echo "$mismatch_out" | grep -q "PIAWG_PORT          : 443" || fail "mismatch output missing backup PIAWG_PORT"
+echo "$mismatch_out" | grep -q "PIAWG_ENDPOINT_PORT : (not set, uses 443)" || fail "mismatch output missing backup PIAWG_ENDPOINT_PORT"
+echo "$mismatch_out" | grep -q "PIAWG_SUBNET        : 10.8.1.0/24" || fail "mismatch output missing backup PIAWG_SUBNET"
+[[ -f "$RS_DIR/configs/bob.conf" && ! -f "$RS_DIR/configs/alice.conf" ]] || fail "aborted restore modified live files"
+
+# Restore backup #1 under matching Network Type (host -> host): verify timezone listing, live reload, alice restored, stale bob removed, perms locked
+rs_out=$(TEST_NET_MODE="host" run_rs_piawg -rs 1 -y)
+echo "$rs_out" | grep -qE "HKT \(\+0800\)" || fail "piawg -rs listing missing timestamp/timezone (got: $rs_out)"
+echo "$rs_out" | grep -q "Restore complete (live reload applied)" || fail "piawg -rs did not live-reload when [Interface] unchanged"
+[[ -f "$RS_DIR/configs/alice.conf" ]] || fail "piawg -rs did not restore alice.conf"
+[[ ! -f "$RS_DIR/configs/bob.conf" ]] || fail "piawg -rs did not remove stale bob.conf"
+[[ "$(stat -c '%a' "$RS_DIR/awg0.conf")" == "600" ]] || fail "restored awg0.conf permissions not 600"
+[[ "$(stat -c '%a' "$RS_DIR/configs/alice.conf")" == "600" ]] || fail "restored alice.conf permissions not 600"
+[[ "$(stat -c '%a' "$RS_DIR/keys")" == "700" ]] || fail "restored keys dir permissions not 700"
+
+# Mismatched Network Type with explicit --force succeeds
+force_out=$(TEST_NET_MODE="bridge" run_rs_piawg -rs 1 -y --force)
+echo "$force_out" | grep -q "Restored backup:" || fail "piawg -rs --force did not restore across mismatched Network Type"
+
+# Interface / Network Type change detection: modify current awg0.conf PostUp egress & MTU, then restore original backup
+sed -i 's/MTU = 1350/MTU = 1400/' "$RS_DIR/awg0.conf"
+rs_chg_out=$(run_rs_piawg -rs 1 -y)
+echo "$rs_chg_out" | grep -q "Container/service restart recommended" || fail "piawg -rs did not warn when [Interface] changed"
+echo "$rs_chg_out" | grep -q "docker restart" || fail "piawg -rs did not advise docker restart in Docker mode"
+
+# Security validation tests: path traversal, symlink, unexpected file, missing awg0.conf
+python3 - "$RS_DIR/backups" << 'PY'
+import io, os, tarfile, sys
+
+bdir = sys.argv[1]
+
+def make_tgz(name, entries):
+    with tarfile.open(os.path.join(bdir, name), "w:gz") as tf:
+        for arcname, content, kind in entries:
+            ti = tarfile.TarInfo(arcname)
+            if kind == "file":
+                data = content.encode()
+                ti.size = len(data)
+                tf.addfile(ti, io.BytesIO(data))
+            elif kind == "sym":
+                ti.type = tarfile.SYMTYPE
+                ti.linkname = content
+                tf.addfile(ti)
+
+make_tgz("evil-traversal.tgz", [("../pwned.txt", "boom", "file"), ("awg0.conf", "[Interface]\n", "file")])
+make_tgz("evil-symlink.tgz", [("amneziawg/awg0.conf", "[Interface]\n", "file"), ("amneziawg/keys/link", "/etc/passwd", "sym")])
+make_tgz("evil-unexpected.tgz", [("amneziawg/awg0.conf", "[Interface]\n", "file"), ("amneziawg/evil.sh", "rm -rf /", "file")])
+make_tgz("evil-noconf.tgz", [("amneziawg/setupVars.conf", "PIAWG_HOST=x\n", "file")])
+PY
+
+for bad in evil-traversal.tgz evil-symlink.tgz evil-unexpected.tgz evil-noconf.tgz; do
+  if run_rs_piawg -rs "$bad" -y &>/dev/null; then
+    fail "piawg -rs accepted unsafe archive '$bad'"
+  fi
+done
+if run_rs_piawg -rs "../evil-traversal.tgz" -y &>/dev/null; then
+  fail "piawg -rs accepted path traversal in CLI filename argument"
+fi
+pass "piawg -rs (timezone listing, archive security validation, permission lockdown & interface/network-mode restart guidance)"
+
 echo ""
 echo "ALL DOCKER TESTS PASSED!"

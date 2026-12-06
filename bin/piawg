@@ -24,7 +24,7 @@ load_setup_vars() {
   while IFS= read -r _line || [[ -n "$_line" ]]; do
     _line="${_line%$'\r'}"
     [[ "$_line" =~ ^[[:space:]]*($|#) ]] && continue
-    if [[ "$_line" =~ ^[[:space:]]*(PIAWG_(IFACE|DIR|HOST|PORT|ENDPOINT_PORT|DNS1|DNS2|SUBNET|MTU|ALLOWED_IPS|KEEPALIVE|USE_PSK|BACKUP_DIR|EXPORT_DIR|EXPORT_USER))=(.*)$ ]]; then
+    if [[ "$_line" =~ ^[[:space:]]*(PIAWG_(IFACE|DIR|HOST|PORT|ENDPOINT_PORT|DNS1|DNS2|SUBNET|MTU|ALLOWED_IPS|KEEPALIVE|USE_PSK|BACKUP_DIR|EXPORT_DIR|EXPORT_USER|NET_MODE))=(.*)$ ]]; then
       _key="${BASH_REMATCH[1]}"
       _val="${BASH_REMATCH[3]}"
       _val="${_val#"${_val%%[![:space:]]*}"}"
@@ -570,6 +570,7 @@ cmd_help() {
 :::  -off, off              Disable a client
 :::   -on, on               Enable a client
 :::   -bk, backup           Backup AmneziaWG configs and client profiles
+:::   -rs, restore          Restore AmneziaWG configs and client profiles from backup
 ::: -obfs, obfs             Sync server obfuscation params & MTU to all client confs
 :::    -h, help             Show this help dialog
 HELP
@@ -1345,6 +1346,24 @@ cmd_backup() {
   ts=$(date +%Y%m%d-%H%M%S)
   archive="${target_dir}/piawg-backup-${ts}.tgz"
 
+  # Record current Network Type (host / bridge / br0/macvlan) into setupVars.conf before archiving
+  if [[ -f "$PIAWG_SETUP_VARS" && ! -L "$PIAWG_SETUP_VARS" ]]; then
+    local bk_net_mode tmp_sv
+    bk_net_mode="$(detect_net_mode)"
+    if [[ -n "$bk_net_mode" && "$bk_net_mode" != "unknown" ]]; then
+      tmp_sv=$(mktemp "${DIR}/.setupVars.XXXXXX")
+      VAL="$bk_net_mode" awk '
+        BEGIN { v = ENVIRON["VAL"]; found = 0 }
+        index($0, "PIAWG_NET_MODE=") == 1 { print "PIAWG_NET_MODE=\"" v "\""; found = 1; next }
+        { print }
+        END { if (!found) print "PIAWG_NET_MODE=\"" v "\"" }
+      ' "$PIAWG_SETUP_VARS" > "$tmp_sv"
+      chmod 600 "$tmp_sv" 2>/dev/null || true
+      [[ $EUID -eq 0 ]] && chown 0:0 "$tmp_sv" 2>/dev/null || true
+      mv -f "$tmp_sv" "$PIAWG_SETUP_VARS"
+    fi
+  fi
+
   if [[ $EUID -eq 0 && -n "$sudo_home" && "$target_dir" == "${sudo_home}/"* ]]; then
     # Stream tar archive as root, write destination file under SUDO_USER's own privileges
     tar "${tar_excludes[@]}" -czf - -C "$(dirname "$DIR")" "$base_dir_name" | \
@@ -1367,6 +1386,534 @@ cmd_backup() {
     chmod 600 "$archive"
   fi
   echo "::: Backup created: $archive"
+}
+
+resolve_backup_dir() {
+  local sudo_home=""
+  if [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]] && id "$SUDO_USER" &>/dev/null; then
+    sudo_home=$(getent passwd "$SUDO_USER" | cut -d: -f6)
+  fi
+
+  local target_dir="$BACKUP_DIR"
+  if [[ -z "$target_dir" ]]; then
+    if (( _IS_DOCKER == 1 )); then
+      target_dir="${DIR}/backups"
+    elif [[ -n "$sudo_home" ]]; then
+      target_dir="${sudo_home}/piawgbackup"
+    else
+      target_dir="${HOME}/piawgbackup"
+    fi
+  fi
+  printf '%s\n' "$target_dir"
+}
+
+detect_net_mode() {
+  if [[ $EUID -ne 0 && -n "${PIAWG_TEST_NET_MODE:-}" ]]; then
+    printf '%s\n' "$PIAWG_TEST_NET_MODE"
+    return 0
+  fi
+  local dev detail=""
+  dev=$(ip route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
+  if [[ -n "$dev" ]]; then
+    detail=$(ip -d -o link show "$dev" 2>/dev/null || true)
+    if [[ "$detail" =~ [[:space:]](macvlan|ipvlan)[[:space:]] ]]; then
+      printf 'br0/macvlan\n'; return 0
+    elif [[ "$detail" =~ [[:space:]]veth[[:space:]] ]]; then
+      printf 'bridge\n'; return 0
+    fi
+  fi
+  if ip link show docker0 &>/dev/null || [[ -n "$dev" ]]; then
+    printf 'host\n'; return 0
+  fi
+  printf 'unknown\n'
+}
+
+read_setup_var_from_file() {
+  local file="$1" key="$2"
+  [[ -f "$file" ]] || return 0
+  KEY="$key" awk '
+    BEGIN { k = ENVIRON["KEY"] }
+    index($0, k "=") == 1 {
+      v = substr($0, length(k) + 2)
+      sub(/\r$/, "", v)
+      gsub(/^[ \t]+|[ \t]+$/, "", v)
+      if ((substr(v, 1, 1) == "\"" && substr(v, length(v), 1) == "\"") || (substr(v, 1, 1) == "\x27" && substr(v, length(v), 1) == "\x27")) {
+        v = substr(v, 2, length(v) - 2)
+      }
+      print v
+      exit
+    }
+  ' "$file"
+}
+
+read_iface_key_from_file() {
+  local file="$1" key="$2"
+  [[ -f "$file" ]] || return 0
+  KEY="$key" awk '
+    BEGIN { k = ENVIRON["KEY"] }
+    /^\[Interface\][ \t]*(#.*)?$/ { in_i=1; next }
+    /^\[/ { in_i=0; next }
+    in_i {
+      line = $0
+      sub(/[ \t]*#.*$/, "", line)
+      if (line ~ "^[ \t]*" k "[ \t]*=") {
+        sub("^[ \t]*" k "[ \t]*=[ \t]*", "", line)
+        gsub(/[ \t\r]+$/, "", line)
+        print line
+        exit
+      }
+    }
+  ' "$file"
+}
+
+extract_interface_fingerprint() {
+  local file="$1"
+  [[ -f "$file" ]] || return 0
+  awk '
+    /^\[Interface\][ \t]*(#.*)?$/ { in_i=1; next }
+    /^\[/ { in_i=0; next }
+    in_i {
+      line = $0
+      sub(/[ \t]*#.*$/, "", line)
+      gsub(/^[ \t]+|[ \t\r]+$/, "", line)
+      if (line != "") print line
+    }
+  ' "$file"
+}
+
+extract_postup_egress_dev() {
+  local file="$1"
+  [[ -f "$file" ]] || return 0
+  awk '
+    /^\[Interface\][ \t]*(#.*)?$/ { in_i=1; next }
+    /^\[/ { in_i=0; next }
+    in_i && /^PostUp[ \t]*=.*MASQUERADE/ {
+      n = split($0, cmds, ";")
+      for (c = 1; c <= n; c++) {
+        if (cmds[c] ~ /MASQUERADE/) {
+          m = split(cmds[c], tok, /[ \t]+/)
+          for (j = 1; j < m; j++) {
+            if (tok[j] == "-o") { print tok[j+1]; exit }
+          }
+        }
+      }
+    }
+  ' "$file"
+}
+
+cmd_restore() {
+  local auto_yes=0
+  local force_restore=0
+  local selection=""
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -h|--help|help)
+        cat << 'RS_HELP'
+::: Restore AmneziaWG server config, keys, and client profiles from a backup
+:::
+::: Usage: piawg <-rs|restore> [backup_number|filename.tgz] [-y|--yes] [--force]
+:::
+::: Options:
+:::  [number|filename]   Backup index from the list or .tgz filename inside backups dir
+:::  -y, --yes           Skip confirmation prompt
+:::  --force             Allow restoring even if Network Type differs (host / bridge / br0/macvlan)
+:::  -h, --help          Show this usage dialog
+RS_HELP
+        exit 0
+        ;;
+      -y|--yes)
+        auto_yes=1
+        shift
+        ;;
+      --force)
+        force_restore=1
+        shift
+        ;;
+      -*)
+        err "Unknown option '$1' for restore."
+        exit 1
+        ;;
+      *)
+        if [[ -z "$selection" ]]; then
+          selection="$1"
+        else
+          err "Too many arguments for restore."
+          exit 1
+        fi
+        shift
+        ;;
+    esac
+  done
+
+  local target_dir
+  target_dir="$(resolve_backup_dir)"
+  if [[ -L "$target_dir" ]]; then
+    err "Refusing to restore: '$target_dir' is a symlink."
+    exit 1
+  fi
+  if [[ ! -d "$target_dir" ]]; then
+    err "Backup directory '$target_dir' does not exist. Run 'piawg -bk' first."
+    exit 1
+  fi
+
+  local -a backup_files=()
+  local -a backup_rows=()
+  local row bfile btime bsize
+  while IFS=$'\t' read -r bfile btime bsize; do
+    [[ -z "$bfile" ]] && continue
+    backup_files+=("$bfile")
+    backup_rows+=("${bfile}"$'\t'"${btime}"$'\t'"${bsize}")
+  done < <(python3 - "$target_dir" << 'PY'
+import datetime, os, sys
+
+bdir = sys.argv[1]
+entries = []
+for name in os.listdir(bdir):
+    if not name.endswith(".tgz"):
+        continue
+    full = os.path.join(bdir, name)
+    if os.path.islink(full) or not os.path.isfile(full):
+        continue
+    st = os.stat(full)
+    entries.append((st.st_mtime, name, st.st_size))
+
+entries.sort(key=lambda x: (x[0], x[1]), reverse=True)
+
+def fmt_size(n):
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if n < 1024 or unit == "GiB":
+            return f"{n} B" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024.0
+
+for mtime, name, size in entries:
+    dt = datetime.datetime.fromtimestamp(mtime).astimezone()
+    tz = dt.tzname() or "UTC"
+    off = dt.strftime("%z")
+    ts = f"{dt.strftime('%Y-%m-%d %H:%M:%S')} {tz} ({off})"
+    print(f"{name}\t{ts}\t{fmt_size(size)}")
+PY
+  )
+
+  if (( ${#backup_files[@]} == 0 )); then
+    err "No backup (.tgz) files found in '$target_dir'."
+    exit 1
+  fi
+
+  echo "::: Available Backups (${target_dir}) :::"
+  local idx=1
+  for row in "${backup_rows[@]}"; do
+    IFS=$'\t' read -r bfile btime bsize <<< "$row"
+    printf "  [%d] %-36s  %-32s  %s\n" "$idx" "$bfile" "$btime" "$bsize"
+    idx=$((idx + 1))
+  done
+
+  if [[ -z "$selection" ]]; then
+    if [[ ! -t 0 ]]; then
+      err "No backup specified in non-interactive mode. Pass a backup number or filename."
+      exit 1
+    fi
+    echo ""
+    read -r -p "Select backup number to restore (1-${#backup_files[@]}, or q to cancel): " selection
+    if [[ -z "$selection" || "$selection" == "q" || "$selection" == "Q" ]]; then
+      echo "::: Restore cancelled."
+      exit 0
+    fi
+  fi
+
+  local chosen_name=""
+  if [[ "$selection" =~ ^[0-9]+$ ]]; then
+    local num=$((10#$selection))
+    if (( num < 1 || num > ${#backup_files[@]} )); then
+      err "Invalid backup number '${selection}'. Choose between 1 and ${#backup_files[@]}."
+      exit 1
+    fi
+    chosen_name="${backup_files[$((num - 1))]}"
+  else
+    if [[ "$selection" == */* || "$selection" == *".."* ]]; then
+      err "Invalid backup filename '${selection}'. Specify a filename inside '${target_dir}' without path separators."
+      exit 1
+    fi
+    local f
+    for f in "${backup_files[@]}"; do
+      if [[ "$f" == "$selection" ]]; then
+        chosen_name="$f"
+        break
+      fi
+    done
+    if [[ -z "$chosen_name" ]]; then
+      err "Backup '${selection}' not found in '${target_dir}'."
+      exit 1
+    fi
+  fi
+
+  local archive_path="${target_dir}/${chosen_name}"
+  if [[ -L "$archive_path" || ! -f "$archive_path" ]]; then
+    err "Refusing to restore '${archive_path}': not a regular file."
+    exit 1
+  fi
+
+  if (( auto_yes == 0 )); then
+    local confirm=""
+    read -r -p "Restore '${chosen_name}' into '${DIR}'? This overwrites current configs and keys. [y/N]: " confirm
+    if [[ ! "$confirm" =~ ^[Yy]([Ee][Ss])?$ ]]; then
+      echo "::: Restore cancelled."
+      exit 0
+    fi
+  fi
+
+  acquire_lock
+
+  local stage_dir=""
+  stage_dir=$(mktemp -d "${DIR}/.restore.XXXXXX")
+  chmod 700 "$stage_dir"
+  trap 'rm -rf "${stage_dir:-}"' RETURN
+
+  # Validate archive security (no path traversal, no symlinks/hardlinks/devices,
+  # whitelisted files only, size/count caps) and extract safely into staging dir.
+  if ! python3 - "$archive_path" "$stage_dir" "$IFACE" << 'PY'
+import os, posixpath, re, sys, tarfile
+
+archive_path, stage_dir, iface = sys.argv[1], sys.argv[2], sys.argv[3]
+MAX_MEMBERS = 2000
+MAX_BYTES = 50 * 1024 * 1024  # 50 MiB
+SAFE_FILE_RE = re.compile(r'^[A-Za-z0-9._-]{1,128}$')
+ALLOWED_ROOTS = {f"{iface}.conf", "setupVars.conf", "keys", "configs"}
+
+def fail(msg):
+    sys.stderr.write(f"::: Error: Archive validation failed: {msg}\n")
+    sys.exit(1)
+
+try:
+    tf = tarfile.open(archive_path, "r:gz")
+except Exception as e:
+    fail(f"cannot open gzip tar archive ({e})")
+
+with tf:
+    members = tf.getmembers()
+    if not members:
+        fail("archive is empty")
+    if len(members) > MAX_MEMBERS:
+        fail(f"too many archive entries ({len(members)} > {MAX_MEMBERS})")
+
+    total_bytes = 0
+    raw_items = []
+    for m in members:
+        if "\x00" in m.name:
+            fail("null byte in member path")
+        if m.issym() or m.islnk() or m.isdev() or m.ischr() or m.isblk() or m.isfifo():
+            fail(f"disallowed special entry '{m.name}' (symlinks/hardlinks/devices are blocked)")
+        if not (m.isfile() or m.isdir()):
+            fail(f"unsupported tar member type for '{m.name}'")
+
+        name = m.name.replace("\\", "/")
+        if name.startswith("/") or re.match(r'^[A-Za-z]:', name):
+            fail(f"absolute path not allowed: '{m.name}'")
+        parts = [p for p in name.split("/") if p and p != "."]
+        if any(p == ".." for p in parts):
+            fail(f"path traversal not allowed: '{m.name}'")
+        if not parts:
+            continue
+
+        total_bytes += max(0, m.size)
+        if total_bytes > MAX_BYTES:
+            fail(f"uncompressed archive exceeds safety limit ({MAX_BYTES // (1024*1024)} MiB)")
+        raw_items.append((m, parts))
+
+    if not raw_items:
+        fail("archive contains no restorable files")
+
+    # Strip single common top-level wrapper directory (e.g. amneziawg/) if present
+    first_parts = {parts[0] for _, parts in raw_items}
+    strip_prefix = len(first_parts) == 1 and next(iter(first_parts)) not in ALLOWED_ROOTS
+
+    validated = []
+    has_iface_conf = False
+    for m, parts in raw_items:
+        rel_parts = parts[1:] if strip_prefix else parts
+        if not rel_parts:
+            continue
+
+        top = rel_parts[0]
+        if top not in ALLOWED_ROOTS:
+            fail(f"unexpected path in archive: '{'/'.join(rel_parts)}'")
+
+        if top in (f"{iface}.conf", "setupVars.conf"):
+            if len(rel_parts) != 1 or not m.isfile():
+                fail(f"invalid entry for '{top}'")
+            if top == f"{iface}.conf":
+                if m.size == 0:
+                    fail(f"'{iface}.conf' in archive is empty")
+                has_iface_conf = True
+            validated.append((m, rel_parts))
+        elif top in ("keys", "configs"):
+            if len(rel_parts) == 1:
+                if not m.isdir():
+                    fail(f"'{top}' must be a directory")
+                validated.append((m, rel_parts))
+            elif len(rel_parts) == 2:
+                fname = rel_parts[1]
+                if not m.isfile() or fname.startswith(".") or not SAFE_FILE_RE.match(fname):
+                    fail(f"invalid file in '{top}/': '{fname}'")
+                validated.append((m, rel_parts))
+            else:
+                fail(f"nested subdirectories not allowed under '{top}/': '{'/'.join(rel_parts)}'")
+
+    if not has_iface_conf:
+        fail(f"archive does not contain '{iface}.conf'")
+
+    # Safe byte-copy extraction into staging directory (no tar.extractall)
+    os.makedirs(os.path.join(stage_dir, "keys"), mode=0o700, exist_ok=True)
+    os.makedirs(os.path.join(stage_dir, "configs"), mode=0o700, exist_ok=True)
+    stage_real = os.path.realpath(stage_dir)
+
+    for m, rel_parts in validated:
+        dest = os.path.join(stage_dir, *rel_parts)
+        dest_real = os.path.realpath(os.path.dirname(dest))
+        if dest_real != stage_real and not dest_real.startswith(stage_real + os.sep):
+            fail(f"destination escaped staging directory: '{dest}'")
+        if m.isdir():
+            os.makedirs(dest, mode=0o700, exist_ok=True)
+        else:
+            src = tf.extractfile(m)
+            if src is None:
+                fail(f"failed to read '{m.name}' from archive")
+            fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "wb") as out:
+                while True:
+                    chunk = src.read(65536)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+PY
+  then
+    exit 1
+  fi
+
+  local old_iface_fp new_iface_fp
+  old_iface_fp="$(extract_interface_fingerprint "$CONF")"
+  new_iface_fp="$(extract_interface_fingerprint "${stage_dir}/${IFACE}.conf")"
+
+  local cur_net_mode bk_net_mode bk_host bk_port bk_ep_port bk_addr bk_subnet
+  cur_net_mode="$(detect_net_mode)"
+  bk_net_mode="$(read_setup_var_from_file "${stage_dir}/setupVars.conf" "PIAWG_NET_MODE")"
+  bk_host="$(read_setup_var_from_file "${stage_dir}/setupVars.conf" "PIAWG_HOST")"
+  bk_port="$(read_iface_key_from_file "${stage_dir}/${IFACE}.conf" "ListenPort")"
+  bk_port="${bk_port:-443}"
+  bk_ep_port="$(read_setup_var_from_file "${stage_dir}/setupVars.conf" "PIAWG_ENDPOINT_PORT")"
+  bk_addr="$(read_iface_key_from_file "${stage_dir}/${IFACE}.conf" "Address")"
+  bk_subnet="${bk_addr%%,*}"
+  bk_subnet="${bk_subnet%%/*}"
+  if [[ "$bk_subnet" =~ ^([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3})\.[0-9]{1,3}$ ]]; then
+    bk_subnet="${BASH_REMATCH[1]}.0/24"
+  else
+    bk_subnet="${bk_addr:-(unknown)}"
+  fi
+
+  if [[ -n "$bk_net_mode" && "$bk_net_mode" != "unknown" && "$cur_net_mode" != "unknown" && "$bk_net_mode" != "$cur_net_mode" && "$force_restore" -eq 0 ]]; then
+    rm -rf "$stage_dir"
+    trap - RETURN
+    err "Network Type mismatch — restore aborted before modifying any files!"
+    echo "    Backup Network Type  : ${bk_net_mode}"
+    echo "    Current Network Type : ${cur_net_mode}"
+    echo ""
+    echo "::: Backup Network & Port Settings (${chosen_name}) :::"
+    echo "    Network Type        : ${bk_net_mode}"
+    echo "    PIAWG_HOST          : ${bk_host:-(empty)}"
+    echo "    PIAWG_PORT          : ${bk_port}"
+    echo "    PIAWG_ENDPOINT_PORT : ${bk_ep_port:-(not set, uses ${bk_port})}"
+    echo "    PIAWG_SUBNET        : ${bk_subnet}"
+    echo ""
+    echo "::: Please update your container Network Type / Port / Router settings to match first, then re-run 'piawg -rs'."
+    echo "::: Or to intentionally migrate across Network Types, re-run with '--force':"
+    echo "    piawg -rs ${chosen_name} --force"
+    exit 1
+  fi
+
+  # Apply staged files atomically/cleanly
+  mkdir -p "$DIR" "$KEYS_DIR" "$CONFIGS_DIR"
+  chmod 600 "${stage_dir}/${IFACE}.conf"
+  mv -f "${stage_dir}/${IFACE}.conf" "$CONF"
+
+  if [[ -f "${stage_dir}/setupVars.conf" ]]; then
+    chmod 600 "${stage_dir}/setupVars.conf"
+    mv -f "${stage_dir}/setupVars.conf" "$PIAWG_SETUP_VARS"
+  fi
+
+  # Replace keys/ and configs/ contents cleanly without leaving stale files behind
+  find "$KEYS_DIR" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+  if [[ -d "${stage_dir}/keys" ]]; then
+    local kf
+    for kf in "${stage_dir}/keys"/*; do
+      [[ -f "$kf" ]] || continue
+      chmod 600 "$kf"
+      mv -f "$kf" "${KEYS_DIR}/$(basename "$kf")"
+    done
+  fi
+
+  find "$CONFIGS_DIR" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+  if [[ -d "${stage_dir}/configs" ]]; then
+    local cf
+    for cf in "${stage_dir}/configs"/*; do
+      [[ -f "$cf" ]] || continue
+      chmod 600 "$cf"
+      mv -f "$cf" "${CONFIGS_DIR}/$(basename "$cf")"
+    done
+  fi
+
+  # Lock down directory and file permissions
+  chmod 700 "$DIR" "$KEYS_DIR" "$CONFIGS_DIR" 2>/dev/null || true
+  chmod 600 "$CONF" 2>/dev/null || true
+  [[ -f "$PIAWG_SETUP_VARS" ]] && chmod 600 "$PIAWG_SETUP_VARS" 2>/dev/null || true
+  if [[ $EUID -eq 0 ]]; then
+    chown 0:0 "$DIR" "$KEYS_DIR" "$CONFIGS_DIR" "$CONF" 2>/dev/null || true
+    [[ -f "$PIAWG_SETUP_VARS" ]] && chown 0:0 "$PIAWG_SETUP_VARS" 2>/dev/null || true
+    find "$KEYS_DIR" "$CONFIGS_DIR" -maxdepth 1 -type f -exec chown 0:0 {} + -exec chmod 600 {} + 2>/dev/null || true
+  fi
+
+  rm -rf "$stage_dir"
+  trap - RETURN
+
+  echo "::: Restored backup: ${chosen_name}"
+
+  # Determine whether live syncconf is sufficient or a full restart is needed
+  local need_restart=0
+  local restart_reasons=()
+
+  if [[ "$old_iface_fp" != "$new_iface_fp" ]]; then
+    need_restart=1
+    restart_reasons+=("[Interface] settings (ListenPort, MTU, obfuscation, or PostUp/NAT rules) changed")
+  fi
+
+  local restored_egress
+  restored_egress="$(extract_postup_egress_dev "$CONF")"
+  if [[ -n "$restored_egress" && "${PIAWG_SKIP_SYNC:-0}" != "1" ]]; then
+    if ! ip link show "$restored_egress" &>/dev/null; then
+      need_restart=1
+      restart_reasons+=("Restored NAT egress interface '${restored_egress}' does not exist on this host/container")
+    fi
+  fi
+
+  if (( need_restart == 0 )); then
+    sync_awg
+    echo "::: Restore complete (live reload applied)."
+  else
+    sync_awg || true
+    echo ""
+    echo "::: WARNING: Container/service restart recommended!"
+    local reason
+    for reason in "${restart_reasons[@]}"; do
+      echo "    - ${reason}"
+    done
+    if (( _IS_DOCKER == 1 )); then
+      echo "::: Run 'docker restart <container>' (or restart PiAWG in Unraid) so entrypoint.sh automatically:"
+      echo "    1. Re-detects this host/Network Type's egress interface and re-applies PostUp/NAT rules."
+      echo "    2. Re-syncs container environment variables (PIAWG_HOST, PIAWG_PORT, PIAWG_ENDPOINT_PORT, PIAWG_LAN_BYPASS)."
+      echo "::: If PIAWG_HOST or Endpoint port changed after migrating hosts/Network Type, also run 'piawg -obfs' afterward."
+    else
+      echo "::: Run 'sudo systemctl restart awg-quick@${IFACE}' to apply all restored [Interface] and NAT rules."
+    fi
+  fi
 }
 
 cmd_sync_obfs() {
@@ -1791,6 +2338,11 @@ case "${1:-}" in
     [[ $EUID -ne 0 && "${PIAWG_NO_SUDO:-0}" != "1" ]] && exec sudo "$0" "$@"
     shift
     cmd_backup "${1:-}"
+    ;;
+  -rs|--restore|restore)
+    [[ $EUID -ne 0 && "${PIAWG_NO_SUDO:-0}" != "1" ]] && exec sudo "$0" "$@"
+    shift
+    cmd_restore "$@"
     ;;
   -obfs|--obfs|obfs)
     [[ $EUID -ne 0 && "${PIAWG_NO_SUDO:-0}" != "1" ]] && exec sudo "$0" "$@"
