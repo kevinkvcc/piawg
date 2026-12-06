@@ -244,8 +244,22 @@ PIAWG_TEST_IPTABLES_FALLBACK=1 \
 PIAWG_DIR="$TEST_DIR" \
 REAL_AWG="$MOCK_AWG" \
   "$ENTRYPOINT_BIN" >/dev/null
-grep -q -- "--set iptables /usr/sbin/iptables-legacy" "$TMP_ROOT/ua.log" || fail "entrypoint did not fall back to iptables-legacy"
-pass "offline interface handling, flock lock, and automatic iptables-legacy fallback"
+grep -q -- "--set iptables /usr/sbin/iptables-legacy" "$TMP_ROOT/ua.log" || fail "entrypoint did not fall back to iptables-legacy on nf_tables failure"
+
+# Also verify automatic switch when iptables-nft succeeds (rc=0) but warns that iptables-legacy tables are present (e.g. Unraid br0)
+rm -f "$TMP_ROOT/ua.log"
+printf '#!/bin/bash\necho "# Warning: iptables-legacy tables present, use iptables-legacy to see them" >&2\nexit 0\n' > "$MOCK_BIN_DIR/iptables"
+chmod +x "$MOCK_BIN_DIR/iptables"
+PATH="$MOCK_BIN_DIR:$PATH" PIAWG_ENTRYPOINT_INIT_ONLY=1 PIAWG_TEST_IPTABLES_FALLBACK=1 PIAWG_DIR="$TEST_DIR" REAL_AWG="$MOCK_AWG" "$ENTRYPOINT_BIN" >/dev/null
+grep -q -- "--set iptables /usr/sbin/iptables-legacy" "$TMP_ROOT/ua.log" || fail "entrypoint did not switch to iptables-legacy when legacy tables are present"
+
+# Verify pure nf_tables (rc=0, no warning) stays on iptables-nft
+rm -f "$TMP_ROOT/ua.log"
+printf '#!/bin/bash\nexit 0\n' > "$MOCK_BIN_DIR/iptables"
+chmod +x "$MOCK_BIN_DIR/iptables"
+PATH="$MOCK_BIN_DIR:$PATH" PIAWG_ENTRYPOINT_INIT_ONLY=1 PIAWG_TEST_IPTABLES_FALLBACK=1 PIAWG_DIR="$TEST_DIR" REAL_AWG="$MOCK_AWG" "$ENTRYPOINT_BIN" >/dev/null
+[[ ! -f "$TMP_ROOT/ua.log" ]] || fail "entrypoint unexpectedly switched to iptables-legacy on pure nf_tables"
+pass "offline interface handling, flock lock, and automatic iptables-legacy fallback (no-nft & br0 coexistence)"
 
 # 13. Security hardening: setupVars.conf shell-injection immunity & PIAWG_IFACE validation
 INJ_DIR="$TMP_ROOT/sec_inject"
