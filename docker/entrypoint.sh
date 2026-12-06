@@ -346,6 +346,15 @@ upsert_iface_key() {
   mv -f "$tmp_conf" "$file"
 }
 
+SYNC_NOTICES=()
+
+emit_sync_notices() {
+  local msg
+  for msg in "${SYNC_NOTICES[@]}"; do
+    log "$msg"
+  done
+}
+
 sync_existing_server_conf() {
   local egress_dev cur_port cur_mtu cur_addr cur_sub tmp_conf
   cur_port="$(read_iface_key "$CONF" "ListenPort")"
@@ -371,7 +380,7 @@ sync_existing_server_conf() {
 
   if [[ "$HAS_ENV_MTU" == "1" && -n "${PIAWG_MTU:-}" && "$MTU" != "$cur_mtu" ]]; then
     upsert_iface_key "$CONF" "MTU" "$MTU"
-    log "Updated MTU in ${CONF}: ${cur_mtu:-unset} -> ${MTU} (run 'piawg -sync' to sync existing client configs)"
+    SYNC_NOTICES+=("Updated MTU in ${CONF}: ${cur_mtu:-unset} -> ${MTU} (run 'piawg -sync' to sync existing client configs)")
   fi
 
   egress_dev="$(detect_egress_dev)"
@@ -595,7 +604,7 @@ EOF
     if [[ -n "$new_host" ]]; then
       new_endpoint="$(format_endpoint "$new_host" "$new_pub_port")"
       if [[ "$new_endpoint" != "$old_endpoint" ]]; then
-        log "Updated Client Endpoint: ${old_endpoint} -> ${new_endpoint} (run 'piawg -sync' to update existing client configs & QR codes)"
+        SYNC_NOTICES+=("Updated Client Endpoint: ${old_endpoint} -> ${new_endpoint} (run 'piawg -sync' to update existing client configs & QR codes)")
       fi
     fi
   fi
@@ -636,6 +645,7 @@ if [[ "${PIAWG_ENTRYPOINT_INIT_ONLY:-0}" == "1" ]]; then
   if [[ "${PIAWG_TEST_UP_FILTER:-0}" == "1" ]]; then
     run_awg_quick_up
   fi
+  emit_sync_notices
   exit 0
 fi
 
@@ -673,6 +683,7 @@ else
 fi
 run_awg_quick_up
 log "PiAWG is ready! Run 'docker exec -it piawg piawg -a' to create clients or 'piawg -d' for diagnostics."
+emit_sync_notices
 
 # Monitor interface & amneziawg-go process
 while true; do
