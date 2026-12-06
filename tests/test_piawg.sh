@@ -387,18 +387,24 @@ PIAWG_ENDPOINT_PORT="   " \
 REAL_AWG="$MOCK_AWG" \
   "$ENTRYPOINT_BIN")
 echo "$clr_log" | grep -q "Updated Client Endpoint: vpn.example.com:51820 -> vpn.example.com:443 (run 'piawg -sync'" || fail "entrypoint did not emit piawg -sync notice on Endpoint port change"
-echo "$clr_log" | grep -q "1 client config(s) have an outdated Endpoint/MTU" || fail "entrypoint did not detect outdated client Endpoint"
+echo "$clr_log" | grep -q "NOTICE: 1 client config(s) outdated (Endpoint) — run 'piawg -sync' to update." || fail "entrypoint did not detect outdated client Endpoint specifically"
 
 # Even on a subsequent restart with no env change, outdated client notice still shows until piawg -sync is run
 second_log=$(PIAWG_ENTRYPOINT_INIT_ONLY=1 PIAWG_DIR="$EP_DIR" PIAWG_ENDPOINT_PORT="" REAL_AWG="$MOCK_AWG" "$ENTRYPOINT_BIN")
-echo "$second_log" | grep -q "1 client config(s) have an outdated Endpoint/MTU" || fail "outdated client notice disappeared before running piawg -sync"
+echo "$second_log" | grep -q "NOTICE: 1 client config(s) outdated (Endpoint) — run 'piawg -sync' to update." || fail "outdated client notice disappeared before running piawg -sync"
 
 PIAWG_DIR="$EP_DIR" "$PIAWG_BIN" -sync >/dev/null
 grep -q "^Endpoint = vpn.example.com:443$" "$EP_DIR/configs/unraidclient.conf" || fail "piawg -sync did not sync updated Endpoint port to existing client"
 
 # After piawg -sync, restarting emits NO outdated client warning
 clean_log=$(PIAWG_ENTRYPOINT_INIT_ONLY=1 PIAWG_DIR="$EP_DIR" PIAWG_ENDPOINT_PORT="" REAL_AWG="$MOCK_AWG" "$ENTRYPOINT_BIN")
-! echo "$clean_log" | grep -q "outdated Endpoint/MTU" || fail "outdated client notice remained after running piawg -sync"
+! echo "$clean_log" | grep -q "client config(s) outdated" || fail "outdated client notice remained after running piawg -sync"
+
+# Mutating server obfuscation (S3) triggers precise (Obfuscation) notice
+sed -i 's/^S3 = .*/S3 = 32/' "$EP_DIR/awg0.conf"
+obfs_log=$(PIAWG_ENTRYPOINT_INIT_ONLY=1 PIAWG_DIR="$EP_DIR" PIAWG_ENDPOINT_PORT="" REAL_AWG="$MOCK_AWG" "$ENTRYPOINT_BIN")
+echo "$obfs_log" | grep -q "NOTICE: 1 client config(s) outdated (Obfuscation) — run 'piawg -sync' to update." || fail "entrypoint did not detect outdated Obfuscation"
+PIAWG_DIR="$EP_DIR" "$PIAWG_BIN" -sync >/dev/null
 
 # Changing PIAWG_HOST and PIAWG_PORT (host/br0 style with empty PIAWG_ENDPOINT_PORT) also emits piawg -sync notice
 host_port_log=$(PIAWG_ENTRYPOINT_INIT_ONLY=1 PIAWG_DIR="$EP_DIR" PIAWG_HOST="new.example.com" PIAWG_PORT="51820" PIAWG_ENDPOINT_PORT="" REAL_AWG="$MOCK_AWG" "$ENTRYPOINT_BIN")

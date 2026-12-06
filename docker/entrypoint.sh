@@ -355,9 +355,27 @@ emit_sync_notices() {
   done
 }
 
+extract_obfs_fingerprint() {
+  local file="$1"
+  awk '
+    /^\[Interface\][ \t]*(#.*)?$/ { in_i=1; next }
+    /^\[/ { in_i=0; next }
+    in_i {
+      line = $0
+      sub(/[ \t]*#.*$/, "", line)
+      if (line ~ /^[ \t]*(Jc|Jmin|Jmax|S[1-4]|H[1-4]|I[1-5])[ \t]*=/) {
+        sub(/^[ \t]+/, "", line)
+        sub(/[ \t]*=[ \t]*/, "=", line)
+        gsub(/[ \t\r]+$/, "", line)
+        print line
+      }
+    }
+  ' "$file" | LC_ALL=C sort
+}
+
 check_outdated_clients() {
   [[ -d "$CONFIGS_DIR" && -f "$CONF" && -f "$SETUP_VARS" ]] || return 0
-  local cur_host cur_listen cur_ep_port cur_pub_port cur_ep="" cur_mtu
+  local cur_host cur_listen cur_ep_port cur_pub_port cur_ep="" cur_mtu cur_obfs
   cur_host="$(read_setup_var "$SETUP_VARS" "PIAWG_HOST")"
   cur_listen="$(read_iface_key "$CONF" "ListenPort")"
   cur_listen="${cur_listen:-443}"
@@ -367,19 +385,37 @@ check_outdated_clients() {
     cur_ep="$(format_endpoint "$cur_host" "$cur_pub_port")"
   fi
   cur_mtu="$(read_iface_key "$CONF" "MTU")"
+  cur_obfs="$(extract_obfs_fingerprint "$CONF")"
 
-  local outdated=0 cf c_ep c_mtu
+  local outdated=0 bad_ep=0 bad_mtu=0 bad_obfs=0 cf c_ep c_mtu c_obfs is_bad
   for cf in "$CONFIGS_DIR"/*.conf; do
     [[ -f "$cf" && ! -L "$cf" ]] || continue
+    is_bad=0
     c_ep=$(awk '/^[ \t]*Endpoint[ \t]*=/{sub(/^[ \t]*Endpoint[ \t]*=[ \t]*/,""); sub(/[ \t]*#.*$/,""); gsub(/[ \t\r]+$/,""); print; exit}' "$cf")
     c_mtu=$(awk '/^[ \t]*MTU[ \t]*=/{sub(/^[ \t]*MTU[ \t]*=[ \t]*/,""); sub(/[ \t]*#.*$/,""); gsub(/[ \t\r]+$/,""); print; exit}' "$cf")
-    if { [[ -n "$cur_ep" && "$c_ep" != "$cur_ep" ]]; } || { [[ -n "$cur_mtu" && "$c_mtu" != "$cur_mtu" ]]; }; then
-      outdated=$((outdated + 1))
+    c_obfs="$(extract_obfs_fingerprint "$cf")"
+    if [[ -n "$cur_ep" && "$c_ep" != "$cur_ep" ]]; then
+      bad_ep=1; is_bad=1
     fi
+    if [[ -n "$cur_mtu" && "$c_mtu" != "$cur_mtu" ]]; then
+      bad_mtu=1; is_bad=1
+    fi
+    if [[ "$c_obfs" != "$cur_obfs" ]]; then
+      bad_obfs=1; is_bad=1
+    fi
+    (( is_bad == 1 )) && outdated=$((outdated + 1))
   done
 
   if (( outdated > 0 )); then
-    SYNC_NOTICES+=("NOTICE: ${outdated} client config(s) have an outdated Endpoint/MTU — run 'piawg -sync' to update existing client configs & QR codes.")
+    local -a reasons=()
+    (( bad_ep == 1 )) && reasons+=("Endpoint")
+    (( bad_mtu == 1 )) && reasons+=("MTU")
+    (( bad_obfs == 1 )) && reasons+=("Obfuscation")
+    local reason_str="" r
+    for r in "${reasons[@]}"; do
+      reason_str="${reason_str:+${reason_str}, }${r}"
+    done
+    SYNC_NOTICES+=("NOTICE: ${outdated} client config(s) outdated (${reason_str}) — run 'piawg -sync' to update.")
   fi
 }
 
