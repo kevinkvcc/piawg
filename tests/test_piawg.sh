@@ -380,15 +380,25 @@ echo "$dbg_ep_out" | grep -q "Client Endpoint: vpn.example.com:51820 (mapped -> 
 no_chg_log=$(PIAWG_ENTRYPOINT_INIT_ONLY=1 PIAWG_DIR="$EP_DIR" PIAWG_HOST="vpn.example.com" PIAWG_PORT="443" PIAWG_ENDPOINT_PORT="51820" REAL_AWG="$MOCK_AWG" "$ENTRYPOINT_BIN")
 ! echo "$no_chg_log" | grep -q "Updated Client Endpoint:" || fail "entrypoint falsely warned when Endpoint did not change"
 
-# Clearing PIAWG_ENDPOINT_PORT="   " (blank spaces) emits piawg -sync notice (51820 -> 443) and running piawg -sync updates existing unraidclient.conf back to :443
+# Clearing PIAWG_ENDPOINT_PORT="   " (blank spaces) emits piawg -sync notice (51820 -> 443) and outdated-client notice persists across restarts until piawg -sync is run
 clr_log=$(PIAWG_ENTRYPOINT_INIT_ONLY=1 \
 PIAWG_DIR="$EP_DIR" \
 PIAWG_ENDPOINT_PORT="   " \
 REAL_AWG="$MOCK_AWG" \
   "$ENTRYPOINT_BIN")
 echo "$clr_log" | grep -q "Updated Client Endpoint: vpn.example.com:51820 -> vpn.example.com:443 (run 'piawg -sync'" || fail "entrypoint did not emit piawg -sync notice on Endpoint port change"
+echo "$clr_log" | grep -q "1 client config(s) have an outdated Endpoint/MTU" || fail "entrypoint did not detect outdated client Endpoint"
+
+# Even on a subsequent restart with no env change, outdated client notice still shows until piawg -sync is run
+second_log=$(PIAWG_ENTRYPOINT_INIT_ONLY=1 PIAWG_DIR="$EP_DIR" PIAWG_ENDPOINT_PORT="" REAL_AWG="$MOCK_AWG" "$ENTRYPOINT_BIN")
+echo "$second_log" | grep -q "1 client config(s) have an outdated Endpoint/MTU" || fail "outdated client notice disappeared before running piawg -sync"
+
 PIAWG_DIR="$EP_DIR" "$PIAWG_BIN" -sync >/dev/null
 grep -q "^Endpoint = vpn.example.com:443$" "$EP_DIR/configs/unraidclient.conf" || fail "piawg -sync did not sync updated Endpoint port to existing client"
+
+# After piawg -sync, restarting emits NO outdated client warning
+clean_log=$(PIAWG_ENTRYPOINT_INIT_ONLY=1 PIAWG_DIR="$EP_DIR" PIAWG_ENDPOINT_PORT="" REAL_AWG="$MOCK_AWG" "$ENTRYPOINT_BIN")
+! echo "$clean_log" | grep -q "outdated Endpoint/MTU" || fail "outdated client notice remained after running piawg -sync"
 
 # Changing PIAWG_HOST and PIAWG_PORT (host/br0 style with empty PIAWG_ENDPOINT_PORT) also emits piawg -sync notice
 host_port_log=$(PIAWG_ENTRYPOINT_INIT_ONLY=1 PIAWG_DIR="$EP_DIR" PIAWG_HOST="new.example.com" PIAWG_PORT="51820" PIAWG_ENDPOINT_PORT="" REAL_AWG="$MOCK_AWG" "$ENTRYPOINT_BIN")

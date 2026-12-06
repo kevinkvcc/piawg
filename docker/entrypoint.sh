@@ -355,6 +355,34 @@ emit_sync_notices() {
   done
 }
 
+check_outdated_clients() {
+  [[ -d "$CONFIGS_DIR" && -f "$CONF" && -f "$SETUP_VARS" ]] || return 0
+  local cur_host cur_listen cur_ep_port cur_pub_port cur_ep="" cur_mtu
+  cur_host="$(read_setup_var "$SETUP_VARS" "PIAWG_HOST")"
+  cur_listen="$(read_iface_key "$CONF" "ListenPort")"
+  cur_listen="${cur_listen:-443}"
+  cur_ep_port="$(read_setup_var "$SETUP_VARS" "PIAWG_ENDPOINT_PORT")"
+  cur_pub_port="${cur_ep_port:-$cur_listen}"
+  if [[ -n "$cur_host" ]]; then
+    cur_ep="$(format_endpoint "$cur_host" "$cur_pub_port")"
+  fi
+  cur_mtu="$(read_iface_key "$CONF" "MTU")"
+
+  local outdated=0 cf c_ep c_mtu
+  for cf in "$CONFIGS_DIR"/*.conf; do
+    [[ -f "$cf" && ! -L "$cf" ]] || continue
+    c_ep=$(awk '/^[ \t]*Endpoint[ \t]*=/{sub(/^[ \t]*Endpoint[ \t]*=[ \t]*/,""); sub(/[ \t]*#.*$/,""); gsub(/[ \t\r]+$/,""); print; exit}' "$cf")
+    c_mtu=$(awk '/^[ \t]*MTU[ \t]*=/{sub(/^[ \t]*MTU[ \t]*=[ \t]*/,""); sub(/[ \t]*#.*$/,""); gsub(/[ \t\r]+$/,""); print; exit}' "$cf")
+    if { [[ -n "$cur_ep" && "$c_ep" != "$cur_ep" ]]; } || { [[ -n "$cur_mtu" && "$c_mtu" != "$cur_mtu" ]]; }; then
+      outdated=$((outdated + 1))
+    fi
+  done
+
+  if (( outdated > 0 )); then
+    SYNC_NOTICES+=("NOTICE: ${outdated} client config(s) have an outdated Endpoint/MTU — run 'piawg -sync' to update existing client configs & QR codes.")
+  fi
+}
+
 sync_existing_server_conf() {
   local egress_dev cur_port cur_mtu cur_addr cur_sub tmp_conf
   cur_port="$(read_iface_key "$CONF" "ListenPort")"
@@ -642,6 +670,7 @@ if [[ "${PIAWG_ENTRYPOINT_INIT_ONLY:-0}" == "1" ]]; then
     configure_iptables_backend
   fi
   init_if_needed
+  check_outdated_clients
   if [[ "${PIAWG_TEST_UP_FILTER:-0}" == "1" ]]; then
     run_awg_quick_up
   fi
@@ -663,6 +692,7 @@ fi
 
 configure_iptables_backend
 init_if_needed
+check_outdated_clients
 
 SLEEP_PID=""
 cleanup() {
