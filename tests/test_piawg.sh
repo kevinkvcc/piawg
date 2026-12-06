@@ -508,12 +508,17 @@ force_out=$(TEST_NET_MODE="bridge" run_rs_piawg -rs 1 -y --force)
 echo "$force_out" | grep -q "Restored backup:" || fail "piawg -rs --force did not restore across mismatched Network Type"
 grep -q '^PIAWG_NET_MODE="bridge"' "$RS_DIR/setupVars.conf" || fail "--force restore did not update PIAWG_NET_MODE to bridge"
 
-# Interface / Network Type change detection: modify current awg0.conf MTU, then restore backup (no partial sync_awg)
+# Interface / Network Type change detection + container settings diff checklist: modify current awg0.conf MTU & setupVars PIAWG_HOST/PIAWG_MTU, then restore backup
 sed -i 's/MTU = 1350/MTU = 1400/' "$RS_DIR/awg0.conf"
+sed -i 's/PIAWG_HOST="vpn.example.com"/PIAWG_HOST="changed.example.com"/' "$RS_DIR/setupVars.conf"
+sed -i 's/PIAWG_MTU="1350"/PIAWG_MTU="1400"/' "$RS_DIR/setupVars.conf"
 rs_chg_out=$(TEST_NET_MODE="bridge" run_rs_piawg -rs "$(basename "$bk_file")" -y --force)
 echo "$rs_chg_out" | grep -q "restart required to apply all changes" || fail "piawg -rs did not warn when [Interface] changed"
 ! echo "$rs_chg_out" | grep -q "AmneziaWG reloaded" || fail "piawg -rs ran partial sync_awg when restart was required"
 echo "$rs_chg_out" | grep -q "docker restart" || fail "piawg -rs did not advise docker restart in Docker mode"
+echo "$rs_chg_out" | grep -q "Update these container settings (Docker GUI / .env) to match the restored backup" || fail "piawg -rs did not print container settings diff header"
+echo "$rs_chg_out" | grep -q "PIAWG_HOST          : changed.example.com -> vpn.example.com" || fail "piawg -rs diff missing PIAWG_HOST change"
+echo "$rs_chg_out" | grep -q "PIAWG_MTU           : 1400 -> 1350" || fail "piawg -rs diff missing PIAWG_MTU change"
 
 # Security & cross-environment sanitization tests: path traversal, symlink, unexpected file, missing awg0.conf, duplicate entry, native setupVars sanitization & .DS_Store ignore
 python3 - "$RS_DIR/backups" "$RS_DIR/awg0.conf" << 'PY'

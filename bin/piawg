@@ -1891,6 +1891,19 @@ PY
     fi
   fi
 
+  # Compare current vs backup container environment variables before overwriting setupVars.conf
+  local -a env_diffs=()
+  if [[ -f "$PIAWG_SETUP_VARS" && -f "${stage_dir}/setupVars.conf" ]]; then
+    local ek ev_cur ev_bk
+    for ek in PIAWG_HOST PIAWG_PORT PIAWG_ENDPOINT_PORT PIAWG_MTU PIAWG_DNS1 PIAWG_DNS2 PIAWG_ALLOWED_IPS PIAWG_KEEPALIVE PIAWG_USE_PSK; do
+      ev_cur="$(read_setup_var_from_file "$PIAWG_SETUP_VARS" "$ek")"
+      ev_bk="$(read_setup_var_from_file "${stage_dir}/setupVars.conf" "$ek")"
+      if [[ "$ev_cur" != "$ev_bk" ]]; then
+        env_diffs+=("$(printf '%-20s: %s -> %s' "$ek" "${ev_cur:-(empty)}" "${ev_bk:-(empty)}")")
+      fi
+    done
+  fi
+
   # Apply staged files atomically/cleanly
   mkdir -p "$DIR" "$KEYS_DIR" "$CONFIGS_DIR"
   chmod 600 "${stage_dir}/${IFACE}.conf"
@@ -1979,13 +1992,22 @@ PY
       echo "    - ${reason}"
     done
     if (( _IS_DOCKER == 1 )); then
-      echo "::: Run 'docker restart <container>' (or restart PiAWG in Unraid) so entrypoint.sh automatically:"
+      echo "::: Run 'docker restart <container>' (or restart the container in your Docker GUI) so entrypoint.sh automatically:"
       echo "    1. Re-detects this host/Network Type's egress interface and re-applies PostUp/NAT rules."
       echo "    2. Re-syncs container environment variables (PIAWG_HOST, PIAWG_PORT, PIAWG_ENDPOINT_PORT, PIAWG_LAN_BYPASS)."
       echo "::: If PIAWG_HOST or Endpoint port changed after migrating hosts/Network Type, also run 'piawg -sync' afterward."
     else
       echo "::: Run 'sudo systemctl restart awg-quick@${IFACE}' to apply all restored [Interface] and NAT rules."
     fi
+  fi
+
+  if (( _IS_DOCKER == 1 && ${#env_diffs[@]} > 0 )); then
+    echo ""
+    echo "::: Update these container settings (Docker GUI / .env) to match the restored backup, then Apply/Restart:"
+    local diff_line
+    for diff_line in "${env_diffs[@]}"; do
+      echo "    ${diff_line}"
+    done
   fi
 }
 
