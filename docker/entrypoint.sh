@@ -444,7 +444,7 @@ sync_existing_server_conf() {
 
   if [[ "$HAS_ENV_MTU" == "1" && -n "${PIAWG_MTU:-}" && "$MTU" != "$cur_mtu" ]]; then
     upsert_iface_key "$CONF" "MTU" "$MTU"
-    SYNC_NOTICES+=("Updated MTU in ${CONF}: ${cur_mtu:-unset} -> ${MTU} (run 'piawg -sync' to sync existing client configs)")
+    SYNC_NOTICES+=("Updated MTU in ${CONF}: ${cur_mtu:-unset} -> ${MTU}")
   fi
 
   egress_dev="$(detect_egress_dev)"
@@ -668,7 +668,7 @@ EOF
     if [[ -n "$new_host" ]]; then
       new_endpoint="$(format_endpoint "$new_host" "$new_pub_port")"
       if [[ "$new_endpoint" != "$old_endpoint" ]]; then
-        SYNC_NOTICES+=("Updated Client Endpoint: ${old_endpoint} -> ${new_endpoint} (run 'piawg -sync' to update existing client configs & QR codes)")
+        SYNC_NOTICES+=("Updated Client Endpoint: ${old_endpoint} -> ${new_endpoint}")
       fi
     fi
   fi

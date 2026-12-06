@@ -386,7 +386,7 @@ PIAWG_DIR="$EP_DIR" \
 PIAWG_ENDPOINT_PORT="   " \
 REAL_AWG="$MOCK_AWG" \
   "$ENTRYPOINT_BIN")
-echo "$clr_log" | grep -q "Updated Client Endpoint: vpn.example.com:51820 -> vpn.example.com:443 (run 'piawg -sync'" || fail "entrypoint did not emit piawg -sync notice on Endpoint port change"
+echo "$clr_log" | grep -q "^\[piawg-docker\] Updated Client Endpoint: vpn.example.com:51820 -> vpn.example.com:443$" || fail "entrypoint did not log clean Client Endpoint change"
 echo "$clr_log" | grep -q "NOTICE: 1 client config(s) outdated (Endpoint) — run 'piawg -sync' to update." || fail "entrypoint did not detect outdated client Endpoint specifically"
 
 # Even on a subsequent restart with no env change, outdated client notice still shows until piawg -sync is run
@@ -408,7 +408,8 @@ PIAWG_DIR="$EP_DIR" "$PIAWG_BIN" -sync >/dev/null
 
 # Changing PIAWG_HOST and PIAWG_PORT (host/br0 style with empty PIAWG_ENDPOINT_PORT) also emits piawg -sync notice
 host_port_log=$(PIAWG_ENTRYPOINT_INIT_ONLY=1 PIAWG_DIR="$EP_DIR" PIAWG_HOST="new.example.com" PIAWG_PORT="51820" PIAWG_ENDPOINT_PORT="" REAL_AWG="$MOCK_AWG" "$ENTRYPOINT_BIN")
-echo "$host_port_log" | grep -q "Updated Client Endpoint: vpn.example.com:443 -> new.example.com:51820 (run 'piawg -sync'" || fail "entrypoint did not emit piawg -sync notice on Host/ListenPort change"
+echo "$host_port_log" | grep -q "^\[piawg-docker\] Updated Client Endpoint: vpn.example.com:443 -> new.example.com:51820$" || fail "entrypoint did not log clean Host/ListenPort change"
+echo "$host_port_log" | grep -q "NOTICE: 1 client config(s) outdated (Endpoint) — run 'piawg -sync' to update." || fail "entrypoint did not emit outdated notice on Host/ListenPort change"
 PIAWG_ENTRYPOINT_INIT_ONLY=1 PIAWG_DIR="$EP_DIR" PIAWG_HOST="vpn.example.com" PIAWG_PORT="443" PIAWG_ENDPOINT_PORT="" REAL_AWG="$MOCK_AWG" "$ENTRYPOINT_BIN" >/dev/null
 PIAWG_DIR="$EP_DIR" "$PIAWG_BIN" -a defaultportclient -y >/dev/null
 grep -q "^Endpoint = vpn.example.com:443$" "$EP_DIR/configs/defaultportclient.conf" || fail "clearing PIAWG_ENDPOINT_PORT did not fall back to ListenPort 443"
