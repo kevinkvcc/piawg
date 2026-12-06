@@ -34,6 +34,8 @@ docker exec -it piawg piawg -d
 docker exec -it piawg piawg -a
 ```
 
+> **Note (`network_mode: host`):** `docker-compose.yml` defaults to Bridge mode (using `ports:` and `sysctls: net.ipv4.ip_forward=1`). If you switch to `network_mode: host` (e.g., on a dedicated Raspberry Pi or Linux host), remove or comment out both `ports:` and `sysctls:`—Docker does not allow `--sysctl net.*` in the host network namespace, and the container will inherit `net.ipv4.ip_forward=1` directly from the host.
+
 ---
 
 ## Environment Variables
