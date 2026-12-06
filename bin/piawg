@@ -670,6 +670,15 @@ cmd_debug() {
     has_error=1
   fi
 
+  local dbg_dev dbg_link=""
+  dbg_dev=$(ip route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
+  if [[ -n "$dbg_dev" ]]; then
+    dbg_link=$(ip -d -o link show "$dbg_dev" 2>/dev/null || true)
+    if [[ "$dbg_link" =~ [[:space:]]ipvlan[[:space:]] ]]; then
+      echo -e "  [\e[1;33mWARN\e[0m] Unsupported ipvlan network detected (use Bridge or Host mode)"
+    fi
+  fi
+
   local perm
   perm=$(stat -c "%a" "$CONF" 2>/dev/null || echo "unknown")
   if [[ "$perm" == "600" ]]; then

@@ -132,6 +132,18 @@ detect_net_mode() {
   printf 'unknown\n'
 }
 
+warn_if_ipvlan() {
+  local dev detail=""
+  dev=$(ip route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
+  [[ -n "$dev" ]] || return 0
+  detail=$(ip -d -o link show "$dev" 2>/dev/null || true)
+  if [[ "$detail" =~ [[:space:]]ipvlan[[:space:]] ]]; then
+    log "WARNING: Detected ipvlan network mode (e.g. Unraid Custom : br0)."
+    log "         VPN clients may connect but have no internet access due to host/ipvlan NAT limitations."
+    log "         Please switch the container to Bridge (recommended) or Host network mode."
+  fi
+}
+
 HOST="$(normalize_host "${PIAWG_HOST:-}")"
 PORT="${PIAWG_PORT:-443}"
 PORT="${PORT//[[:space:]]/}"
@@ -811,6 +823,7 @@ fi
 run_awg_quick_up
 log "PiAWG is ready! Run 'docker exec -it piawg piawg -a' to create clients or 'piawg -d' for diagnostics."
 emit_sync_notices
+warn_if_ipvlan
 
 # Monitor interface & amneziawg-go process
 while true; do
