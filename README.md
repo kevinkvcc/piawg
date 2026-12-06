@@ -128,14 +128,6 @@ piawg -sync, sync    Sync server Endpoint, MTU & obfuscation params to all clien
 piawg -h,  help      Show help dialog
 ```
 
-### Optional: Host Shell Shortcut
-
-If you prefer running `piawg -c`, `piawg -a`, or `piawg -qr` directly on your host without typing `docker exec -it piawg` every time, add this helper function to your host `~/.bashrc` or `~/.zshrc` (works in both interactive terminals and pipes such as `piawg -s phone > phone.conf`):
-
-```bash
-piawg() { [ -t 0 ] && [ -t 1 ] && docker exec -it piawg piawg "$@" || docker exec piawg piawg "$@"; }
-```
-
 ### Optional: Host Performance Tuning (UDP Buffers & BBR)
 
 Because `amneziawg-go` runs in userspace, standard Linux hosts (such as Raspberry Pi OS, which defaults to ~208 KB UDP socket buffers and `cubic`) may see asymmetric download/upload speeds over high-latency external networks. You can optionally tune your **Linux host** (not inside the container) by creating `/etc/sysctl.d/99-piawg-bbr.conf`:
