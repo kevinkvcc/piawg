@@ -5,9 +5,9 @@ Universal multi-arch (`linux/amd64` + `linux/arm64`) Docker image for **AmneziaW
 ## Features
 
 - **Zero manual server config**: On first boot, automatically generates server keys, random single-integer `H1`–`H4` obfuscation parameters (compatible with UniFi Travel Router and all AmneziaWG clients), `awg0.conf`, and `setupVars.conf`.
-- **PiVPN-style CLI (`piawg`)**: Add, list, show, QR-encode, disable/enable, remove, backup, and sync obfuscation parameters across clients with familiar commands.
+- **PiVPN-style CLI (`piawg`)**: Add, list, show, QR-encode, disable/enable, remove, backup/restore, and sync Endpoint, MTU, and obfuscation across clients with familiar commands.
 - **Broad host compatibility**: Works on Linux, Raspberry Pi, Unraid, Synology DSM, and other NAS/container hosts (automatically falls back to `iptables-legacy` if the host kernel lacks `nf_tables`).
-- **Live `.env` sync**: Updating `PIAWG_HOST`, `PIAWG_PORT`, `PIAWG_DNS1/2`, `PIAWG_MTU`, or `PIAWG_LAN_BYPASS` and restarting the container updates your config while preserving server keys, `H1`–`H4`, and existing clients.
+- **Live `.env` sync**: Updating `PIAWG_HOST`, `PIAWG_PORT`, `PIAWG_ENDPOINT_PORT`, `PIAWG_DNS1/2`, `PIAWG_MTU`, or `PIAWG_LAN_BYPASS` and restarting the container updates your config while preserving server keys, `H1`–`H4`, and existing clients—and alerts you on startup if existing client configs are out of sync (`piawg -sync`).
 
 ---
 
@@ -47,10 +47,10 @@ docker exec -it piawg piawg -a
 | `PIAWG_ENDPOINT_PORT` | *(empty)* | Optional public UDP port written into client `Endpoint` / QR codes (defaults to `PIAWG_PORT`; useful for Unraid Bridge port remapping or asymmetric router forwarding) |
 | `PIAWG_DNS1` | `1.1.1.1` | Primary DNS pushed to VPN clients |
 | `PIAWG_DNS2` | *(empty)* | Optional secondary DNS |
-| `PIAWG_SUBNET` | `10.8.1` | Client VPN subnet prefix (also accepts `10.8.1.0/24`) |
+| `PIAWG_SUBNET` | `10.8.1` | Client VPN subnet prefix (also accepts `10.8.1.0/24`; applies on initial setup only) |
 | `PIAWG_MTU` | `1350` | Tunnel MTU (recommended for AmneziaWG obfuscation overhead) |
 | `PIAWG_ALLOWED_IPS` | `0.0.0.0/0` | Client routing (`0.0.0.0/0` = full tunnel) |
-| `PIAWG_KEEPALIVE` | `25` | `PersistentKeepalive` interval in seconds |
+| `PIAWG_KEEPALIVE` | `25` | `PersistentKeepalive` interval in seconds (set `0` to disable) |
 | `PIAWG_USE_PSK` | `1` | Generate a PresharedKey (`1` = enabled, `0` = disabled) |
 | `PIAWG_LAN_BYPASS` | *(empty)* | Optional comma-separated LAN CIDRs to skip NAT masquerade (preserves real VPN client IPs for AdGuard/Pi-hole logs). **Recommended for `Host` or `Custom (br0/macvlan)` network mode with a router static route (`<PIAWG_SUBNET>.0/24` → host/container IP); leave empty in `Bridge` mode.** |
 | `PIAWG_EGRESS_DEV` | *(auto)* | Optional egress network interface for NAT masquerade (e.g. `eth0`, `ens18`, `wlan0`). Auto-detected from the default route when empty; usually only needed in `network_mode: host` on multi-NIC hosts. |
