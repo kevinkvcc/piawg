@@ -1446,6 +1446,10 @@ upsert_setup_var_file() {
   mv -f "$tmp_sv" "$file"
 }
 
+sanitize_tty() {
+  printf '%s' "${1:-}" | tr -d '\000-\037\177'
+}
+
 read_setup_var_from_file() {
   local file="$1" key="$2"
   [[ -f "$file" ]] || return 0
@@ -1605,11 +1609,14 @@ def fmt_size(n):
         n /= 1024.0
 
 for mtime, name, size in entries:
+    safe_name = "".join("?" if (ord(c) < 32 or 127 <= ord(c) <= 159) else c for c in name)
+    if safe_name != name:
+        continue
     dt = datetime.datetime.fromtimestamp(mtime).astimezone()
     tz = dt.tzname() or "UTC"
     off = dt.strftime("%z")
     ts = f"{dt.strftime('%Y-%m-%d %H:%M:%S')} {tz} ({off})"
-    print(f"{name}\t{ts}\t{fmt_size(size)}")
+    print(f"{safe_name}\t{ts}\t{fmt_size(size)}")
 PY
   )
 
@@ -1688,21 +1695,25 @@ PY
   trap 'rm -rf "${stage_dir:-}"' RETURN
 
   # Validate archive security (compressed/uncompressed size caps, bounded header scan,
-  # no path traversal, no symlinks/hardlinks/devices, no duplicate paths, whitelisted files only)
-  # and extract safely into staging dir using O_NOFOLLOW BEFORE prompting for confirmation.
-  if ! python3 - "$archive_path" "$stage_dir" "$IFACE" << 'PY'
+  # no path traversal, no symlinks/hardlinks/devices, no duplicate paths, whitelisted files only,
+  # and PreUp/PostUp hook RCE guard) and extract safely into staging dir using O_NOFOLLOW BEFORE prompting.
+  if ! python3 - "$archive_path" "$stage_dir" "$IFACE" "$force_restore" << 'PY'
 import os, re, sys, tarfile
 
-archive_path, stage_dir, iface = sys.argv[1], sys.argv[2], sys.argv[3]
+archive_path, stage_dir, iface, force_flag = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 MAX_ARCHIVE_BYTES = 20 * 1024 * 1024  # 20 MiB compressed cap
 MAX_MEMBERS = 2000
 MAX_BYTES = 50 * 1024 * 1024          # 50 MiB uncompressed cap
 SAFE_FILE_RE = re.compile(r'^[A-Za-z0-9._-]{1,128}$')
+SAFE_IPTABLES_CMD_RE = re.compile(r'^ip6?tables[ \t]+[A-Za-z0-9_./:%@ ,=-]+$')
 ALLOWED_ROOTS = {f"{iface}.conf", "setupVars.conf", "keys", "configs"}
 IGNORED_OS_JUNK = {".DS_Store", "Thumbs.db", "desktop.ini"}
 
+def clean_tty(s):
+    return re.sub(r'[\x00-\x1f\x7f-\x9f]', '?', str(s))
+
 def fail(msg):
-    sys.stderr.write(f"::: Error: Archive validation failed: {msg}\n")
+    sys.stderr.write(f"::: Error: Archive validation failed: {clean_tty(msg)}\n")
     sys.exit(1)
 
 try:
@@ -1834,6 +1845,40 @@ with tf:
                     if written_bytes > MAX_BYTES:
                         fail(f"extracted data exceeds safety limit ({MAX_BYTES // (1024*1024)} MiB)")
                     out.write(chunk)
+
+    # Inspect extracted server config for null bytes and unsafe PreUp/PostUp/PreDown/PostDown shell hooks
+    conf_path = os.path.join(stage_dir, f"{iface}.conf")
+    with open(conf_path, "rb") as cf:
+        raw_conf = cf.read()
+    if b"\x00" in raw_conf:
+        fail(f"'{iface}.conf' contains null bytes")
+
+    if force_flag != "1":
+        conf_text = raw_conf.decode("utf-8", errors="replace")
+        in_iface = False
+        for raw_line in conf_text.splitlines():
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            if re.match(r'^\[Interface\](\s*#.*)?$', stripped, re.IGNORECASE):
+                in_iface = True
+                continue
+            if stripped.startswith("["):
+                in_iface = False
+                continue
+            if in_iface and "=" in stripped:
+                k, v = stripped.split("=", 1)
+                k_low = k.strip().lower()
+                v_clean = v.strip()
+                if k_low in ("preup", "predown"):
+                    fail(f"unsafe '{k.strip()}' hook in {iface}.conf (re-run with --force only if trusted)")
+                if k_low in ("postup", "postdown"):
+                    for seg in v_clean.split(";"):
+                        seg = seg.strip()
+                        if not seg:
+                            continue
+                        if not SAFE_IPTABLES_CMD_RE.match(seg):
+                            fail(f"non-standard command in '{k.strip()}' hook of {iface}.conf (re-run with --force only if trusted)")
 PY
   then
     exit 1
@@ -1843,14 +1888,15 @@ PY
   old_iface_fp="$(extract_interface_fingerprint "$CONF")"
   new_iface_fp="$(extract_interface_fingerprint "${stage_dir}/${IFACE}.conf")"
 
-  local cur_net_mode bk_net_mode bk_host bk_port bk_ep_port bk_addr bk_subnet
+  local cur_net_mode bk_net_mode bk_host bk_port bk_ep_port bk_addr bk_subnet safe_chosen
+  safe_chosen="$(sanitize_tty "$chosen_name")"
   cur_net_mode="$(detect_net_mode)"
-  bk_net_mode="$(read_setup_var_from_file "${stage_dir}/setupVars.conf" "PIAWG_NET_MODE")"
-  bk_host="$(read_setup_var_from_file "${stage_dir}/setupVars.conf" "PIAWG_HOST")"
-  bk_port="$(read_iface_key_from_file "${stage_dir}/${IFACE}.conf" "ListenPort")"
+  bk_net_mode="$(sanitize_tty "$(read_setup_var_from_file "${stage_dir}/setupVars.conf" "PIAWG_NET_MODE")")"
+  bk_host="$(sanitize_tty "$(read_setup_var_from_file "${stage_dir}/setupVars.conf" "PIAWG_HOST")")"
+  bk_port="$(sanitize_tty "$(read_iface_key_from_file "${stage_dir}/${IFACE}.conf" "ListenPort")")"
   bk_port="${bk_port:-443}"
-  bk_ep_port="$(read_setup_var_from_file "${stage_dir}/setupVars.conf" "PIAWG_ENDPOINT_PORT")"
-  bk_addr="$(read_iface_key_from_file "${stage_dir}/${IFACE}.conf" "Address")"
+  bk_ep_port="$(sanitize_tty "$(read_setup_var_from_file "${stage_dir}/setupVars.conf" "PIAWG_ENDPOINT_PORT")")"
+  bk_addr="$(sanitize_tty "$(read_iface_key_from_file "${stage_dir}/${IFACE}.conf" "Address")")"
   bk_subnet="${bk_addr%%,*}"
   bk_subnet="${bk_subnet%%/*}"
   if [[ "$bk_subnet" =~ ^([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3})\.[0-9]{1,3}$ ]]; then
@@ -1866,7 +1912,7 @@ PY
     echo "    Backup Network Type  : ${bk_net_mode}"
     echo "    Current Network Type : ${cur_net_mode}"
     echo ""
-    echo "::: Backup Network & Port Settings (${chosen_name}) :::"
+    echo "::: Backup Network & Port Settings (${safe_chosen}) :::"
     echo "    Network Type        : ${bk_net_mode}"
     echo "    PIAWG_HOST          : ${bk_host:-(empty)}"
     echo "    PIAWG_PORT          : ${bk_port}"
@@ -1875,13 +1921,13 @@ PY
     echo ""
     echo "::: Please update your container Network Type / Port / Router settings to match first, then re-run 'piawg -rs'."
     echo "::: Or to intentionally migrate across Network Types, re-run with '--force':"
-    echo "    piawg -rs ${chosen_name} --force"
+    echo "    piawg -rs ${safe_chosen} --force"
     exit 1
   fi
 
   if (( auto_yes == 0 )); then
     local confirm=""
-    if ! read -r -p "Restore '${chosen_name}' into '${DIR}'? This overwrites current configs and keys. [y/N]: " confirm; then
+    if ! read -r -p "Restore '${safe_chosen}' into '${DIR}'? This overwrites current configs and keys. [y/N]: " confirm; then
       echo ""
       confirm=""
     fi
@@ -1896,8 +1942,8 @@ PY
   if [[ -f "$PIAWG_SETUP_VARS" && -f "${stage_dir}/setupVars.conf" ]]; then
     local ek ev_cur ev_bk
     for ek in PIAWG_HOST PIAWG_PORT PIAWG_ENDPOINT_PORT PIAWG_MTU PIAWG_DNS1 PIAWG_DNS2 PIAWG_ALLOWED_IPS PIAWG_KEEPALIVE PIAWG_USE_PSK; do
-      ev_cur="$(read_setup_var_from_file "$PIAWG_SETUP_VARS" "$ek")"
-      ev_bk="$(read_setup_var_from_file "${stage_dir}/setupVars.conf" "$ek")"
+      ev_cur="$(sanitize_tty "$(read_setup_var_from_file "$PIAWG_SETUP_VARS" "$ek")")"
+      ev_bk="$(sanitize_tty "$(read_setup_var_from_file "${stage_dir}/setupVars.conf" "$ek")")"
       if [[ "$ev_cur" != "$ev_bk" ]]; then
         env_diffs+=("$(printf '%-20s: %s -> %s' "$ek" "${ev_cur:-(empty)}" "${ev_bk:-(empty)}")")
       fi
@@ -1922,6 +1968,15 @@ PY
         upsert_setup_var_file "$PIAWG_SETUP_VARS" "PIAWG_EXPORT_DIR" ""
       fi
     fi
+    if [[ -n "$cur_net_mode" && "$cur_net_mode" != "unknown" ]]; then
+      upsert_setup_var_file "$PIAWG_SETUP_VARS" "PIAWG_NET_MODE" "$cur_net_mode"
+    fi
+  elif [[ -f "$PIAWG_SETUP_VARS" && ! -L "$PIAWG_SETUP_VARS" ]]; then
+    local r_port r_mtu
+    r_port="$(read_iface_key_from_file "$CONF" "ListenPort")"
+    r_mtu="$(read_iface_key_from_file "$CONF" "MTU")"
+    [[ "$r_port" =~ ^[0-9]+$ ]] && upsert_setup_var_file "$PIAWG_SETUP_VARS" "PIAWG_PORT" "$((10#$r_port))"
+    [[ "$r_mtu" =~ ^[0-9]+$ ]] && upsert_setup_var_file "$PIAWG_SETUP_VARS" "PIAWG_MTU" "$((10#$r_mtu))"
     if [[ -n "$cur_net_mode" && "$cur_net_mode" != "unknown" ]]; then
       upsert_setup_var_file "$PIAWG_SETUP_VARS" "PIAWG_NET_MODE" "$cur_net_mode"
     fi
@@ -2033,6 +2088,12 @@ cmd_sync() {
 
   local server_mtu listen_port ep_port new_endpoint="" obfs_params
   server_mtu=$(get_server_mtu)
+  server_mtu="${server_mtu//[[:space:]]/}"
+  if [[ ! "$server_mtu" =~ ^[0-9]+$ ]] || (( 10#$server_mtu < 576 || 10#$server_mtu > 9000 )); then
+    server_mtu=1350
+  else
+    server_mtu="$((10#$server_mtu))"
+  fi
   listen_port=$(get_server_listen_port)
   ep_port="${ENDPOINT_PORT:-$listen_port}"
   if [[ -n "$HOST" && "$HOST" =~ ^[a-zA-Z0-9.:_-]+$ && "$ep_port" =~ ^[0-9]+$ ]] && (( 10#$ep_port >= 1 && 10#$ep_port <= 65535 )); then
@@ -2044,10 +2105,20 @@ cmd_sync() {
     fi
   fi
   obfs_params=$(awk '
-    /^\[Interface\]/ { in_iface=1; next }
-    /^\[/ { in_iface=0 }
-    in_iface && /^(Jc|Jmin|Jmax|S1|S2|S3|S4|H1|H2|H3|H4|I1|I2|I3|I4|I5)[ \t]*=/ {
-      print $0
+    /^[ \t]*\[Interface\][ \t]*(#.*)?$/ { in_iface=1; next }
+    /^[ \t]*\[/ { in_iface=0 }
+    in_iface {
+      line = $0
+      sub(/[ \t]*#.*$/, "", line)
+      if (line ~ /^[ \t]*(Jc|Jmin|Jmax|S[1-4]|H[1-4]|I[1-5])[ \t]*=/) {
+        eq = index(line, "=")
+        k = substr(line, 1, eq - 1)
+        v = substr(line, eq + 1)
+        gsub(/^[ \t]+|[ \t]+$/, "", k)
+        sub(/^[ \t]+/, "", v)
+        gsub(/[ \t\r]+$/, "", v)
+        print k " = " v
+      }
     }
   ' "$CONF")
 
@@ -2059,6 +2130,10 @@ cmd_sync() {
       echo "::: [SKIP] ${name}: config file not found"
       continue
     fi
+    if [[ -L "$conf_file" ]]; then
+      err "Skipping '${name}': '${conf_file}' is a symlink."
+      continue
+    fi
     if (( dry_run == 1 )); then
       echo "::: [dry-run] Would sync MTU=${server_mtu}${new_endpoint:+, Endpoint=${new_endpoint}} & obfuscation params -> ${conf_file}"
       updated=$((updated + 1))
@@ -2066,8 +2141,11 @@ cmd_sync() {
     fi
 
     tmp_file=$(mktemp "$(dirname "$conf_file")/.${name}.conf.XXXXXX")
-    OBFS_PARAMS="$obfs_params" NEW_EP="$new_endpoint" awk -v mtu="$server_mtu" '
-      BEGIN { in_iface=0; inserted=0; obfs=ENVIRON["OBFS_PARAMS"]; new_ep=ENVIRON["NEW_EP"] }
+    MTU_VAL="$server_mtu" OBFS_PARAMS="$obfs_params" NEW_EP="$new_endpoint" awk '
+      BEGIN {
+        in_iface=0; in_peer=0; inserted=0; ep_written=0
+        mtu=ENVIRON["MTU_VAL"]; obfs=ENVIRON["OBFS_PARAMS"]; new_ep=ENVIRON["NEW_EP"]
+      }
       function emit_params() {
         if (!inserted) {
           print "MTU = " mtu
@@ -2075,16 +2153,33 @@ cmd_sync() {
           inserted=1
         }
       }
-      /^\[Interface\]/ { in_iface=1; print; next }
-      /^\[/ {
+      function finish_peer() {
+        if (in_peer && new_ep != "" && !ep_written) {
+          print "Endpoint = " new_ep
+          ep_written=1
+        }
+        in_peer=0
+      }
+      /^[ \t]*\[Interface\][ \t]*(#.*)?$/ { finish_peer(); in_iface=1; print; next }
+      /^[ \t]*\[Peer\][ \t]*(#.*)?$/ {
         if (in_iface) { emit_params(); in_iface=0 }
+        finish_peer()
+        in_peer=1; ep_written=0
         print; next
       }
-      in_iface && /^(MTU|Jc|Jmin|Jmax|S1|S2|S3|S4|H1|H2|H3|H4|I1|I2|I3|I4|I5)[ \t]*=/ {
+      /^[ \t]*\[/ {
+        if (in_iface) { emit_params(); in_iface=0 }
+        finish_peer()
+        print; next
+      }
+      in_iface && /^[ \t]*(MTU|Jc|Jmin|Jmax|S[1-4]|H[1-4]|I[1-5])[ \t]*=/ {
         next
       }
-      !in_iface && new_ep != "" && /^Endpoint[ \t]*=/ {
-        print "Endpoint = " new_ep
+      in_peer && new_ep != "" && /^[ \t]*Endpoint[ \t]*=/ {
+        if (!ep_written) {
+          print "Endpoint = " new_ep
+          ep_written=1
+        }
         next
       }
       in_iface && /^[ \t]*$/ {
@@ -2094,6 +2189,7 @@ cmd_sync() {
       { print }
       END {
         if (in_iface) emit_params()
+        finish_peer()
       }
     ' "$conf_file" > "$tmp_file"
     chmod 600 "$tmp_file"

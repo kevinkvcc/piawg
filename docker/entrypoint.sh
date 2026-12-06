@@ -358,19 +358,52 @@ emit_sync_notices() {
 extract_obfs_fingerprint() {
   local file="$1"
   awk '
-    /^\[Interface\][ \t]*(#.*)?$/ { in_i=1; next }
-    /^\[/ { in_i=0; next }
+    /^[ \t]*\[Interface\][ \t]*(#.*)?$/ { in_i=1; next }
+    /^[ \t]*\[/ { in_i=0; next }
     in_i {
       line = $0
       sub(/[ \t]*#.*$/, "", line)
       if (line ~ /^[ \t]*(Jc|Jmin|Jmax|S[1-4]|H[1-4]|I[1-5])[ \t]*=/) {
-        sub(/^[ \t]+/, "", line)
-        sub(/[ \t]*=[ \t]*/, "=", line)
-        gsub(/[ \t\r]+$/, "", line)
-        print line
+        eq = index(line, "=")
+        k = substr(line, 1, eq - 1)
+        v = substr(line, eq + 1)
+        gsub(/^[ \t]+|[ \t]+$/, "", k)
+        sub(/^[ \t]+/, "", v)
+        gsub(/[ \t\r]+$/, "", v)
+        print k "=" v
       }
     }
   ' "$file" | LC_ALL=C sort
+}
+
+list_registered_peer_names() {
+  local file="$1"
+  awk '
+    function flush_p() {
+      if (in_p && name != "") print name
+      in_p=0; name=""; cand=""
+    }
+    /^### begin [A-Za-z0-9_-]+ ###[ \t]*$/ {
+      flush_p(); in_p=1; name=$0
+      sub(/^### begin /, "", name); sub(/ ###[ \t]*$/, "", name); next
+    }
+    /^#\[disabled\] ### begin [A-Za-z0-9_-]+ ###[ \t]*$/ {
+      flush_p(); in_p=1; name=$0
+      sub(/^#\[disabled\] ### begin /, "", name); sub(/ ###[ \t]*$/, "", name); next
+    }
+    /^### end / || /^#\[disabled\] ### end / { flush_p(); next }
+    !in_p && /^# [A-Za-z0-9_-]+[ \t]*$/ {
+      cand=$0; sub(/^# /, "", cand); sub(/[ \t]*$/, "", cand); next
+    }
+    !in_p && /^# \[DISABLED\] [A-Za-z0-9_-]+[ \t]*$/ {
+      cand=$0; sub(/^# \[DISABLED\] /, "", cand); sub(/[ \t]*$/, "", cand); next
+    }
+    !in_p && cand != "" && /^(\[Peer\]|#DISABLED# \[Peer\])[ \t]*$/ {
+      in_p=1; name=cand; cand=""; next
+    }
+    !in_p && cand != "" { cand="" }
+    END { flush_p() }
+  ' "$file"
 }
 
 check_outdated_clients() {
@@ -387,9 +420,17 @@ check_outdated_clients() {
   cur_mtu="$(read_iface_key "$CONF" "MTU")"
   cur_obfs="$(extract_obfs_fingerprint "$CONF")"
 
-  local outdated=0 bad_ep=0 bad_mtu=0 bad_obfs=0 cf c_ep c_mtu c_obfs is_bad
-  for cf in "$CONFIGS_DIR"/*.conf; do
-    [[ -f "$cf" && ! -L "$cf" ]] || continue
+  local outdated=0 bad_ep=0 bad_mtu=0 bad_obfs=0 pname cf c_ep c_mtu c_obfs is_bad
+  while IFS= read -r pname; do
+    [[ -n "$pname" ]] || continue
+    if [[ -f "$CONFIGS_DIR/${pname}.conf" ]]; then
+      cf="$CONFIGS_DIR/${pname}.conf"
+    elif [[ -f "$DIR/${pname}.conf" ]]; then
+      cf="$DIR/${pname}.conf"
+    else
+      continue
+    fi
+    [[ ! -L "$cf" ]] || continue
     is_bad=0
     c_ep=$(awk '/^[ \t]*Endpoint[ \t]*=/{sub(/^[ \t]*Endpoint[ \t]*=[ \t]*/,""); sub(/[ \t]*#.*$/,""); gsub(/[ \t\r]+$/,""); print; exit}' "$cf")
     c_mtu=$(awk '/^[ \t]*MTU[ \t]*=/{sub(/^[ \t]*MTU[ \t]*=[ \t]*/,""); sub(/[ \t]*#.*$/,""); gsub(/[ \t\r]+$/,""); print; exit}' "$cf")
@@ -404,7 +445,7 @@ check_outdated_clients() {
       bad_obfs=1; is_bad=1
     fi
     (( is_bad == 1 )) && outdated=$((outdated + 1))
-  done
+  done < <(list_registered_peer_names "$CONF")
 
   if (( outdated > 0 )); then
     local -a reasons=()
