@@ -115,7 +115,7 @@ piawg -r,  remove    Remove one or more clients and revoke access (with confirma
 piawg -off, off      Disable one or more clients without deleting keys (-v to list disabled)
 piawg -on,  on       Re-enable one or more disabled clients (-v to list disabled)
 piawg -bk, backup    Backup /etc/amnezia/amneziawg/ to ./data/backups/ (600 .tgz archive)
-piawg -rs, restore   Restore configs & keys from ./data/backups/ (validated, permission-locked)
+piawg -rs, restore   Restore server config, keys & clients from ./data/backups/
 piawg -obfs, obfs    Sync server obfuscation params & MTU to all existing client .conf files
 piawg -h,  help      Show help dialog
 ```
