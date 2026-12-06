@@ -513,12 +513,41 @@ EOF
   fi
 }
 
-# Allow unit testing init & iptables fallback logic without starting a live TUN interface
+run_awg_quick_up() {
+  # When LOG_LEVEL is set for verbose amneziawg-go debugging, stream directly without capturing.
+  if [[ -n "${LOG_LEVEL:-}" ]]; then
+    "$AWG_QUICK" up "$IFACE"
+    return $?
+  fi
+
+  local up_log rc=0
+  up_log=$(mktemp "${TMPDIR:-/tmp}/piawg-up.XXXXXX")
+  "$AWG_QUICK" up "$IFACE" >"$up_log" 2>&1 || rc=$?
+
+  # Filter expected userspace-fallback boilerplate on hosts without amneziawg kmod
+  # (using byte-safe index() for full mawk/gawk compatibility), while preserving all real errors.
+  awk -v iface="$IFACE" '
+    $0 == "[#] ip link add " iface " type amneziawg" { next }
+    $0 == "Error: Unknown device type." { next }
+    index($0, "[!] Missing WireGuard (Amnezia VPN) kernel module.") == 1 { next }
+    index($0, "┌───") == 1 { in_box = 1; next }
+    in_box && index($0, "└───") == 1 { in_box = 0; next }
+    in_box { next }
+    { print }
+  ' "$up_log"
+  rm -f "$up_log"
+  return "$rc"
+}
+
+# Allow unit testing init, iptables fallback & startup log filter without a live TUN interface
 if [[ "${PIAWG_ENTRYPOINT_INIT_ONLY:-0}" == "1" ]]; then
   if [[ "${PIAWG_TEST_IPTABLES_FALLBACK:-0}" == "1" ]]; then
     configure_iptables_backend
   fi
   init_if_needed
+  if [[ "${PIAWG_TEST_UP_FILTER:-0}" == "1" ]]; then
+    run_awg_quick_up
+  fi
   exit 0
 fi
 
@@ -549,8 +578,12 @@ cleanup() {
 trap cleanup SIGTERM SIGINT
 
 # Bring up AmneziaWG interface
-log "Starting AmneziaWG interface ${IFACE}..."
-"$AWG_QUICK" up "$IFACE"
+if [[ -e /sys/module/amneziawg ]]; then
+  log "Starting AmneziaWG interface ${IFACE} (kernel module)..."
+else
+  log "Starting AmneziaWG interface ${IFACE} (userspace: amneziawg-go)..."
+fi
+run_awg_quick_up
 log "PiAWG is ready! Run 'docker exec -it piawg piawg -a' to create clients or 'piawg -d' for diagnostics."
 
 # Monitor interface & amneziawg-go process

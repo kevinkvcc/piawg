@@ -389,5 +389,39 @@ if PIAWG_ENTRYPOINT_INIT_ONLY=1 PIAWG_DIR="$TMP_ROOT/badep" PIAWG_ENDPOINT_PORT=
 fi
 pass "optional PIAWG_ENDPOINT_PORT (whitespace/leading-zero safe, piawg -d display & -obfs Endpoint sync)"
 
+# 17. Startup log filter removes expected userspace-fallback boilerplate while preserving real errors & exit codes
+MOCK_AWG_QUICK="$TMP_ROOT/mock_awg_quick"
+cat << 'EOF' > "$MOCK_AWG_QUICK"
+#!/bin/bash
+cat << 'OUT' >&2
+[#] ip link add awg0 type amneziawg
+Error: Unknown device type.
+[!] Missing WireGuard (Amnezia VPN) kernel module. Falling back to slow userspace implementation.
+[#] amneziawg-go awg0
+┌──────────────────────────────────────────────────────────────┐
+│       Running amneziawg-go is not required because this      │
+└──────────────────────────────────────────────────────────────┘
+[#] awg setconf awg0 /dev/fd/63
+[#] ip link set mtu 1350 up dev awg0
+OUT
+if [[ "${MOCK_FAIL:-0}" == "1" ]]; then
+  echo "REAL_ERROR: invalid PostUp rule" >&2
+  exit 2
+fi
+EOF
+chmod +x "$MOCK_AWG_QUICK"
+
+up_out=$(PIAWG_ENTRYPOINT_INIT_ONLY=1 PIAWG_TEST_UP_FILTER=1 PIAWG_DIR="$EP_DIR" REAL_AWG="$MOCK_AWG" AWG_QUICK="$MOCK_AWG_QUICK" "$ENTRYPOINT_BIN")
+! echo "$up_out" | grep -q "Unknown device type" || fail "startup filter leaked 'Unknown device type'"
+! echo "$up_out" | grep -q "Running amneziawg-go is not required" || fail "startup filter leaked amneziawg-go box"
+echo "$up_out" | grep -q "\[#\] amneziawg-go awg0" || fail "startup filter stripped legitimate amneziawg-go line"
+echo "$up_out" | grep -q "ip link set mtu 1350 up dev awg0" || fail "startup filter stripped legitimate ip link line"
+
+fail_rc=0
+fail_out=$(MOCK_FAIL=1 PIAWG_ENTRYPOINT_INIT_ONLY=1 PIAWG_TEST_UP_FILTER=1 PIAWG_DIR="$EP_DIR" REAL_AWG="$MOCK_AWG" AWG_QUICK="$MOCK_AWG_QUICK" "$ENTRYPOINT_BIN" 2>&1) || fail_rc=$?
+(( fail_rc == 2 )) || fail "startup filter did not preserve awg-quick exit code 2 (got $fail_rc)"
+echo "$fail_out" | grep -q "REAL_ERROR: invalid PostUp rule" || fail "startup filter hid real error line"
+pass "startup log filter strips kmod fallback noise while preserving real errors and exit codes"
+
 echo ""
 echo "ALL DOCKER TESTS PASSED!"
