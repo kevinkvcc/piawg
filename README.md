@@ -127,6 +127,26 @@ If you prefer running `piawg -c`, `piawg -a`, or `piawg -qr` directly on your ho
 piawg() { [ -t 0 ] && [ -t 1 ] && docker exec -it piawg piawg "$@" || docker exec piawg piawg "$@"; }
 ```
 
+### Optional: Host Performance Tuning (UDP Buffers & BBR)
+
+Because `amneziawg-go` runs in userspace, standard Linux hosts (such as Raspberry Pi OS, which defaults to ~208 KB UDP socket buffers and `cubic`) may see asymmetric download/upload speeds over high-latency external networks. You can optionally tune your **Linux host** (not inside the container) by creating `/etc/sysctl.d/99-piawg-bbr.conf`:
+
+```ini
+# Enable FQ pacing + BBR congestion control and larger UDP buffers for AmneziaWG
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+net.core.rmem_max = 7500000
+net.core.wmem_max = 7500000
+```
+
+Apply immediately with:
+
+```bash
+sudo sysctl --system
+```
+
+*(Note: Modern Unraid releases typically enable `fq`, `bbr`, and 4 MB buffers by default, so no host tuning is usually needed on Unraid.)*
+
 ---
 
 ## Repository Structure
