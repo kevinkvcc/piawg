@@ -42,7 +42,10 @@ docker exec -it piawg piawg -d
 docker exec -it piawg piawg -a
 ```
 
-> **Note (`network_mode: host` / `br0`):** `docker-compose.yml` defaults to Bridge mode (using `ports:` and `sysctls: net.ipv4.ip_forward=1`). In `Host` or `br0` (`macvlan`/`ipvlan`) network modes, Docker `ports:` mapping does not apply—change `PIAWG_PORT` directly instead. If you switch to `network_mode: host` (e.g., on a dedicated Raspberry Pi or Linux host), remove or comment out both `ports:` and `sysctls:`—Docker does not allow `--sysctl net.*` in the host network namespace, and the container will inherit `net.ipv4.ip_forward=1` directly from the host.
+> **Network Modes:**
+> - **`Bridge` (default, recommended):** Uses `ports:` and `sysctls: net.ipv4.ip_forward=1` as configured in `docker-compose.yml`.
+> - **`Host` (`network_mode: host`):** Ideal for a dedicated Raspberry Pi or Linux host. Remove or comment out both `ports:` and `sysctls:` (Docker disallows `--sysctl net.*` in the host namespace; the container inherits `net.ipv4.ip_forward=1` from the host) and set `PIAWG_PORT` directly.
+> - **`Custom : br0` (`ipvlan`) — Not Supported:** Linux `ipvlan` over a bridged parent (`br_netfilter`, such as Unraid's default `Custom : br0`) breaks reverse-NAT inside VPN containers. Use **`Bridge`** or **`Host`** instead.
 
 ---
 
@@ -60,7 +63,7 @@ docker exec -it piawg piawg -a
 | `PIAWG_ALLOWED_IPS` | `0.0.0.0/0` | Client routing (`0.0.0.0/0` = full tunnel) |
 | `PIAWG_KEEPALIVE` | `25` | `PersistentKeepalive` interval in seconds (set `0` to disable) |
 | `PIAWG_USE_PSK` | `1` | Generate a PresharedKey (`1` = enabled, `0` = disabled) |
-| `PIAWG_LAN_BYPASS` | *(empty)* | Optional comma-separated LAN CIDRs to skip NAT masquerade (preserves real VPN client IPs for AdGuard/Pi-hole logs). **Recommended for `Host` or `Custom (br0/macvlan)` network mode with a router static route (`<PIAWG_SUBNET>.0/24` → host/container IP); leave empty in `Bridge` mode.** |
+| `PIAWG_LAN_BYPASS` | *(empty)* | Optional comma-separated LAN CIDRs to skip NAT masquerade (preserves real VPN client IPs for AdGuard/Pi-hole logs). **For `Host` mode only (requires a router static route `<PIAWG_SUBNET>.0/24` → host IP); leave empty in `Bridge` mode.** |
 | `PIAWG_EGRESS_DEV` | *(auto)* | Optional egress network interface for NAT masquerade (e.g. `eth0`, `ens18`, `wlan0`). Auto-detected from the default route when empty; usually only needed in `network_mode: host` on multi-NIC hosts. |
 | `TZ` | `UTC` | Container timezone for logs and client creation timestamps |
 

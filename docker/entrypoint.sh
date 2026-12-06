@@ -584,16 +584,26 @@ sync_existing_setup_vars() {
 
 configure_iptables_backend() {
   command -v iptables &>/dev/null || return 0
-  local nft_out="" nft_rc=0
-  nft_out=$(iptables -t nat -L -n 2>&1) || nft_rc=$?
+  local reason=""
   # Switch to iptables-legacy when:
-  # 1. Host kernel lacks nf_tables (nft_rc != 0, e.g. Synology DSM), OR
-  # 2. iptables-legacy tables are already active in this netns (e.g. Unraid br0 / custom
-  #    Docker networks with 127.0.0.11 DNS), because mixing iptable_nat and nft_chain_nat
-  #    in the same netns causes the legacy nat hook to run first and bypass nft MASQUERADE.
-  if (( nft_rc != 0 )) || echo "$nft_out" | grep -q "iptables-legacy tables present"; then
+  # 1. iptables-legacy nat table is already active in this netns (e.g. custom Docker
+  #    networks with 127.0.0.11 DNS), checked via /proc first to avoid creating an empty
+  #    nftables nat table; mixing iptable_nat and nft_chain_nat bypasses nft MASQUERADE.
+  # 2. Host kernel lacks nf_tables support (e.g. Synology DSM).
+  if grep -qx "nat" /proc/net/ip_tables_names 2>/dev/null; then
+    reason="legacy"
+  else
+    local nft_out="" nft_rc=0
+    nft_out=$(iptables -t nat -L -n 2>&1) || nft_rc=$?
+    if (( nft_rc != 0 )); then
+      reason="no-nft"
+    elif echo "$nft_out" | grep -q "iptables-legacy tables present"; then
+      reason="legacy"
+    fi
+  fi
+  if [[ -n "$reason" ]]; then
     if command -v iptables-legacy &>/dev/null && iptables-legacy -t nat -L -n >/dev/null 2>&1; then
-      if (( nft_rc != 0 )); then
+      if [[ "$reason" == "no-nft" ]]; then
         log "Host kernel lacks nf_tables support; switching container iptables to iptables-legacy..."
       else
         log "Detected active iptables-legacy tables in network namespace; switching container iptables to iptables-legacy..."
