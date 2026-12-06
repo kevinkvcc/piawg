@@ -2108,7 +2108,7 @@ cmd_sync() {
     echo "::: Dry-run complete: ${updated} client config(s) would be updated."
   else
     sync_awg
-    echo "::: Synced obfuscation params & MTU (${server_mtu}) to ${updated} client config(s)."
+    echo "::: Synced ${new_endpoint:+Endpoint (${new_endpoint}), }MTU (${server_mtu}) & Obfuscation to ${updated} client config(s)."
   fi
 }
 
