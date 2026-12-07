@@ -12,10 +12,11 @@
 
 ## Features
 
-- **Zero manual server config**: On first boot, automatically generates server keys, random single-integer `H1`–`H4` obfuscation parameters (compatible with UniFi Travel Router and all AmneziaWG clients), `awg0.conf`, and `setupVars.conf`.
-- **PiVPN-style CLI (`piawg`)**: Add, list, show, QR-encode, disable/enable, remove, backup/restore, and sync Endpoint, MTU, and obfuscation across clients with familiar commands.
-- **Broad host compatibility**: Works on Linux, Raspberry Pi, Unraid, Synology DSM, and other NAS/container hosts (automatically falls back to `iptables-legacy` if the host kernel lacks `nf_tables`).
-- **Live `.env` sync**: Updating `PIAWG_HOST`, `PIAWG_PORT`, `PIAWG_ENDPOINT_PORT`, `PIAWG_DNS1/2`, `PIAWG_MTU`, or `PIAWG_LAN_BYPASS` and restarting the container updates your config while preserving server keys, `H1`–`H4`, and existing clients—and alerts you on startup if existing client configs are out of sync (`piawg -sync`).
+- **Zero-config startup**: Auto-generates keys, DPI obfuscation parameters, and server config on first boot—no manual editing required.
+- **PiVPN-style CLI (`piawg`)**: Familiar commands to add clients, display QR codes, disable/enable, backup/restore, and sync configs.
+- **UniFi Travel Router ready**: Pre-tuned obfuscation (`H1`–`H4`) and built-in TCP MSS Clamping prevent hanging websites on hotel Wi-Fi and LTE.
+- **All Docker network modes**: Works out of the box on `Bridge`, `Host`, and `Custom` (`ipvlan` / `macvlan`, e.g. Unraid `br0` / `br1`).
+- **Runs anywhere (`amd64` + `arm64`)**: Powered by userspace `amneziawg-go`—works on Linux, Raspberry Pi, Unraid, and Synology DSM with no kernel module needed.
 
 ---
 
