@@ -68,7 +68,7 @@ docker exec -it piawg piawg -a
 | `PIAWG_ALLOWED_IPS` | `0.0.0.0/0` | Client routing (`0.0.0.0/0` = full tunnel) |
 | `PIAWG_KEEPALIVE` | `25` | `PersistentKeepalive` interval in seconds (set `0` to disable) |
 | `PIAWG_USE_PSK` | `1` | Generate a PresharedKey (`1` = enabled, `0` = disabled) |
-| `PIAWG_LAN_BYPASS` | *(empty)* | Enter your home LAN subnet(s) (e.g. `192.168.1.0/24`) to show real VPN IPs on your LAN.<br>`Host` / `Custom` mode only with a router static route; leave empty in `Bridge` mode. |
+| `PIAWG_LAN_BYPASS` | *(empty)* | Optional: enter your home LAN subnet(s) (e.g. `192.168.1.0/24`) to show real VPN IPs on your LAN.<br>`Host` / `Custom` mode only (requires a router static route); not supported in `Bridge` mode. |
 | `PIAWG_EGRESS_DEV` | *(auto)* | Optional egress network interface for NAT masquerade (e.g. `eth0`, `ens18`, `wlan0`). Auto-detected from the default route when empty; usually only needed in `network_mode: host` on multi-NIC hosts. |
 | `TZ` | `UTC` | Container timezone for logs and client creation timestamps |
 
