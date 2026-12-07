@@ -262,7 +262,7 @@ sync_ipvlan_lan_bypass() {
         }
         if (mask != "32") continue
         if (pfx != "." && index(tok, pfx) != 1) continue
-        if (tok ~ /^[0-9]{1,3}(\.[0-9]{1,3}){3}$/ && tok != skip1 && tok != skip2) {
+        if (tok ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ && tok != skip1 && tok != skip2) {
           m = split(tok, o, ".")
           if (o[1]+0 <= 255 && o[2]+0 <= 255 && o[3]+0 <= 255 && o[4]+0 >= 1 && o[4]+0 <= 254) print tok
         }
