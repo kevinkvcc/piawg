@@ -5,7 +5,8 @@
 <h1 align="center">PiAWG Docker (<code>piawg</code>)</h1>
 
 <p align="center">
-  Universal multi-arch (<code>linux/amd64</code> + <code>linux/arm64</code>) Docker image for <strong>AmneziaWG</strong> (<code>amneziawg-go</code> + <code>amneziawg-tools</code>) with a PiVPN-style management CLI (<code>piawg</code>), automatic key &amp; obfuscation generation, QR code support, and <strong>UniFi Travel Router</strong> compatibility.
+  <strong>Zero-config AmneziaWG VPN server in Docker</strong> — DPI obfuscation, PiVPN-style CLI (<code>piawg</code>), and QR codes out of the box.<br />
+  No kernel module required. Works on Linux, Raspberry Pi, Unraid (<code>Bridge</code> / <code>Host</code> / <code>Custom</code>), Synology, and <strong>UniFi Travel Router</strong>.
 </p>
 
 ---
