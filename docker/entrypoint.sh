@@ -121,7 +121,7 @@ detect_net_mode() {
   dev=$(ip route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
   if [[ -n "$dev" ]]; then
     detail=$(ip -d -o link show "$dev" 2>/dev/null || true)
-    if [[ "$detail" =~ [[:space:]](macvlan|ipvlan)[[:space:]] ]]; then
+    if [[ "$detail" =~ [[:space:]](macvlan|ipvlan)[[:space:]] && "$detail" =~ [[:space:]]link-netnsid[[:space:]] ]]; then
       printf 'br0/macvlan\n'; return 0
     elif [[ "$detail" =~ [[:space:]]veth[[:space:]] ]]; then
       printf 'bridge\n'; return 0
@@ -132,15 +132,126 @@ detect_net_mode() {
   printf 'unknown\n'
 }
 
-warn_if_ipvlan() {
-  local dev detail=""
-  dev=$(ip route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
-  [[ -n "$dev" ]] || return 0
+CTSCRUB_ACTIVE=0
+CTSCRUB_DEV=""
+CTSCRUB_IP=""
+
+is_container_ipvlan() {
+  local dev="$1" detail=""
+  [[ -n "$dev" ]] || return 1
+  ip link show docker0 &>/dev/null && return 1
   detail=$(ip -d -o link show "$dev" 2>/dev/null || true)
-  if [[ "$detail" =~ [[:space:]]ipvlan[[:space:]] ]]; then
-    log "WARNING: Detected ipvlan network mode (e.g. Unraid Custom : br0)."
-    log "         VPN clients may connect but have no internet access due to host/ipvlan NAT limitations."
-    log "         Please switch the container to Bridge (recommended) or Host network mode."
+  [[ "$detail" =~ [[:space:]]ipvlan[[:space:]] && "$detail" =~ [[:space:]]link-netnsid[[:space:]] ]]
+}
+
+teardown_ipvlan_ct_scrubber() {
+  (( CTSCRUB_ACTIVE == 1 )) || return 0
+  local _i
+  if [[ -n "$CTSCRUB_DEV" && -n "$CTSCRUB_IP" ]]; then
+    for (( _i=0; _i<10; _i++ )); do
+      iptables -t mangle -D PREROUTING -i "$CTSCRUB_DEV" -d "$CTSCRUB_IP" -j PIAWG_CTSCRUB 2>/dev/null || break
+    done
+  fi
+  iptables -t mangle -F PIAWG_CTSCRUB 2>/dev/null || true
+  iptables -t mangle -X PIAWG_CTSCRUB 2>/dev/null || true
+  if [[ -n "$CTSCRUB_DEV" ]]; then
+    for (( _i=0; _i<10; _i++ )); do
+      iptables -t filter -D FORWARD -i "$CTSCRUB_DEV" -o ctscrub0 -j ACCEPT 2>/dev/null || break
+    done
+  fi
+  for (( _i=0; _i<10; _i++ )); do
+    ip -4 rule show 2>/dev/null | awk '$1=="50:" && /lookup 200/{f=1} END{exit !f}' || break
+    ip -4 rule del pref 50 2>/dev/null || break
+  done
+  ip -4 route flush table 200 2>/dev/null || true
+  if ! ip -4 rule show 2>/dev/null | awk '$1=="0:" && /lookup local/{f=1} END{exit !f}'; then
+    ip -4 rule add pref 0 lookup local 2>/dev/null || true
+  fi
+  for (( _i=0; _i<10; _i++ )); do
+    ip -4 rule show 2>/dev/null | awk '$1=="100:" && /lookup local/{f=1} END{exit !f}' || break
+    ip -4 rule del pref 100 lookup local 2>/dev/null || break
+  done
+  ip link del ctscrub0 2>/dev/null || true
+  CTSCRUB_ACTIVE=0
+}
+
+setup_ipvlan_ct_scrubber() {
+  local egress_dev egress_ip egress_mtu listen_port sys_net mac1 rp1 rp_all _i
+  egress_dev="$(detect_egress_dev)"
+  is_container_ipvlan "$egress_dev" || return 0
+
+  sys_net="${PIAWG_SYS_CLASS_NET:-/sys/class/net}"
+  egress_ip=$(ip -4 -o addr show dev "$egress_dev" scope global 2>/dev/null | awk '{split($4,a,"/"); print a[1]; exit}')
+  if [[ -z "$egress_ip" ]]; then
+    log "WARNING: Could not determine IPv4 address on ipvlan interface ${egress_dev}; skipping conntrack scrubber."
+    return 0
+  fi
+
+  listen_port="$(read_iface_key "$CONF" "ListenPort")"
+  listen_port="${listen_port:-$PORT}"
+  [[ "$listen_port" =~ ^[0-9]+$ ]] || listen_port="443"
+
+  egress_mtu=$(cat "${sys_net}/${egress_dev}/mtu" 2>/dev/null || echo "1500")
+  [[ "$egress_mtu" =~ ^[0-9]+$ ]] || egress_mtu="1500"
+
+  CTSCRUB_ACTIVE=1
+  CTSCRUB_DEV="$egress_dev"
+  CTSCRUB_IP="$egress_ip"
+
+  if ! (
+    set -e
+    if ! ip link show ctscrub0 &>/dev/null; then
+      ip link add ctscrub0 type veth peer name ctscrub1
+    fi
+    ip -4 addr replace 169.254.254.1/30 dev ctscrub0
+    ip -4 addr replace 169.254.254.2/30 dev ctscrub1
+    ip link set ctscrub0 mtu "$egress_mtu" up
+    ip link set ctscrub1 mtu "$egress_mtu" up
+
+    sysctl -w net.ipv4.conf.all.rp_filter=0 \
+              net.ipv4.conf.ctscrub0.rp_filter=0 \
+              net.ipv4.conf.ctscrub1.rp_filter=0 >/dev/null 2>&1 || true
+
+    mac1=$(cat "${sys_net}/ctscrub1/address")
+    ip neigh replace 169.254.254.2 lladdr "$mac1" nud permanent dev ctscrub0
+
+    if ! ip -4 rule show | awk '$1=="100:" && /lookup local/{f=1} END{exit !f}'; then
+      ip -4 rule add pref 100 lookup local
+    fi
+    for (( _i=0; _i<10; _i++ )); do
+      ip -4 rule show | awk '$1=="0:" && /lookup local/{f=1} END{exit !f}' || break
+      ip -4 rule del pref 0 lookup local
+    done
+
+    ip -4 route replace default via 169.254.254.2 dev ctscrub0 table 200
+    for (( _i=0; _i<10; _i++ )); do
+      ip -4 rule show | awk '$1=="50:" && /lookup 200/{f=1} END{exit !f}' || break
+      ip -4 rule del pref 50
+    done
+    ip -4 rule add pref 50 fwmark 0x51a/0xfff iif "$egress_dev" lookup 200
+
+    iptables -t mangle -N PIAWG_CTSCRUB 2>/dev/null || iptables -t mangle -F PIAWG_CTSCRUB
+    iptables -t mangle -A PIAWG_CTSCRUB -p udp --dport "$listen_port" -j RETURN
+    iptables -t mangle -A PIAWG_CTSCRUB -j MARK --set-xmark 0x51a/0xfff
+    for (( _i=0; _i<10; _i++ )); do
+      iptables -t mangle -D PREROUTING -i "$egress_dev" -d "$egress_ip" -j PIAWG_CTSCRUB 2>/dev/null || break
+    done
+    iptables -t mangle -I PREROUTING 1 -i "$egress_dev" -d "$egress_ip" -j PIAWG_CTSCRUB
+
+    iptables -t filter -C FORWARD -i "$egress_dev" -o ctscrub0 -j ACCEPT 2>/dev/null || \
+      iptables -t filter -I FORWARD 1 -i "$egress_dev" -o ctscrub0 -j ACCEPT
+  ); then
+    teardown_ipvlan_ct_scrubber
+    log "WARNING: Failed to enable ipvlan conntrack scrubber on ${egress_dev}; VPN clients may connect without internet access."
+    return 0
+  fi
+
+  log "Detected ipvlan container network (${egress_dev}); enabled veth conntrack scrubber (ctscrub0/ctscrub1) for reverse-NAT."
+
+  rp1=$(sysctl -n net.ipv4.conf.ctscrub1.rp_filter 2>/dev/null || echo "0")
+  rp_all=$(sysctl -n net.ipv4.conf.all.rp_filter 2>/dev/null || echo "0")
+  if [[ "$rp1" == "1" || "$rp_all" == "1" ]]; then
+    log "WARNING: Strict rp_filter=1 detected (all=${rp_all}, ctscrub1=${rp1}); reverse-NAT replies may be dropped unless host sets rp_filter=0 or 2."
   fi
 }
 
@@ -783,6 +894,12 @@ if [[ "${PIAWG_ENTRYPOINT_INIT_ONLY:-0}" == "1" ]]; then
   if [[ "${PIAWG_TEST_UP_FILTER:-0}" == "1" ]]; then
     run_awg_quick_up
   fi
+  if [[ "${PIAWG_TEST_IPVLAN_SCRUBBER:-0}" == "1" ]]; then
+    setup_ipvlan_ct_scrubber
+    if [[ "${PIAWG_TEST_IPVLAN_TEARDOWN:-0}" == "1" ]]; then
+      teardown_ipvlan_ct_scrubber
+    fi
+  fi
   emit_sync_notices
   exit 0
 fi
@@ -810,6 +927,7 @@ cleanup() {
     kill "$SLEEP_PID" 2>/dev/null || true
   fi
   "$AWG_QUICK" down "$IFACE" || true
+  teardown_ipvlan_ct_scrubber
   exit 0
 }
 trap cleanup SIGTERM SIGINT
@@ -821,9 +939,9 @@ else
   log "Starting AmneziaWG interface ${IFACE} (userspace: amneziawg-go)..."
 fi
 run_awg_quick_up
+setup_ipvlan_ct_scrubber
 log "PiAWG is ready! Run 'docker exec -it piawg piawg -a' to create clients or 'piawg -d' for diagnostics."
 emit_sync_notices
-warn_if_ipvlan
 
 # Monitor interface & amneziawg-go process
 while true; do

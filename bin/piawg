@@ -671,11 +671,19 @@ cmd_debug() {
   fi
 
   local dbg_dev dbg_link=""
-  dbg_dev=$(ip route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
-  if [[ -n "$dbg_dev" ]]; then
+  dbg_dev="${PIAWG_EGRESS_DEV:-}"
+  if [[ -z "$dbg_dev" ]]; then
+    dbg_dev=$(ip route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
+  fi
+  if [[ -n "$dbg_dev" ]] && ! ip link show docker0 &>/dev/null; then
     dbg_link=$(ip -d -o link show "$dbg_dev" 2>/dev/null || true)
-    if [[ "$dbg_link" =~ [[:space:]]ipvlan[[:space:]] ]]; then
-      echo -e "  [\e[1;33mWARN\e[0m] Unsupported ipvlan network detected (use Bridge or Host mode)"
+    if [[ "$dbg_link" =~ [[:space:]]ipvlan[[:space:]] && "$dbg_link" =~ [[:space:]]link-netnsid[[:space:]] ]]; then
+      if ip link show ctscrub0 &>/dev/null && iptables -t mangle -S PIAWG_CTSCRUB &>/dev/null; then
+        echo -e "  [\e[1;32mOK\e[0m]   ipvlan conntrack scrubber active (ctscrub0 -> ctscrub1)"
+      else
+        echo -e "  [\e[1;31mFAIL\e[0m] ipvlan network detected without conntrack scrubber (reverse-NAT broken)"
+        has_error=1
+      fi
     fi
   fi
 
@@ -1426,7 +1434,7 @@ detect_net_mode() {
   dev=$(ip route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
   if [[ -n "$dev" ]]; then
     detail=$(ip -d -o link show "$dev" 2>/dev/null || true)
-    if [[ "$detail" =~ [[:space:]](macvlan|ipvlan)[[:space:]] ]]; then
+    if [[ "$detail" =~ [[:space:]](macvlan|ipvlan)[[:space:]] && "$detail" =~ [[:space:]]link-netnsid[[:space:]] ]]; then
       printf 'br0/macvlan\n'; return 0
     elif [[ "$detail" =~ [[:space:]]veth[[:space:]] ]]; then
       printf 'bridge\n'; return 0

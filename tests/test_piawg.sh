@@ -607,5 +607,162 @@ grep -q "^PIAWG_BACKUP_DIR=\"${RS_DIR}/backups\"$" "$RS_DIR/setupVars.conf" || f
 grep -q '^PIAWG_EXPORT_USER=""$' "$RS_DIR/setupVars.conf" || fail "Docker restore did not clear nonexistent PIAWG_EXPORT_USER"
 pass "piawg -rs (timezone listing, archive security validation, permission lockdown & interface/network-mode restart guidance)"
 
+# 19. Automatic ipvlan container veth conntrack scrubber (ctscrub0/ctscrub1) & host shim-br0 immunity
+IPV_DIR="$TMP_ROOT/ipvlan_test"
+IPV_BIN="$TMP_ROOT/mock_ipvlan_bin"
+IPV_SYS="$TMP_ROOT/mock_sys_net"
+IPV_LOG="$TMP_ROOT/ipvlan_ops.log"
+mkdir -p "$IPV_BIN" "$IPV_SYS/eth0" "$IPV_SYS/ctscrub1"
+echo "9000" > "$IPV_SYS/eth0/mtu"
+echo "22:17:d6:38:d5:97" > "$IPV_SYS/ctscrub1/address"
+
+cat > "$IPV_BIN/ip" << 'EOF'
+#!/bin/bash
+STATE_DIR="${IPV_STATE_DIR:?}"
+echo "ip $*" >> "$IPV_LOG"
+case "$*" in
+  "link show docker0")
+    [[ "${MOCK_HAS_DOCKER0:-0}" == "1" ]] && exit 0 || exit 1
+    ;;
+  "link show ctscrub0")
+    [[ -f "$STATE_DIR/ctscrub0" ]] && exit 0 || exit 1
+    ;;
+  "link add ctscrub0 type veth peer name ctscrub1")
+    touch "$STATE_DIR/ctscrub0"
+    exit 0
+    ;;
+  "link del ctscrub0")
+    rm -f "$STATE_DIR/ctscrub0"
+    exit 0
+    ;;
+  "route show default")
+    echo "default via 192.168.1.1 dev eth0"
+    exit 0
+    ;;
+  "-d -o link show eth0")
+    if [[ "${MOCK_MODE:-ipvlan_ct}" == "ipvlan_ct" ]]; then
+      echo "106: eth0@if9: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 9000 state UNKNOWN link-netnsid 0 \\    ipvlan mode l2 bridge"
+    elif [[ "${MOCK_MODE}" == "host_shim" ]]; then
+      echo "13: eth0@br0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 state UNKNOWN \\    ipvlan mode l2 bridge"
+    else
+      echo "12: eth0@if13: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 state UP link-netnsid 0 \\    veth"
+    fi
+    exit 0
+    ;;
+  "-4 -o addr show dev eth0 scope global")
+    echo "106: eth0    inet 192.168.1.199/24 brd 192.168.1.255 scope global eth0"
+    exit 0
+    ;;
+  "-4 rule show")
+    cat "$STATE_DIR/rules" 2>/dev/null || true
+    exit 0
+    ;;
+  "-4 rule add pref 100 lookup local")
+    echo "100:	from all lookup local" >> "$STATE_DIR/rules"
+    exit 0
+    ;;
+  "-4 rule add pref 0 lookup local")
+    echo "0:	from all lookup local" >> "$STATE_DIR/rules"
+    exit 0
+    ;;
+  "-4 rule del pref 0 lookup local")
+    grep -v '^0:' "$STATE_DIR/rules" > "$STATE_DIR/rules.tmp" 2>/dev/null || true
+    mv -f "$STATE_DIR/rules.tmp" "$STATE_DIR/rules"
+    exit 0
+    ;;
+  "-4 rule del pref 100 lookup local")
+    grep -v '^100:' "$STATE_DIR/rules" > "$STATE_DIR/rules.tmp" 2>/dev/null || true
+    mv -f "$STATE_DIR/rules.tmp" "$STATE_DIR/rules"
+    exit 0
+    ;;
+  "-4 rule add pref 50 "*)
+    echo "50:	from all fwmark 0x51a/0xfff iif eth0 lookup 200" >> "$STATE_DIR/rules"
+    exit 0
+    ;;
+  "-4 rule del pref 50"*)
+    grep -v '^50:' "$STATE_DIR/rules" > "$STATE_DIR/rules.tmp" 2>/dev/null || true
+    mv -f "$STATE_DIR/rules.tmp" "$STATE_DIR/rules"
+    exit 0
+    ;;
+esac
+exit 0
+EOF
+
+cat > "$IPV_BIN/iptables" << 'EOF'
+#!/bin/bash
+echo "iptables $*" >> "$IPV_LOG"
+case "$*" in
+  *"-D "*|*"-C "*)
+    exit 1
+    ;;
+esac
+exit 0
+EOF
+chmod +x "$IPV_BIN/ip" "$IPV_BIN/iptables"
+
+IPV_STATE="$TMP_ROOT/ipv_state"
+mkdir -p "$IPV_STATE"
+echo "0:	from all lookup local" > "$IPV_STATE/rules"
+
+ipv_out=$(
+  PATH="$IPV_BIN:$PATH" \
+  IPV_STATE_DIR="$IPV_STATE" \
+  IPV_LOG="$IPV_LOG" \
+  MOCK_MODE="ipvlan_ct" \
+  PIAWG_SYS_CLASS_NET="$IPV_SYS" \
+  PIAWG_ENTRYPOINT_INIT_ONLY=1 \
+  PIAWG_TEST_IPVLAN_SCRUBBER=1 \
+  PIAWG_DIR="$IPV_DIR" \
+  PIAWG_HOST="vpn.example.com" \
+  PIAWG_PORT="52222" \
+  REAL_AWG="$MOCK_AWG" \
+    "$ENTRYPOINT_BIN"
+)
+echo "$ipv_out" | grep -q "enabled veth conntrack scrubber" || fail "ipvlan scrubber did not log activation"
+[[ -f "$IPV_STATE/ctscrub0" ]] || fail "ipvlan scrubber did not create ctscrub0 veth pair"
+grep -q "link set ctscrub0 mtu 9000 up" "$IPV_LOG" || fail "ipvlan scrubber did not inherit eth0 MTU 9000"
+grep -q "neigh replace 169.254.254.2 lladdr 22:17:d6:38:d5:97 nud permanent dev ctscrub0" "$IPV_LOG" || fail "ipvlan scrubber did not install static neighbor MAC"
+grep -q "iptables -t mangle -A PIAWG_CTSCRUB -p udp --dport 52222 -j RETURN" "$IPV_LOG" || fail "ipvlan scrubber did not bypass ListenPort 52222"
+grep -q "iptables -t mangle -I PREROUTING 1 -i eth0 -d 192.168.1.199 -j PIAWG_CTSCRUB" "$IPV_LOG" || fail "ipvlan scrubber did not hook PREROUTING for 192.168.1.199"
+grep -q '^100:' "$IPV_STATE/rules" && ! grep -q '^0:' "$IPV_STATE/rules" || fail "ipvlan scrubber did not relocate local rule 0 -> 100"
+grep -q '^50:' "$IPV_STATE/rules" || fail "ipvlan scrubber did not install rule pref 50 lookup 200"
+grep -q '^PIAWG_NET_MODE="br0/macvlan"$' "$IPV_DIR/setupVars.conf" || fail "ipvlan container did not record br0/macvlan net mode"
+
+# Verify teardown restores rule 0 and deletes ctscrub0
+PATH="$IPV_BIN:$PATH" \
+IPV_STATE_DIR="$IPV_STATE" \
+IPV_LOG="$IPV_LOG" \
+MOCK_MODE="ipvlan_ct" \
+PIAWG_SYS_CLASS_NET="$IPV_SYS" \
+PIAWG_ENTRYPOINT_INIT_ONLY=1 \
+PIAWG_TEST_IPVLAN_SCRUBBER=1 \
+PIAWG_TEST_IPVLAN_TEARDOWN=1 \
+PIAWG_DIR="$IPV_DIR" \
+REAL_AWG="$MOCK_AWG" \
+  "$ENTRYPOINT_BIN" >/dev/null
+[[ ! -f "$IPV_STATE/ctscrub0" ]] || fail "ipvlan scrubber teardown did not remove ctscrub0"
+grep -q '^0:' "$IPV_STATE/rules" && ! grep -q '^100:' "$IPV_STATE/rules" && ! grep -q '^50:' "$IPV_STATE/rules" || fail "ipvlan scrubber teardown did not restore ip rules"
+
+# Verify host-level shim-br0 (ipvlan WITHOUT link-netnsid) does NOT activate scrubber and records 'host' mode
+rm -f "$IPV_LOG"
+SHIM_DIR="$TMP_ROOT/shim_host_test"
+shim_out=$(
+  PATH="$IPV_BIN:$PATH" \
+  IPV_STATE_DIR="$IPV_STATE" \
+  IPV_LOG="$IPV_LOG" \
+  MOCK_MODE="host_shim" \
+  PIAWG_SYS_CLASS_NET="$IPV_SYS" \
+  PIAWG_ENTRYPOINT_INIT_ONLY=1 \
+  PIAWG_TEST_IPVLAN_SCRUBBER=1 \
+  PIAWG_DIR="$SHIM_DIR" \
+  PIAWG_HOST="vpn.example.com" \
+  REAL_AWG="$MOCK_AWG" \
+    "$ENTRYPOINT_BIN"
+)
+! echo "$shim_out" | grep -q "conntrack scrubber" || fail "host shim-br0 unexpectedly triggered ipvlan conntrack scrubber"
+[[ ! -f "$IPV_STATE/ctscrub0" ]] || fail "host shim-br0 created ctscrub0"
+grep -q '^PIAWG_NET_MODE="host"$' "$SHIM_DIR/setupVars.conf" || fail "host shim-br0 was not detected as host mode"
+pass "automatic ipvlan veth conntrack scrubber (setup, MTU inheritance, teardown & host shim-br0 immunity)"
+
 echo ""
 echo "ALL DOCKER TESTS PASSED!"
