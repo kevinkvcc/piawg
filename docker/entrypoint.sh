@@ -147,6 +147,14 @@ CTSCRUB_DEV=""
 CTSCRUB_IP=""
 CTSCRUB_SRV_CIDR=""
 
+is_container_custom_l2() {
+  local dev="$1" detail=""
+  [[ -n "$dev" ]] || return 1
+  ip link show docker0 &>/dev/null && return 1
+  detail=$(ip -d -o link show "$dev" 2>/dev/null || true)
+  [[ "$detail" =~ [[:space:]](ipvlan|macvlan)[[:space:]] && "$detail" =~ [[:space:]]link-netnsid[[:space:]] ]]
+}
+
 is_container_ipvlan() {
   local dev="$1" detail=""
   [[ -n "$dev" ]] || return 1
@@ -227,6 +235,12 @@ sync_ipvlan_lan_bypass() {
   done
   iptables -t mangle -I PREROUTING 2 -i "$egress_dev" -d "$srv_cidr" -j MARK --set-xmark 0x51a/0xfff 2>/dev/null || \
     iptables -t mangle -A PREROUTING -i "$egress_dev" -d "$srv_cidr" -j MARK --set-xmark 0x51a/0xfff
+
+  # macvlan already demultiplexes by its dedicated container MAC; only ipvlan requires
+  # registering active peer /32s on egress_dev to populate the kernel ipvlan L2 IP hash table.
+  if ! is_container_ipvlan "$egress_dev"; then
+    return 0
+  fi
 
   local active_ips old_ip peer_ip tmp_state
   active_ips=$(awk -v pfx="${srv_prefix}." -v skip1="$egress_ip" -v skip2="$srv_ip" '
@@ -317,7 +331,7 @@ teardown_ipvlan_ct_scrubber() {
 setup_ipvlan_ct_scrubber() {
   local egress_dev egress_ip egress_mtu listen_port sys_net mac1 rp1 rp_all srv_ip="" srv_prefix="" srv_cidr="" _i
   egress_dev="$(detect_egress_dev)"
-  is_container_ipvlan "$egress_dev" || return 0
+  is_container_custom_l2 "$egress_dev" || return 0
 
   sys_net="${PIAWG_SYS_CLASS_NET:-/sys/class/net}"
   read -r srv_ip srv_prefix srv_cidr <<< "$(extract_conf_ipv4_net)"
