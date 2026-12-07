@@ -684,6 +684,24 @@ case "$*" in
     mv -f "$STATE_DIR/rules.tmp" "$STATE_DIR/rules"
     exit 0
     ;;
+  "-4 rule add pref 70 "*)
+    echo "70:	from all to 10.8.1.1 lookup local" >> "$STATE_DIR/rules"
+    exit 0
+    ;;
+  "-4 rule del pref 70"*)
+    grep -v '^70:' "$STATE_DIR/rules" > "$STATE_DIR/rules.tmp" 2>/dev/null || true
+    mv -f "$STATE_DIR/rules.tmp" "$STATE_DIR/rules"
+    exit 0
+    ;;
+  "-4 rule add pref 80 "*)
+    echo "80:	from all to 10.8.1.0/24 lookup 201" >> "$STATE_DIR/rules"
+    exit 0
+    ;;
+  "-4 rule del pref 80"*)
+    grep -v '^80:' "$STATE_DIR/rules" > "$STATE_DIR/rules.tmp" 2>/dev/null || true
+    mv -f "$STATE_DIR/rules.tmp" "$STATE_DIR/rules"
+    exit 0
+    ;;
 esac
 exit 0
 EOF
@@ -701,39 +719,76 @@ EOF
 chmod +x "$IPV_BIN/ip" "$IPV_BIN/iptables"
 
 IPV_STATE="$TMP_ROOT/ipv_state"
+IPV_IPS_FILE="$TMP_ROOT/ipvlan_ips.state"
 mkdir -p "$IPV_STATE"
 echo "0:	from all lookup local" > "$IPV_STATE/rules"
 
-ipv_out=$(
-  PATH="$IPV_BIN:$PATH" \
-  IPV_STATE_DIR="$IPV_STATE" \
-  IPV_LOG="$IPV_LOG" \
-  MOCK_MODE="ipvlan_ct" \
-  PIAWG_SYS_CLASS_NET="$IPV_SYS" \
-  PIAWG_ENTRYPOINT_INIT_ONLY=1 \
-  PIAWG_TEST_IPVLAN_SCRUBBER=1 \
-  PIAWG_DIR="$IPV_DIR" \
-  PIAWG_HOST="vpn.example.com" \
-  PIAWG_PORT="52222" \
-  REAL_AWG="$MOCK_AWG" \
-    "$ENTRYPOINT_BIN"
-)
-echo "$ipv_out" | grep -q "enabled veth conntrack scrubber" || fail "ipvlan scrubber did not log activation"
-[[ -f "$IPV_STATE/ctscrub0" ]] || fail "ipvlan scrubber did not create ctscrub0 veth pair"
-grep -q "link set ctscrub0 mtu 9000 up" "$IPV_LOG" || fail "ipvlan scrubber did not inherit eth0 MTU 9000"
-grep -q "neigh replace 169.254.254.2 lladdr 22:17:d6:38:d5:97 nud permanent dev ctscrub0" "$IPV_LOG" || fail "ipvlan scrubber did not install static neighbor MAC"
-grep -q "iptables -t mangle -A PIAWG_CTSCRUB -p udp --dport 52222 -j RETURN" "$IPV_LOG" || fail "ipvlan scrubber did not bypass ListenPort 52222"
-grep -q "iptables -t mangle -I PREROUTING 1 -i eth0 -d 192.168.1.199 -j PIAWG_CTSCRUB" "$IPV_LOG" || fail "ipvlan scrubber did not hook PREROUTING for 192.168.1.199"
-grep -q '^100:' "$IPV_STATE/rules" && ! grep -q '^0:' "$IPV_STATE/rules" || fail "ipvlan scrubber did not relocate local rule 0 -> 100"
-grep -q '^50:' "$IPV_STATE/rules" || fail "ipvlan scrubber did not install rule pref 50 lookup 200"
-grep -q '^PIAWG_NET_MODE="br0/macvlan"$' "$IPV_DIR/setupVars.conf" || fail "ipvlan container did not record br0/macvlan net mode"
-
-# Verify teardown restores rule 0 and deletes ctscrub0
 PATH="$IPV_BIN:$PATH" \
 IPV_STATE_DIR="$IPV_STATE" \
 IPV_LOG="$IPV_LOG" \
 MOCK_MODE="ipvlan_ct" \
 PIAWG_SYS_CLASS_NET="$IPV_SYS" \
+PIAWG_IPVLAN_STATE="$IPV_IPS_FILE" \
+PIAWG_ENTRYPOINT_INIT_ONLY=1 \
+PIAWG_TEST_IPVLAN_SCRUBBER=1 \
+PIAWG_DIR="$IPV_DIR" \
+PIAWG_HOST="vpn.example.com" \
+PIAWG_PORT="52222" \
+PIAWG_LAN_BYPASS="192.168.1.0/24" \
+REAL_AWG="$MOCK_AWG" \
+  "$ENTRYPOINT_BIN" >/dev/null
+
+[[ -f "$IPV_STATE/ctscrub0" ]] || fail "ipvlan scrubber did not create ctscrub0 veth pair"
+grep -q "link set ctscrub0 mtu 9000 up" "$IPV_LOG" || fail "ipvlan scrubber did not inherit eth0 MTU 9000"
+grep -q "neigh replace 169.254.254.2 lladdr 22:17:d6:38:d5:97 nud permanent dev ctscrub0" "$IPV_LOG" || fail "ipvlan scrubber did not install static neighbor MAC"
+grep -q "iptables -t mangle -A PIAWG_CTSCRUB -p udp --dport 52222 -j RETURN" "$IPV_LOG" || fail "ipvlan scrubber did not bypass ListenPort 52222"
+grep -q "iptables -t mangle -I PREROUTING 1 -i eth0 -d 192.168.1.199 -j PIAWG_CTSCRUB" "$IPV_LOG" || fail "ipvlan scrubber did not hook PREROUTING for 192.168.1.199"
+grep -q "iptables -t mangle -I PREROUTING 2 -i eth0 -d 10.8.1.0/24 -j MARK --set-xmark 0x51a/0xfff" "$IPV_LOG" || fail "ipvlan LAN bypass did not mark inbound 10.8.1.0/24"
+grep -q '^100:' "$IPV_STATE/rules" && ! grep -q '^0:' "$IPV_STATE/rules" || fail "ipvlan scrubber did not relocate local rule 0 -> 100"
+grep -q '^50:' "$IPV_STATE/rules" || fail "ipvlan scrubber did not install rule pref 50 lookup 200"
+grep -q '^70:' "$IPV_STATE/rules" && grep -q '^80:' "$IPV_STATE/rules" || fail "ipvlan LAN bypass did not install rules pref 70 & 80"
+grep -q '^PIAWG_NET_MODE="br0/macvlan"$' "$IPV_DIR/setupVars.conf" || fail "ipvlan container did not record br0/macvlan net mode"
+
+# Verify live peer lifecycle (-a, -off, -on, -r) dynamically registers & removes peer /32 on ipvlan eth0
+run_ipv_piawg() {
+  PATH="$IPV_BIN:$PATH" \
+  IPV_STATE_DIR="$IPV_STATE" \
+  IPV_LOG="$IPV_LOG" \
+  MOCK_MODE="ipvlan_ct" \
+  PIAWG_IPVLAN_STATE="$IPV_IPS_FILE" \
+  PIAWG_TEST_IPVLAN_PEER_SYNC=1 \
+  PIAWG_SKIP_SYNC=1 \
+  PIAWG_DIR="$IPV_DIR" \
+  REAL_AWG="$MOCK_AWG" \
+    "$PIAWG_BIN" "$@"
+}
+: > "$IPV_LOG"
+echo n | run_ipv_piawg -a -n lb1 >/dev/null
+grep -q "ip -4 addr replace 10.8.1.2/32 dev eth0 noprefixroute" "$IPV_LOG" || fail "piawg -a did not register 10.8.1.2/32 on ipvlan eth0"
+grep -qx "10.8.1.2" "$IPV_IPS_FILE" || fail "piawg -a did not record 10.8.1.2 in ipvlan state file"
+
+: > "$IPV_LOG"
+run_ipv_piawg -off lb1 -y >/dev/null
+grep -q "ip -4 addr del 10.8.1.2/32 dev eth0" "$IPV_LOG" || fail "piawg -off did not remove 10.8.1.2/32 from ipvlan eth0"
+! grep -qx "10.8.1.2" "$IPV_IPS_FILE" || fail "piawg -off left 10.8.1.2 in ipvlan state file"
+
+: > "$IPV_LOG"
+run_ipv_piawg -on lb1 -y >/dev/null
+grep -q "ip -4 addr replace 10.8.1.2/32 dev eth0 noprefixroute" "$IPV_LOG" || fail "piawg -on did not re-register 10.8.1.2/32 on ipvlan eth0"
+
+: > "$IPV_LOG"
+run_ipv_piawg -r lb1 -y >/dev/null
+grep -q "ip -4 addr del 10.8.1.2/32 dev eth0" "$IPV_LOG" || fail "piawg -r did not remove 10.8.1.2/32 from ipvlan eth0"
+
+# Verify teardown restores rule 0, clears rules 50/70/80/100, and deletes ctscrub0
+echo n | run_ipv_piawg -a -n lb2 >/dev/null
+: > "$IPV_LOG"
+PATH="$IPV_BIN:$PATH" \
+IPV_STATE_DIR="$IPV_STATE" \
+IPV_LOG="$IPV_LOG" \
+MOCK_MODE="ipvlan_ct" \
+PIAWG_SYS_CLASS_NET="$IPV_SYS" \
+PIAWG_IPVLAN_STATE="$IPV_IPS_FILE" \
 PIAWG_ENTRYPOINT_INIT_ONLY=1 \
 PIAWG_TEST_IPVLAN_SCRUBBER=1 \
 PIAWG_TEST_IPVLAN_TEARDOWN=1 \
@@ -741,28 +796,86 @@ PIAWG_DIR="$IPV_DIR" \
 REAL_AWG="$MOCK_AWG" \
   "$ENTRYPOINT_BIN" >/dev/null
 [[ ! -f "$IPV_STATE/ctscrub0" ]] || fail "ipvlan scrubber teardown did not remove ctscrub0"
-grep -q '^0:' "$IPV_STATE/rules" && ! grep -q '^100:' "$IPV_STATE/rules" && ! grep -q '^50:' "$IPV_STATE/rules" || fail "ipvlan scrubber teardown did not restore ip rules"
+grep -q "ip -4 addr del 10.8.1.2/32 dev eth0" "$IPV_LOG" || fail "ipvlan teardown did not remove registered peer /32"
+grep -q '^0:' "$IPV_STATE/rules" && ! grep -qE '^(50|70|80|100):' "$IPV_STATE/rules" || fail "ipvlan scrubber teardown did not restore ip rules"
 
 # Verify host-level shim-br0 (ipvlan WITHOUT link-netnsid) does NOT activate scrubber and records 'host' mode
 rm -f "$IPV_LOG"
 SHIM_DIR="$TMP_ROOT/shim_host_test"
-shim_out=$(
-  PATH="$IPV_BIN:$PATH" \
-  IPV_STATE_DIR="$IPV_STATE" \
-  IPV_LOG="$IPV_LOG" \
-  MOCK_MODE="host_shim" \
-  PIAWG_SYS_CLASS_NET="$IPV_SYS" \
-  PIAWG_ENTRYPOINT_INIT_ONLY=1 \
-  PIAWG_TEST_IPVLAN_SCRUBBER=1 \
-  PIAWG_DIR="$SHIM_DIR" \
-  PIAWG_HOST="vpn.example.com" \
-  REAL_AWG="$MOCK_AWG" \
-    "$ENTRYPOINT_BIN"
-)
-! echo "$shim_out" | grep -q "conntrack scrubber" || fail "host shim-br0 unexpectedly triggered ipvlan conntrack scrubber"
+PATH="$IPV_BIN:$PATH" \
+IPV_STATE_DIR="$IPV_STATE" \
+IPV_LOG="$IPV_LOG" \
+MOCK_MODE="host_shim" \
+PIAWG_SYS_CLASS_NET="$IPV_SYS" \
+PIAWG_IPVLAN_STATE="$IPV_IPS_FILE" \
+PIAWG_ENTRYPOINT_INIT_ONLY=1 \
+PIAWG_TEST_IPVLAN_SCRUBBER=1 \
+PIAWG_DIR="$SHIM_DIR" \
+PIAWG_HOST="vpn.example.com" \
+REAL_AWG="$MOCK_AWG" \
+  "$ENTRYPOINT_BIN" >/dev/null
 [[ ! -f "$IPV_STATE/ctscrub0" ]] || fail "host shim-br0 created ctscrub0"
 grep -q '^PIAWG_NET_MODE="host"$' "$SHIM_DIR/setupVars.conf" || fail "host shim-br0 was not detected as host mode"
-pass "automatic ipvlan veth conntrack scrubber (setup, MTU inheritance, teardown & host shim-br0 immunity)"
+pass "automatic ipvlan veth conntrack scrubber, live PIAWG_LAN_BYPASS peer sync, teardown & host shim-br0 immunity"
+
+# 20. Audit regressions: newline injection block, site-to-site AllowedIPs filter, entrypoint symlink guard & VLAN NIC sync
+# 20a. Reject multi-line values in PIAWG_DNS1 / PIAWG_DNS2 / PIAWG_ALLOWED_IPS (entrypoint & CLI)
+if PIAWG_ENTRYPOINT_INIT_ONLY=1 PIAWG_DIR="$TMP_ROOT/nl_dns1" PIAWG_HOST="vpn.example.com" PIAWG_DNS1=$'1.1.1.1\nPostUp = id' REAL_AWG="$MOCK_AWG" "$ENTRYPOINT_BIN" &>/dev/null; then
+  fail "entrypoint accepted newline in PIAWG_DNS1"
+fi
+if PIAWG_ENTRYPOINT_INIT_ONLY=1 PIAWG_DIR="$TMP_ROOT/nl_dns2" PIAWG_HOST="vpn.example.com" PIAWG_DNS2=$'8.8.8.8\nPreUp = id' REAL_AWG="$MOCK_AWG" "$ENTRYPOINT_BIN" &>/dev/null; then
+  fail "entrypoint accepted newline in PIAWG_DNS2"
+fi
+if PIAWG_ENTRYPOINT_INIT_ONLY=1 PIAWG_DIR="$TMP_ROOT/nl_aips" PIAWG_HOST="vpn.example.com" PIAWG_ALLOWED_IPS=$'0.0.0.0/0\n0.0.0.0/0' REAL_AWG="$MOCK_AWG" "$ENTRYPOINT_BIN" &>/dev/null; then
+  fail "entrypoint accepted newline in PIAWG_ALLOWED_IPS"
+fi
+if PIAWG_DIR="$TEST_DIR" PIAWG_DNS1=$'1.1.1.1\nPostUp = id' "$PIAWG_BIN" -a nlcli -y &>/dev/null; then
+  fail "piawg CLI accepted newline in PIAWG_DNS1"
+fi
+if PIAWG_DIR="$TEST_DIR" PIAWG_ALLOWED_IPS=$'0.0.0.0/0\n::/0' "$PIAWG_BIN" -a nlcli2 -y &>/dev/null; then
+  fail "piawg CLI accepted newline in PIAWG_ALLOWED_IPS"
+fi
+
+# 20b. ipvlan + PIAWG_LAN_BYPASS must ignore site-to-site /24 and non-VPN /32 AllowedIPs on peers
+S2S_DIR="$TMP_ROOT/s2s_ipvlan"
+S2S_IPS="$TMP_ROOT/s2s_ips.state"
+mkdir -p "$IPV_STATE"
+echo "0:	from all lookup local" > "$IPV_STATE/rules"
+PATH="$IPV_BIN:$PATH" IPV_STATE_DIR="$IPV_STATE" IPV_LOG="$IPV_LOG" MOCK_MODE="ipvlan_ct" \
+  PIAWG_SYS_CLASS_NET="$IPV_SYS" PIAWG_IPVLAN_STATE="$S2S_IPS" PIAWG_ENTRYPOINT_INIT_ONLY=1 \
+  PIAWG_DIR="$S2S_DIR" PIAWG_HOST="vpn.example.com" PIAWG_LAN_BYPASS="192.168.1.0/24" REAL_AWG="$MOCK_AWG" \
+  "$ENTRYPOINT_BIN" >/dev/null
+cat >> "$S2S_DIR/awg0.conf" << 'EOF'
+
+[Peer]
+PublicKey = MOCK_PUB_S2S
+AllowedIPs = 10.8.1.9/32, 192.168.50.0/24, 192.168.1.50/32, 10.8.1.0/24
+EOF
+: > "$IPV_LOG"
+PATH="$IPV_BIN:$PATH" IPV_STATE_DIR="$IPV_STATE" IPV_LOG="$IPV_LOG" MOCK_MODE="ipvlan_ct" \
+  PIAWG_SYS_CLASS_NET="$IPV_SYS" PIAWG_IPVLAN_STATE="$S2S_IPS" PIAWG_ENTRYPOINT_INIT_ONLY=1 \
+  PIAWG_TEST_IPVLAN_SCRUBBER=1 PIAWG_DIR="$S2S_DIR" REAL_AWG="$MOCK_AWG" \
+  "$ENTRYPOINT_BIN" >/dev/null
+grep -qx "10.8.1.9" "$S2S_IPS" || fail "ipvlan LAN bypass missed valid VPN peer 10.8.1.9/32"
+! grep -qE "192\.168\.|10\.8\.1\.0" "$S2S_IPS" || fail "ipvlan LAN bypass registered non-VPN or /24 AllowedIPs on eth0"
+
+# 20c. entrypoint.sh must refuse symlinks on awg0.conf / setupVars.conf
+SYM_DIR="$TMP_ROOT/ep_symlink"
+mkdir -p "$SYM_DIR"
+touch "$TMP_ROOT/outside_target"
+ln -s "$TMP_ROOT/outside_target" "$SYM_DIR/setupVars.conf"
+if PIAWG_ENTRYPOINT_INIT_ONLY=1 PIAWG_DIR="$SYM_DIR" PIAWG_HOST="vpn.example.com" REAL_AWG="$MOCK_AWG" "$ENTRYPOINT_BIN" &>/dev/null; then
+  fail "entrypoint followed symlinked setupVars.conf"
+fi
+
+# 20d. VLAN interface containing '.' and indented PostUp updates cleanly without regex wildcard collision
+VLAN_DIR="$TMP_ROOT/vlan_nic"
+PIAWG_ENTRYPOINT_INIT_ONLY=1 PIAWG_DIR="$VLAN_DIR" PIAWG_EGRESS_DEV="br0.10" PIAWG_HOST="vpn.example.com" REAL_AWG="$MOCK_AWG" "$ENTRYPOINT_BIN" >/dev/null
+sed -i 's/^PostUp =/  PostUp =/; s/^PostDown =/  PostDown =/' "$VLAN_DIR/awg0.conf"
+PIAWG_ENTRYPOINT_INIT_ONLY=1 PIAWG_DIR="$VLAN_DIR" PIAWG_EGRESS_DEV="eth0.20" REAL_AWG="$MOCK_AWG" "$ENTRYPOINT_BIN" >/dev/null
+grep -q -- "-o eth0.20 -j MASQUERADE" "$VLAN_DIR/awg0.conf" || fail "indented VLAN egress NIC did not update from br0.10 to eth0.20"
+! grep -q -- "br0.10" "$VLAN_DIR/awg0.conf" || fail "stale VLAN egress NIC br0.10 remained in awg0.conf"
+pass "security & edge-case audit regressions (newline injection, site-to-site AllowedIPs filter, entrypoint symlinks & VLAN NIC sync)"
 
 echo ""
 echo "ALL DOCKER TESTS PASSED!"

@@ -189,11 +189,16 @@ require_setup_vars() {
     err "PIAWG_DNS1 is not configured. Set PIAWG_DNS1 in .env / container environment or edit '$PIAWG_SETUP_VARS'."
     exit 1
   fi
-  if [[ ! "$DNS1" =~ ^[a-zA-Z0-9.:,[:space:]_-]+$ ]] || [[ -n "$DNS2" && ! "$DNS2" =~ ^[a-zA-Z0-9.:,[:space:]_-]+$ ]]; then
+  local dns_re=$'^[a-zA-Z0-9.:, \t_-]+$'
+  local aips_re=$'^[0-9a-fA-F.:/, \t]+$'
+  if [[ "$DNS1" == *$'\n'* || "$DNS1" == *$'\r'* || "$DNS2" == *$'\n'* || "$DNS2" == *$'\r'* ]] || \
+     [[ ! "$DNS1" =~ $dns_re ]] || \
+     [[ -n "$DNS2" && ! "$DNS2" =~ $dns_re ]]; then
     err "Invalid PIAWG_DNS1 or PIAWG_DNS2 format."
     exit 1
   fi
-  if [[ -z "$CLIENT_ALLOWED_IPS" || ! "$CLIENT_ALLOWED_IPS" =~ ^[0-9a-fA-F.:/,[:space:]]+$ ]]; then
+  if [[ "$CLIENT_ALLOWED_IPS" == *$'\n'* || "$CLIENT_ALLOWED_IPS" == *$'\r'* ]] || \
+     [[ -z "$CLIENT_ALLOWED_IPS" || ! "$CLIENT_ALLOWED_IPS" =~ $aips_re ]]; then
     err "Invalid PIAWG_ALLOWED_IPS '${CLIENT_ALLOWED_IPS}'."
     exit 1
   fi
@@ -322,8 +327,139 @@ get_server_subnet() {
   echo "${sub:-$SUBNET}"
 }
 
+sync_ipvlan_lan_bypass_peers() {
+  if (( _IS_DOCKER == 0 )) && [[ "${PIAWG_TEST_IPVLAN_PEER_SYNC:-0}" != "1" ]]; then
+    return 0
+  fi
+  ip link show ctscrub0 &>/dev/null || return 0
+  [[ -f "$CONF" ]] || return 0
+
+  local egress_dev="" detail="" srv_addr="" tok="" srv_ip="" srv_prefix="" srv_cidr="" egress_ip="" _i
+  egress_dev=$(awk '
+    /^\[Interface\][ \t]*(#.*)?$/ { in_i=1; next }
+    /^\[/ { in_i=0; next }
+    in_i && /^PostUp[ \t]*=.*MASQUERADE/ {
+      n = split($0, cmds, ";")
+      for (c = 1; c <= n; c++) {
+        if (cmds[c] ~ /MASQUERADE/) {
+          m = split(cmds[c], t, /[ \t]+/)
+          for (j = 1; j < m; j++) if (t[j] == "-o") { print t[j+1]; exit }
+        }
+      }
+    }
+  ' "$CONF")
+  if [[ -z "$egress_dev" ]]; then
+    egress_dev=$(ip route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
+  fi
+  [[ -n "$egress_dev" ]] || return 0
+  ip link show docker0 &>/dev/null && return 0
+  detail=$(ip -d -o link show "$egress_dev" 2>/dev/null || true)
+  [[ "$detail" =~ [[:space:]]ipvlan[[:space:]] && "$detail" =~ [[:space:]]link-netnsid[[:space:]] ]] || return 0
+
+  srv_addr=$(awk '
+    /^\[Interface\][ \t]*(#.*)?$/ { in_i=1; next }
+    /^\[/ { in_i=0; next }
+    in_i {
+      line = $0; sub(/[ \t]*#.*$/, "", line)
+      if (line ~ /^[ \t]*Address[ \t]*=/) {
+        sub(/^[ \t]*Address[ \t]*=[ \t]*/, "", line)
+        gsub(/[ \t\r]+$/, "", line)
+        print line; exit
+      }
+    }
+  ' "$CONF")
+  IFS=',' read -r tok _ <<< "$srv_addr"
+  tok="${tok//[[:space:]]/}"
+  srv_ip="${tok%%/*}"
+  if [[ "$srv_ip" =~ ^([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3})\.[0-9]{1,3}$ ]]; then
+    srv_prefix="${BASH_REMATCH[1]}"
+    srv_cidr="${srv_prefix}.0/24"
+  fi
+
+  local state_file="${PIAWG_IPVLAN_STATE:-/run/piawg-ipvlan-ips}"
+  local old_ip peer_ip active_ips tmp_state
+
+  if ! awk '/^[ \t]*\[Interface\][ \t]*(#.*)?$/{i=1;next}/^[ \t]*\[/{i=0} i && /^[ \t]*PostUp[ \t]*=.*-j[ \t]+RETURN([ \t;]|$)/{f=1} END{exit !f}' "$CONF"; then
+    if [[ -f "$state_file" ]]; then
+      while IFS= read -r old_ip; do
+        [[ -n "$old_ip" ]] || continue
+        ip -4 addr del "${old_ip}/32" dev "$egress_dev" 2>/dev/null || true
+      done < "$state_file"
+      rm -f "$state_file" 2>/dev/null || true
+    fi
+    return 0
+  fi
+
+  [[ -n "$srv_ip" && -n "$srv_cidr" ]] || return 0
+  egress_ip=$(ip -4 -o addr show dev "$egress_dev" scope global 2>/dev/null | awk -v pfx="${srv_prefix}." '
+    { split($4, a, "/"); if (pfx != "." && index(a[1], pfx) == 1) next; print a[1]; exit }
+  ')
+
+  ip -4 route replace "$srv_cidr" dev "$IFACE" table 201 2>/dev/null || true
+  if ! ip -4 rule show 2>/dev/null | awk '$1=="70:" && /lookup local/{f=1} END{exit !f}'; then
+    ip -4 rule add pref 70 to "${srv_ip}/32" lookup local 2>/dev/null || true
+  fi
+  if ! ip -4 rule show 2>/dev/null | awk '$1=="80:" && /lookup 201/{f=1} END{exit !f}'; then
+    ip -4 rule add pref 80 to "$srv_cidr" lookup 201 2>/dev/null || true
+  fi
+  iptables -t mangle -C PREROUTING -i "$egress_dev" -d "$srv_cidr" -j MARK --set-xmark 0x51a/0xfff 2>/dev/null || \
+    iptables -t mangle -I PREROUTING 2 -i "$egress_dev" -d "$srv_cidr" -j MARK --set-xmark 0x51a/0xfff 2>/dev/null || \
+    iptables -t mangle -A PREROUTING -i "$egress_dev" -d "$srv_cidr" -j MARK --set-xmark 0x51a/0xfff 2>/dev/null || true
+
+  active_ips=$(awk -v pfx="${srv_prefix}." -v skip1="$egress_ip" -v skip2="$srv_ip" '
+    /^[ \t]*\[Peer\][ \t]*(#.*)?$/ { in_p=1; next }
+    /^[ \t]*\[/ { in_p=0; next }
+    in_p && /^[ \t]*AllowedIPs[ \t]*=/ {
+      line = $0; sub(/#.*$/, "", line); sub(/^[ \t]*AllowedIPs[ \t]*=[ \t]*/, "", line)
+      n = split(line, arr, ",")
+      for (i = 1; i <= n; i++) {
+        tok = arr[i]; gsub(/^[ \t]+|[ \t\r]+$/, "", tok)
+        mask = "32"
+        if (tok ~ /\//) {
+          mask = tok; sub(/^.*\//, "", mask); sub(/\/.*$/, "", tok)
+        }
+        if (mask != "32") continue
+        if (pfx != "." && index(tok, pfx) != 1) continue
+        if (tok ~ /^[0-9]{1,3}(\.[0-9]{1,3}){3}$/ && tok != skip1 && tok != skip2) {
+          m = split(tok, o, ".")
+          if (o[1]+0 <= 255 && o[2]+0 <= 255 && o[3]+0 <= 255 && o[4]+0 >= 1 && o[4]+0 <= 254) print tok
+        }
+      }
+    }
+  ' "$CONF" | sort -u)
+
+  if [[ -f "$state_file" ]]; then
+    while IFS= read -r old_ip; do
+      [[ -n "$old_ip" ]] || continue
+      if ! printf '%s\n' "$active_ips" | grep -qxF "$old_ip"; then
+        ip -4 addr del "${old_ip}/32" dev "$egress_dev" 2>/dev/null || true
+      fi
+    done < "$state_file"
+  fi
+
+  while IFS= read -r peer_ip; do
+    [[ -n "$peer_ip" ]] || continue
+    ip -4 addr replace "${peer_ip}/32" dev "$egress_dev" noprefixroute 2>/dev/null || true
+  done <<< "$active_ips"
+
+  mkdir -p "$(dirname "$state_file")" 2>/dev/null || true
+  tmp_state=$(mktemp "${state_file}.XXXXXX" 2>/dev/null || echo "")
+  if [[ -n "$tmp_state" ]]; then
+    if [[ -n "$active_ips" ]]; then
+      printf '%s\n' "$active_ips" > "$tmp_state"
+    else
+      : > "$tmp_state"
+    fi
+    chmod 600 "$tmp_state" 2>/dev/null || true
+    mv -f "$tmp_state" "$state_file" 2>/dev/null || true
+  fi
+}
+
 sync_awg() {
   if [[ "${PIAWG_SKIP_SYNC:-0}" == "1" ]]; then
+    if [[ "${PIAWG_TEST_IPVLAN_PEER_SYNC:-0}" == "1" ]]; then
+      sync_ipvlan_lan_bypass_peers || true
+    fi
     echo "::: AmneziaWG reloaded"
     return 0
   fi
@@ -334,6 +470,7 @@ sync_awg() {
   local stripped
   stripped=$("$AWG_QUICK" strip "$CONF")
   "$REAL_AWG" syncconf "$IFACE" <(printf '%s\n' "$stripped")
+  sync_ipvlan_lan_bypass_peers || true
   echo "::: AmneziaWG reloaded"
 }
 
@@ -679,7 +816,11 @@ cmd_debug() {
     dbg_link=$(ip -d -o link show "$dbg_dev" 2>/dev/null || true)
     if [[ "$dbg_link" =~ [[:space:]]ipvlan[[:space:]] && "$dbg_link" =~ [[:space:]]link-netnsid[[:space:]] ]]; then
       if ip link show ctscrub0 &>/dev/null && iptables -t mangle -S PIAWG_CTSCRUB &>/dev/null; then
-        echo -e "  [\e[1;32mOK\e[0m]   ipvlan conntrack scrubber active (ctscrub0 -> ctscrub1)"
+        if awk '/^[ \t]*\[Interface\][ \t]*(#.*)?$/{i=1;next}/^[ \t]*\[/{i=0} i && /^[ \t]*PostUp[ \t]*=.*-j[ \t]+RETURN([ \t;]|$)/{f=1} END{exit !f}' "$CONF"; then
+          echo -e "  [\e[1;32mOK\e[0m]   ipvlan conntrack scrubber & LAN bypass routing active"
+        else
+          echo -e "  [\e[1;32mOK\e[0m]   ipvlan conntrack scrubber active (ctscrub0 -> ctscrub1)"
+        fi
       else
         echo -e "  [\e[1;31mFAIL\e[0m] ipvlan network detected without conntrack scrubber (reverse-NAT broken)"
         has_error=1

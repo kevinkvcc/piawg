@@ -43,9 +43,9 @@ docker exec -it piawg piawg -a
 ```
 
 > **Network Modes:**
-> - **`Bridge` (default, recommended):** Uses `ports:` and `sysctls: net.ipv4.ip_forward=1` as configured in `docker-compose.yml`.
-> - **`Host` (`network_mode: host`):** Ideal for a dedicated Raspberry Pi or Linux host. Remove or comment out both `ports:` and `sysctls:` (Docker disallows `--sysctl net.*` in the host namespace; the container inherits `net.ipv4.ip_forward=1` from the host) and set `PIAWG_PORT` directly.
-> - **`Custom : br0` (`ipvlan`) — Not Supported:** Linux `ipvlan` over a bridged parent (`br_netfilter`, such as Unraid's default `Custom : br0`) breaks reverse-NAT inside VPN containers. Use **`Bridge`** or **`Host`** instead.
+> - **`Bridge`:** Default and recommended. Uses `docker-compose.yml` as-is; forward the UDP port on your router to the **host IP**.
+> - **`Host`:** Shares the host network (`network_mode: host`). Remove `ports:` and `sysctls:`, set `PIAWG_PORT`, and forward it to the **host IP**.
+> - **`Custom`:** Dedicated container LAN IP (`ipvlan` / `macvlan`, e.g. `br0`, `br1`). Remove `ports:`, set `PIAWG_PORT`, and forward it to the **container IP**.
 
 ---
 
@@ -63,7 +63,7 @@ docker exec -it piawg piawg -a
 | `PIAWG_ALLOWED_IPS` | `0.0.0.0/0` | Client routing (`0.0.0.0/0` = full tunnel) |
 | `PIAWG_KEEPALIVE` | `25` | `PersistentKeepalive` interval in seconds (set `0` to disable) |
 | `PIAWG_USE_PSK` | `1` | Generate a PresharedKey (`1` = enabled, `0` = disabled) |
-| `PIAWG_LAN_BYPASS` | *(empty)* | Optional comma-separated LAN CIDRs to skip NAT masquerade (preserves real VPN client IPs for AdGuard/Pi-hole logs). **For `Host` mode only (requires a router static route `<PIAWG_SUBNET>.0/24` → host IP); leave empty in `Bridge` mode.** |
+| `PIAWG_LAN_BYPASS` | *(empty)* | Optional LAN CIDRs to bypass NAT and preserve real client IPs (e.g. `192.168.1.0/24`).<br>For `Host` or `Custom` (`ipvlan`/`macvlan`) modes only (requires a router static route to the server IP); leave empty in `Bridge` mode. |
 | `PIAWG_EGRESS_DEV` | *(auto)* | Optional egress network interface for NAT masquerade (e.g. `eth0`, `ens18`, `wlan0`). Auto-detected from the default route when empty; usually only needed in `network_mode: host` on multi-NIC hosts. |
 | `TZ` | `UTC` | Container timezone for logs and client creation timestamps |
 
