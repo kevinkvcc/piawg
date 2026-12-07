@@ -48,7 +48,7 @@ docker exec -it piawg piawg -a
 ```
 
 > **Network Modes:**
-> - **`Bridge`:** Default and recommended. Uses `docker-compose.yml` as-is; forward the UDP port on your router to the **host IP**.
+> - **`Bridge`:** Default mode. Uses `docker-compose.yml` as-is; forward the UDP port on your router to the **host IP**.
 > - **`Host`:** Shares the host network (`network_mode: host`). Remove `ports:` and `sysctls:`, set `PIAWG_PORT`, and forward it to the **host IP**.
 > - **`Custom`:** Dedicated container LAN IP (`ipvlan` / `macvlan`, e.g. `br0`, `br1`). Remove `ports:`, set `PIAWG_PORT`, and forward it to the **container IP**.
 
