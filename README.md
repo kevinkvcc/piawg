@@ -2,11 +2,14 @@
   <img src="assets/piawg-icon.png" alt="PiAWG Logo" width="128" height="128" />
 </p>
 
-<h1 align="center">PiAWG Docker (<code>piawg</code>)</h1>
+<h1 align="center">PiAWG</h1>
 
 <p align="center">
-  <strong>Zero-config AmneziaWG VPN server in Docker</strong> — DPI obfuscation, PiVPN-style CLI (<code>piawg</code>), and QR codes out of the box.<br />
-  No kernel module required. Works on Linux, Raspberry Pi, Unraid (<code>Bridge</code> / <code>Host</code> / <code>Custom</code>), Synology, and <strong>UniFi Travel Router</strong>.
+  <strong>Zero-config AmneziaWG VPN server in Docker with a PiVPN-style CLI.</strong>
+</p>
+
+<p align="center">
+  DPI obfuscation · QR codes · UniFi Travel Router ready · No kernel module required
 </p>
 
 ---
