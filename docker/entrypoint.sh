@@ -329,9 +329,10 @@ teardown_ipvlan_ct_scrubber() {
 }
 
 setup_ipvlan_ct_scrubber() {
-  local egress_dev egress_ip egress_mtu listen_port sys_net mac1 rp1 rp_all srv_ip="" srv_prefix="" srv_cidr="" _i
+  local egress_dev egress_ip egress_mtu listen_port sys_net mac1 rp1 rp_all rp_egress sysctl_egress srv_ip="" srv_prefix="" srv_cidr="" _i
   egress_dev="$(detect_egress_dev)"
   is_container_custom_l2 "$egress_dev" || return 0
+  sysctl_egress="${egress_dev//./\/}"
 
   sys_net="${PIAWG_SYS_CLASS_NET:-/sys/class/net}"
   read -r srv_ip srv_prefix srv_cidr <<< "$(extract_conf_ipv4_net)"
@@ -371,7 +372,8 @@ setup_ipvlan_ct_scrubber() {
 
     sysctl -w net.ipv4.conf.all.rp_filter=0 \
               net.ipv4.conf.ctscrub0.rp_filter=0 \
-              net.ipv4.conf.ctscrub1.rp_filter=0 >/dev/null 2>&1 || true
+              net.ipv4.conf.ctscrub1.rp_filter=0 \
+              "net.ipv4.conf.${sysctl_egress}.rp_filter=0" >/dev/null 2>&1 || true
 
     mac1=$(cat "${sys_net}/ctscrub1/address")
     ip neigh replace 169.254.254.2 lladdr "$mac1" nud permanent dev ctscrub0
@@ -412,8 +414,9 @@ setup_ipvlan_ct_scrubber() {
 
   rp1=$(sysctl -n net.ipv4.conf.ctscrub1.rp_filter 2>/dev/null || echo "0")
   rp_all=$(sysctl -n net.ipv4.conf.all.rp_filter 2>/dev/null || echo "0")
-  if [[ "$rp1" == "1" || "$rp_all" == "1" ]]; then
-    log "WARNING: Strict rp_filter=1 detected (all=${rp_all}, ctscrub1=${rp1}); reverse-NAT replies may be dropped unless host sets rp_filter=0 or 2."
+  rp_egress=$(sysctl -n "net.ipv4.conf.${sysctl_egress}.rp_filter" 2>/dev/null || echo "0")
+  if [[ "$rp1" == "1" || "$rp_all" == "1" || "$rp_egress" == "1" ]]; then
+    log "WARNING: Strict rp_filter=1 detected (all=${rp_all}, ctscrub1=${rp1}, ${egress_dev}=${rp_egress}); reverse-NAT replies may be dropped unless host sets rp_filter=0 or 2."
   fi
 }
 
@@ -512,22 +515,44 @@ generate_obfs_params() {
   python3 - << 'PY'
 import secrets
 
-# Generate 4 distinct 32-bit unsigned integers > 4 (avoiding WireGuard reserved header types 1-4)
-# Single integer format ensures compatibility with UniFi Travel Router and all AmneziaWG clients.
-h_vals = set()
-while len(h_vals) < 4:
-    h_vals.add(secrets.randbelow(2147483640 - 100000) + 100000)
-h1, h2, h3, h4 = sorted(h_vals)
+def gen_stun_i1() -> str:
+    # RFC 5780 Section 7.6 PADDING (0x0026) with 4-byte aligned random length:
+    # pad_len in {8, 12, 16, 20, 24, 28, 32} bytes -> total STUN packet 32..56 bytes
+    pad_len = (secrets.randbelow(7) + 2) * 4
+    msg_len = 4 + pad_len  # attribute header (4B) + padding value (pad_len B)
+    hdr = b"\x00\x01" + msg_len.to_bytes(2, "big") + b"\x21\x12\xa4\x42"
+    attr_hdr = b"\x00\x26" + pad_len.to_bytes(2, "big")
+    return f"<b 0x{hdr.hex()}><r 12><b 0x{attr_hdr.hex()}><r {pad_len}>"
 
-jc = secrets.randbelow(4) + 4      # 4..7
-jmin = 50
-jmax = 1000
-s1 = secrets.randbelow(100) + 20   # 20..119
-s2 = secrets.randbelow(100) + 20
-while s1 + 56 == s2:
-    s2 = secrets.randbelow(100) + 20
-s3 = 16
-s4 = 24
+# Default initial boot profile: Pure AmneziaWG 2.0
+# 4 completely non-overlapping 32-bit min-max ranges (> 4 and <= 4294967295)
+bands = [
+    (100000, 999999999),
+    (1000000000, 1999999999),
+    (2000000000, 2999999999),
+    (3000000000, 4294967295),
+]
+h_ranges = []
+for b_min, b_max in bands:
+    span = b_max - b_min
+    lo = b_min + secrets.randbelow(span // 2)
+    width = secrets.randbelow(span // 2) + 1000
+    hi = min(b_max, lo + width)
+    if hi <= lo:
+        hi = lo + 1
+    h_ranges.append(f"{lo}-{hi}")
+
+jc = secrets.randbelow(4) + 3          # 3..6
+jmin = secrets.randbelow(41) + 10      # 10..50
+jmax = secrets.randbelow(120 - jmin + 1) + jmin  # jmin..120
+
+while True:
+    s1 = secrets.randbelow(101) + 15   # 15..115
+    s2 = secrets.randbelow(101) + 15   # 15..115
+    s3 = secrets.randbelow(50) + 15    # 15..64
+    if len({148 + s1, 92 + s2, 64 + s3}) == 3:
+        break
+s4 = secrets.randbelow(21) + 12        # 12..32
 
 print(f"Jc = {jc}")
 print(f"Jmin = {jmin}")
@@ -536,11 +561,11 @@ print(f"S1 = {s1}")
 print(f"S2 = {s2}")
 print(f"S3 = {s3}")
 print(f"S4 = {s4}")
-print(f"H1 = {h1}")
-print(f"H2 = {h2}")
-print(f"H3 = {h3}")
-print(f"H4 = {h4}")
-print("I1 = <b 0xc00000000108><r 8><b 0x00004100><r 256>")
+print(f"H1 = {h_ranges[0]}")
+print(f"H2 = {h_ranges[1]}")
+print(f"H3 = {h_ranges[2]}")
+print(f"H4 = {h_ranges[3]}")
+print(f"I1 = {gen_stun_i1()}")
 PY
 }
 
@@ -655,7 +680,7 @@ extract_obfs_fingerprint() {
     in_i {
       line = $0
       sub(/[ \t]*#.*$/, "", line)
-      if (line ~ /^[ \t]*(Jc|Jmin|Jmax|S[1-4]|H[1-4]|I[1-5])[ \t]*=/) {
+      if (line ~ /^[ \t]*(Jc|Jmin|Jmax|S[1-4]|H[1-4]|I[1-5]|HeaderProtectionKey|RandomTrailers|ContentPaddingAddition|DisableCookies|RekeyAfterTime|RekeyTimeout|RejectAfterTime|KeepaliveTimeout|MaxHandshakeAttempts)[ \t]*=/) {
         eq = index(line, "=")
         k = substr(line, 1, eq - 1)
         v = substr(line, eq + 1)
@@ -1119,8 +1144,27 @@ log "PiAWG is ready! Run 'docker exec -it piawg piawg -a' to create clients or '
 emit_sync_notices
 
 # Monitor interface & amneziawg-go process
+RELOAD_LOCK="${PIAWG_RELOAD_LOCK:-/tmp/piawg.reloading}"
 while true; do
+  if [[ -f "$RELOAD_LOCK" ]]; then
+    _rl_pid=$(cat "$RELOAD_LOCK" 2>/dev/null || true)
+    if [[ -z "$_rl_pid" || ( "$_rl_pid" =~ ^[0-9]+$ && -d "/proc/${_rl_pid}" ) ]]; then
+      sleep 2 &
+      SLEEP_PID=$!
+      wait "$SLEEP_PID" || true
+      SLEEP_PID=""
+      continue
+    fi
+    rm -f "$RELOAD_LOCK" 2>/dev/null || true
+  fi
   if ! ip link show "$IFACE" &>/dev/null; then
+    if [[ -f "$RELOAD_LOCK" ]]; then
+      sleep 2 &
+      SLEEP_PID=$!
+      wait "$SLEEP_PID" || true
+      SLEEP_PID=""
+      continue
+    fi
     log "ERROR: Interface ${IFACE} disappeared. Exiting so Docker can restart."
     exit 1
   fi

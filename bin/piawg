@@ -52,6 +52,7 @@ if [[ $EUID -eq 0 ]]; then
   AWG_QUICK="/usr/bin/awg-quick"
   PIAWG_DIR="/etc/amnezia/amneziawg"
   PIAWG_SETUP_VARS="$PIAWG_DIR/setupVars.conf"
+  RELOAD_LOCK="/tmp/piawg.reloading"
   if [[ -L "$PIAWG_DIR" ]]; then
     echo "::: Error: '$PIAWG_DIR' must not be a symlink." >&2
     exit 1
@@ -90,6 +91,7 @@ else
   AWG_QUICK="${AWG_QUICK:-/usr/bin/awg-quick}"
   PIAWG_DIR="${PIAWG_DIR:-/etc/amnezia/amneziawg}"
   PIAWG_SETUP_VARS="${PIAWG_SETUP_VARS:-$PIAWG_DIR/setupVars.conf}"
+  RELOAD_LOCK="${PIAWG_RELOAD_LOCK:-/tmp/piawg.reloading}"
   if [[ -f "$PIAWG_SETUP_VARS" ]]; then
     load_setup_vars "$PIAWG_SETUP_VARS"
   fi
@@ -139,6 +141,7 @@ DIR="${PIAWG_DIR:-/etc/amnezia/amneziawg}"
 CONF="${PIAWG_CONF:-$DIR/${IFACE}.conf}"
 KEYS_DIR="${PIAWG_KEYS_DIR:-$DIR/keys}"
 CONFIGS_DIR="${PIAWG_CONFIGS_DIR:-$DIR/configs}"
+OBFS_INIT_MARKER="${DIR}/.obfs_initialized"
 
 HOST="$(normalize_host "${PIAWG_HOST:-}")"
 PORT="${PIAWG_PORT:-}"
@@ -709,6 +712,7 @@ cmd_help() {
 :::   -bk, backup           Backup AmneziaWG configs and client profiles
 :::   -rs, restore          Restore AmneziaWG configs and client profiles from backup
 ::: -sync, sync             Sync server Endpoint, MTU & obfuscation params to all client confs
+::: -obfs, obfs             Switch obfuscation profile (2.0 [default], 3.1, utr [UniFi], 1.5 [legacy]) or rotate
 :::    -h, help             Show this help dialog
 HELP
 }
@@ -858,19 +862,50 @@ cmd_debug() {
     has_error=1
   fi
 
+  local active_profile active_profile_label
+  active_profile="$(detect_obfs_profile "$CONF")"
+  active_profile_label="$(format_profile_label "$active_profile")"
+
   echo ""
   echo "::: Active Obfuscation Parameters (${IFACE}.conf) :::"
+  echo "  Active Profile: ${active_profile_label}"
   awk '
-    /^\[Interface\]/ { in_iface=1; next }
-    /^\[/ { in_iface=0 }
-    in_iface && /^(Jc|Jmin|Jmax|S1|S2|S3|S4|H1|H2|H3|H4|I1|I2|I3|I4|I5)[ \t]*=/ {
+    /^[ \t]*\[Interface\][ \t]*(#.*)?$/ { in_iface=1; next }
+    /^[ \t]*\[/ { in_iface=0 }
+    in_iface && /^[ \t]*(Jc|Jmin|Jmax|S[1-4]|H[1-4]|I[1-5]|HeaderProtectionKey|RandomTrailers|ContentPaddingAddition|DisableCookies|RekeyAfterTime|RekeyTimeout|RejectAfterTime|KeepaliveTimeout|MaxHandshakeAttempts)[ \t]*=/ {
+      sub(/^[ \t]+/, "")
       print "  " $0
     }
   ' "$CONF"
 
-  if awk '/^\[Interface\]/{in_i=1;next}/^\[/{in_i=0} in_i && /^H[1-4][ \t]*=.*-/' "$CONF" | grep -q .; then
-    echo -e "\n  [\e[1;33mWARN\e[0m] Range syntax (-) detected in H1-H4 (incompatible with UniFi Travel Router)"
-  fi
+  case "$active_profile" in
+    3.1)
+      local s_key s_val s_bad=0
+      for s_key in S1 S2 S3 S4; do
+        s_val="$(read_iface_key "$s_key")"
+        if [[ -z "$s_val" || ! "$s_val" =~ ^[0-9]+$ ]] || (( 10#$s_val < 12 )); then
+          echo -e "\n  [\e[1;31mFAIL\e[0m] AWG 3.1 requires ${s_key} >= 12 (found: '${s_val:-unset}')"
+          has_error=1
+          s_bad=1
+        fi
+      done
+      if (( s_bad == 0 )); then
+        echo -e "\n  [\e[1;32mOK\e[0m]   AWG 3.1 parameters validated (HeaderProtectionKey + S1-S4 >= 12)"
+      fi
+      echo -e "  [\e[1;36mINFO\e[0m] AmneziaWG 3.1 is for official apps and is not compatible with UniFi Travel Router"
+      ;;
+    2.0)
+      echo -e "\n  [\e[1;36mINFO\e[0m] Range syntax (-) in H1-H4 is standard for AWG 2.0 (incompatible with UniFi Travel Router; use 'piawg -obfs utr' if needed)"
+      ;;
+    utr)
+      if awk '/^[ \t]*\[Interface\][ \t]*(#.*)?$/{in_i=1;next}/^[ \t]*\[/{in_i=0} in_i && /^[ \t]*H[1-4][ \t]*=.*-/' "$CONF" | grep -q .; then
+        echo -e "\n  [\e[1;33mWARN\e[0m] Range syntax (-) detected in H1-H4 (incompatible with UniFi Travel Router)"
+      fi
+      ;;
+    1.5)
+      echo -e "\n  [\e[1;36mINFO\e[0m] Legacy Strict AWG 1.5 profile active"
+      ;;
+  esac
 
   echo ""
   if (( has_error == 0 )); then
@@ -1269,9 +1304,10 @@ ADD_HELP
   fi
 
   obfs_params=$(awk '
-    /^\[Interface\]/ { in_iface=1; next }
-    /^\[/ { in_iface=0 }
-    in_iface && /^(Jc|Jmin|Jmax|S1|S2|S3|S4|H1|H2|H3|H4|I1|I2|I3|I4|I5)[ \t]*=/ {
+    /^[ \t]*\[Interface\][ \t]*(#.*)?$/ { in_iface=1; next }
+    /^[ \t]*\[/ { in_iface=0 }
+    in_iface && /^[ \t]*(Jc|Jmin|Jmax|S[1-4]|H[1-4]|I[1-5]|HeaderProtectionKey|RandomTrailers|ContentPaddingAddition|DisableCookies|RekeyAfterTime|RekeyTimeout|RejectAfterTime|KeepaliveTimeout|MaxHandshakeAttempts)[ \t]*=/ {
+      sub(/^[ \t]+/, "")
       print $0
     }
   ' "$CONF")
@@ -1459,17 +1495,9 @@ cmd_show() {
   done
 }
 
-cmd_backup() {
-  require_conf
-  if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
-    echo "::: Usage: piawg -bk"
-    echo "::: Backups are saved to PIAWG_BACKUP_DIR (setupVars.conf) or ~/piawgbackup/."
-    exit 0
-  elif [[ $# -gt 0 && -n "${1:-}" ]]; then
-    err "Custom backup path on CLI is disabled for safety. Configure PIAWG_BACKUP_DIR in $PIAWG_SETUP_VARS instead."
-    exit 1
-  fi
+LAST_BACKUP_ARCHIVE=""
 
+_run_backup() {
   local sudo_home=""
   if [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]] && id "$SUDO_USER" &>/dev/null; then
     sudo_home=$(getent passwd "$SUDO_USER" | cut -d: -f6)
@@ -1488,14 +1516,18 @@ cmd_backup() {
 
   if [[ -L "$target_dir" ]]; then
     err "Refusing to backup: '$target_dir' is a symlink."
-    exit 1
+    return 1
   fi
 
   local base_dir_name
   base_dir_name="$(basename "$DIR")"
   local -a tar_excludes=(
     "--exclude=${base_dir_name}/backups"
-    "--exclude=${base_dir_name}/.*"
+    "--exclude=${base_dir_name}/.piawg.lock"
+    "--exclude=${base_dir_name}/.${IFACE}.conf.*"
+    "--exclude=${base_dir_name}/.setupVars.*"
+    "--exclude=${base_dir_name}/.restore.*"
+    "--exclude=${base_dir_name}/.obfs_init.*"
     "--exclude=.DS_Store"
     "--exclude=Thumbs.db"
     "--exclude=desktop.ini"
@@ -1505,11 +1537,13 @@ cmd_backup() {
     tar_excludes+=("--exclude=${base_dir_name}/${target_dir#"${DIR}/"}")
   fi
 
-  acquire_lock
-
-  local ts archive
+  local ts archive suffix=1
   ts=$(date +%Y%m%d-%H%M%S)
   archive="${target_dir}/piawg-backup-${ts}.tgz"
+  while [[ -e "$archive" ]]; do
+    archive="${target_dir}/piawg-backup-${ts}-${suffix}.tgz"
+    suffix=$((suffix + 1))
+  done
 
   # Record current Network Type (host / bridge / br0/macvlan) into setupVars.conf before archiving
   if [[ -f "$PIAWG_SETUP_VARS" && ! -L "$PIAWG_SETUP_VARS" ]]; then
@@ -1541,7 +1575,23 @@ cmd_backup() {
     )
     chmod 600 "$archive"
   fi
+  LAST_BACKUP_ARCHIVE="$archive"
   echo "::: Backup created: $archive"
+}
+
+cmd_backup() {
+  require_conf
+  if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
+    echo "::: Usage: piawg -bk"
+    echo "::: Backups are saved to PIAWG_BACKUP_DIR (setupVars.conf) or ~/piawgbackup/."
+    exit 0
+  elif [[ $# -gt 0 && -n "${1:-}" ]]; then
+    err "Custom backup path on CLI is disabled for safety. Configure PIAWG_BACKUP_DIR in $PIAWG_SETUP_VARS instead."
+    exit 1
+  fi
+
+  acquire_lock
+  _run_backup || exit 1
 }
 
 resolve_backup_dir() {
@@ -1865,7 +1915,7 @@ MAX_MEMBERS = 2000
 MAX_BYTES = 50 * 1024 * 1024          # 50 MiB uncompressed cap
 SAFE_FILE_RE = re.compile(r'^[A-Za-z0-9._-]{1,128}$')
 SAFE_IPTABLES_CMD_RE = re.compile(r'^ip6?tables[ \t]+[A-Za-z0-9_./:%@ ,=-]+$')
-ALLOWED_ROOTS = {f"{iface}.conf", "setupVars.conf", "keys", "configs"}
+ALLOWED_ROOTS = {f"{iface}.conf", "setupVars.conf", ".obfs_initialized", "keys", "configs"}
 IGNORED_OS_JUNK = {".DS_Store", "Thumbs.db", "desktop.ini"}
 
 def clean_tty(s):
@@ -1952,7 +2002,7 @@ with tf:
                 fail(f"duplicate file entry in archive: '{rel_key}'")
             seen_files.add(rel_key)
 
-        if top in (f"{iface}.conf", "setupVars.conf"):
+        if top in (f"{iface}.conf", "setupVars.conf", ".obfs_initialized"):
             if len(rel_parts) != 1 or not m.isfile():
                 fail(f"invalid entry for '{top}'")
             if top == f"{iface}.conf":
@@ -2114,6 +2164,12 @@ PY
   chmod 600 "${stage_dir}/${IFACE}.conf"
   mv -f "${stage_dir}/${IFACE}.conf" "$CONF"
 
+  if [[ -f "${stage_dir}/.obfs_initialized" ]]; then
+    chmod 600 "${stage_dir}/.obfs_initialized"
+    [[ $EUID -eq 0 ]] && chown 0:0 "${stage_dir}/.obfs_initialized" 2>/dev/null || true
+    mv -f "${stage_dir}/.obfs_initialized" "$OBFS_INIT_MARKER"
+  fi
+
   if [[ -f "${stage_dir}/setupVars.conf" ]]; then
     chmod 600 "${stage_dir}/setupVars.conf"
     mv -f "${stage_dir}/setupVars.conf" "$PIAWG_SETUP_VARS"
@@ -2225,26 +2281,10 @@ PY
   fi
 }
 
-cmd_sync() {
-  require_conf
-  local dry_run=0
-  while [[ $# -gt 0 ]]; do
-    case "$1" in
-      --dry-run) dry_run=1; shift ;;
-      -h|--help)
-        echo "::: Usage: piawg -sync [--dry-run]"
-        echo "::: Syncs active Endpoint, MTU, and obfuscation params (Jc..I5) from server config to all client .conf files."
-        exit 0
-        ;;
-      *)
-        err "Unknown option '$1' for -sync."
-        exit 1
-        ;;
-    esac
-  done
+SYNC_UPDATED_COUNT=0
 
-  (( dry_run == 0 )) && acquire_lock
-
+sync_client_confs() {
+  local dry_run="${1:-0}"
   local server_mtu listen_port ep_port new_endpoint="" obfs_params
   server_mtu=$(get_server_mtu)
   server_mtu="${server_mtu//[[:space:]]/}"
@@ -2269,7 +2309,7 @@ cmd_sync() {
     in_iface {
       line = $0
       sub(/[ \t]*#.*$/, "", line)
-      if (line ~ /^[ \t]*(Jc|Jmin|Jmax|S[1-4]|H[1-4]|I[1-5])[ \t]*=/) {
+      if (line ~ /^[ \t]*(Jc|Jmin|Jmax|S[1-4]|H[1-4]|I[1-5]|HeaderProtectionKey|RandomTrailers|ContentPaddingAddition|DisableCookies|RekeyAfterTime|RekeyTimeout|RejectAfterTime|KeepaliveTimeout|MaxHandshakeAttempts)[ \t]*=/) {
         eq = index(line, "=")
         k = substr(line, 1, eq - 1)
         v = substr(line, eq + 1)
@@ -2284,6 +2324,7 @@ cmd_sync() {
   local updated=0
   local status name pub ip conf_file tmp_file
   while IFS=$'\t' read -r status name pub ip; do
+    [[ -n "$name" ]] || continue
     conf_file=$(resolve_client_conf "$name")
     if [[ -z "$conf_file" ]]; then
       echo "::: [SKIP] ${name}: config file not found"
@@ -2331,7 +2372,7 @@ cmd_sync() {
         finish_peer()
         print; next
       }
-      in_iface && /^[ \t]*(MTU|Jc|Jmin|Jmax|S[1-4]|H[1-4]|I[1-5])[ \t]*=/ {
+      in_iface && /^[ \t]*(MTU|Jc|Jmin|Jmax|S[1-4]|H[1-4]|I[1-5]|HeaderProtectionKey|RandomTrailers|ContentPaddingAddition|DisableCookies|RekeyAfterTime|RekeyTimeout|RejectAfterTime|KeepaliveTimeout|MaxHandshakeAttempts)[ \t]*=/ {
         next
       }
       in_peer && new_ep != "" && /^[ \t]*Endpoint[ \t]*=/ {
@@ -2359,12 +2400,513 @@ cmd_sync() {
     updated=$((updated + 1))
   done < <(parse_peers)
 
+  SYNC_UPDATED_COUNT="$updated"
+  SYNC_LAST_MTU="$server_mtu"
+  SYNC_LAST_ENDPOINT="$new_endpoint"
+}
+
+cmd_sync() {
+  require_conf
+  local dry_run=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --dry-run) dry_run=1; shift ;;
+      -h|--help)
+        echo "::: Usage: piawg -sync [--dry-run]"
+        echo "::: Syncs active Endpoint, MTU, and obfuscation params (AWG 1.5/2.0/3.1) from server config to all client .conf files."
+        exit 0
+        ;;
+      *)
+        err "Unknown option '$1' for -sync."
+        exit 1
+        ;;
+    esac
+  done
+
+  (( dry_run == 0 )) && acquire_lock
+  sync_client_confs "$dry_run"
+
   if (( dry_run == 1 )); then
-    echo "::: Dry-run complete: ${updated} client config(s) would be updated."
+    echo "::: Dry-run complete: ${SYNC_UPDATED_COUNT} client config(s) would be updated."
   else
     sync_awg
-    echo "::: Synced ${new_endpoint:+Endpoint (${new_endpoint}), }MTU (${server_mtu}) & Obfuscation to ${updated} client config(s)."
+    echo "::: Synced ${SYNC_LAST_ENDPOINT:+Endpoint (${SYNC_LAST_ENDPOINT}), }MTU (${SYNC_LAST_MTU}) & Obfuscation to ${SYNC_UPDATED_COUNT} client config(s)."
   fi
+}
+
+mark_obfs_initialized() {
+  if [[ -L "$OBFS_INIT_MARKER" ]]; then
+    err "Refusing to write '${OBFS_INIT_MARKER}': path is a symlink."
+    return 1
+  fi
+  local tmp_m
+  tmp_m=$(mktemp "${DIR}/.obfs_init.XXXXXX")
+  printf 'initialized=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$tmp_m"
+  chmod 600 "$tmp_m" 2>/dev/null || true
+  [[ $EUID -eq 0 ]] && chown 0:0 "$tmp_m" 2>/dev/null || true
+  mv -f "$tmp_m" "$OBFS_INIT_MARKER"
+}
+
+detect_obfs_profile() {
+  local file="${1:-$CONF}"
+  [[ -f "$file" ]] || { echo "2.0"; return 0; }
+  awk '
+    /^[ \t]*\[Interface\][ \t]*(#.*)?$/ { in_i=1; next }
+    /^[ \t]*\[/ { in_i=0; next }
+    in_i {
+      line = $0
+      sub(/[ \t]*#.*$/, "", line)
+      if (line ~ /^[ \t]*(HeaderProtectionKey|RandomTrailers|ContentPaddingAddition|DisableCookies|RekeyAfterTime|RekeyTimeout|RejectAfterTime|KeepaliveTimeout|MaxHandshakeAttempts)[ \t]*=/) {
+        has_31 = 1
+      } else if (line ~ /^[ \t]*S[34][ \t]*=/) {
+        has_s34 = 1
+      } else if (line ~ /^[ \t]*H[1-4][ \t]*=/) {
+        val = line
+        sub(/^[ \t]*H[1-4][ \t]*=[ \t]*/, "", val)
+        gsub(/[ \t\r]+$/, "", val)
+        if (index(val, "-") > 0) has_h_range = 1
+      }
+    }
+    END {
+      if (has_31) print "3.1"
+      else if (has_s34 && has_h_range) print "2.0"
+      else if (has_s34) print "utr"
+      else print "1.5"
+    }
+  ' "$file"
+}
+
+format_profile_label() {
+  case "${1:-}" in
+    2.0) echo "Pure AWG 2.0" ;;
+    3.1) echo "Pure AWG 3.1" ;;
+    utr) echo "UniFi Travel Router Compat (2.0 w/ Single H1-H4)" ;;
+    1.5) echo "Strict AWG 1.5 (Legacy)" ;;
+    *)   echo "${1:-unknown}" ;;
+  esac
+}
+
+generate_profile_obfs_params() {
+  local profile="$1"
+  local hpk=""
+  if [[ "$profile" == "3.1" ]]; then
+    hpk=$("$REAL_AWG" genkey)
+    if [[ -z "$hpk" ]]; then
+      err "Failed to generate HeaderProtectionKey via '${REAL_AWG} genkey'."
+      return 1
+    fi
+  fi
+
+  python3 - "$profile" "$hpk" << 'PY'
+import secrets, sys
+
+profile = sys.argv[1]
+hpk = sys.argv[2]
+
+def gen_stun_i1() -> str:
+    # RFC 5780 Section 7.6 PADDING (0x0026) with 4-byte aligned random length:
+    # pad_len in {8, 12, 16, 20, 24, 28, 32} bytes -> total STUN packet 32..56 bytes
+    pad_len = (secrets.randbelow(7) + 2) * 4
+    msg_len = 4 + pad_len  # attribute header (4B) + padding value (pad_len B)
+    hdr = b"\x00\x01" + msg_len.to_bytes(2, "big") + b"\x21\x12\xa4\x42"
+    attr_hdr = b"\x00\x26" + pad_len.to_bytes(2, "big")
+    return f"<b 0x{hdr.hex()}><r 12><b 0x{attr_hdr.hex()}><r {pad_len}>"
+
+jc = secrets.randbelow(4) + 3          # 3..6
+jmin = secrets.randbelow(41) + 10      # 10..50
+jmax = secrets.randbelow(120 - jmin + 1) + jmin  # jmin..120
+i1 = gen_stun_i1()
+
+if profile == "2.0":
+    bands = [
+        (100000, 999999999),
+        (1000000000, 1999999999),
+        (2000000000, 2999999999),
+        (3000000000, 4294967295),
+    ]
+    h_ranges = []
+    for b_min, b_max in bands:
+        span = b_max - b_min
+        lo = b_min + secrets.randbelow(span // 2)
+        width = secrets.randbelow(span // 2) + 1000
+        hi = min(b_max, lo + width)
+        if hi <= lo:
+            hi = lo + 1
+        h_ranges.append(f"{lo}-{hi}")
+    while True:
+        s1 = secrets.randbelow(101) + 15
+        s2 = secrets.randbelow(101) + 15
+        s3 = secrets.randbelow(50) + 15
+        if len({148 + s1, 92 + s2, 64 + s3}) == 3:
+            break
+    s4 = secrets.randbelow(21) + 12
+    print(f"Jc = {jc}")
+    print(f"Jmin = {jmin}")
+    print(f"Jmax = {jmax}")
+    print(f"S1 = {s1}")
+    print(f"S2 = {s2}")
+    print(f"S3 = {s3}")
+    print(f"S4 = {s4}")
+    print(f"H1 = {h_ranges[0]}")
+    print(f"H2 = {h_ranges[1]}")
+    print(f"H3 = {h_ranges[2]}")
+    print(f"H4 = {h_ranges[3]}")
+    print(f"I1 = {i1}")
+elif profile == "3.1":
+    s_val = secrets.randbelow(13) + 12  # 12..24, uniform across S1-S4
+    print(f"Jc = {jc}")
+    print(f"Jmin = {jmin}")
+    print(f"Jmax = {jmax}")
+    print(f"S1 = {s_val}")
+    print(f"S2 = {s_val}")
+    print(f"S3 = {s_val}")
+    print(f"S4 = {s_val}")
+    print("H1 = 1")
+    print("H2 = 2")
+    print("H3 = 3")
+    print("H4 = 4")
+    print(f"I1 = {i1}")
+    print(f"HeaderProtectionKey = {hpk}")
+    print("RandomTrailers = on")
+    print("ContentPaddingAddition = 10-100")
+    print("DisableCookies = on")
+    print("RekeyAfterTime = 100-120")
+    print("KeepaliveTimeout = 5-15")
+elif profile == "utr":
+    h_vals = set()
+    while len(h_vals) < 4:
+        h_vals.add(secrets.randbelow(2147483640 - 100000) + 100000)
+    h1, h2, h3, h4 = sorted(h_vals)
+    while True:
+        s1 = secrets.randbelow(101) + 15
+        s2 = secrets.randbelow(101) + 15
+        s3 = secrets.randbelow(50) + 15
+        if len({148 + s1, 92 + s2, 64 + s3}) == 3:
+            break
+    s4 = secrets.randbelow(21) + 12
+    print(f"Jc = {jc}")
+    print(f"Jmin = {jmin}")
+    print(f"Jmax = {jmax}")
+    print(f"S1 = {s1}")
+    print(f"S2 = {s2}")
+    print(f"S3 = {s3}")
+    print(f"S4 = {s4}")
+    print(f"H1 = {h1}")
+    print(f"H2 = {h2}")
+    print(f"H3 = {h3}")
+    print(f"H4 = {h4}")
+    print(f"I1 = {i1}")
+elif profile == "1.5":
+    h_vals = set()
+    while len(h_vals) < 4:
+        h_vals.add(secrets.randbelow(2147483640 - 100000) + 100000)
+    h1, h2, h3, h4 = sorted(h_vals)
+    s1 = secrets.randbelow(101) + 15
+    s2 = secrets.randbelow(101) + 15
+    while 148 + s1 == 92 + s2:
+        s2 = secrets.randbelow(101) + 15
+    print(f"Jc = {jc}")
+    print(f"Jmin = {jmin}")
+    print(f"Jmax = {jmax}")
+    print(f"S1 = {s1}")
+    print(f"S2 = {s2}")
+    print(f"H1 = {h1}")
+    print(f"H2 = {h2}")
+    print(f"H3 = {h3}")
+    print(f"H4 = {h4}")
+    print(f"I1 = {i1}")
+else:
+    sys.stderr.write(f"::: Error: Unsupported obfuscation profile '{profile}'.\n")
+    sys.exit(1)
+PY
+}
+
+rewrite_server_obfs_params() {
+  local new_obfs="$1"
+  local tmp_file
+  tmp_file=$(mktemp "${DIR}/.${IFACE}.conf.XXXXXX")
+  trap 'rm -f "${tmp_file:-}"' RETURN
+
+  OBFS_BLOCK="$new_obfs" awk '
+    BEGIN {
+      in_iface = 0
+      inserted = 0
+      obfs = ENVIRON["OBFS_BLOCK"]
+    }
+    function emit_obfs() {
+      if (!inserted && obfs != "") {
+        print obfs
+        inserted = 1
+      }
+    }
+    /^[ \t]*\[Interface\][ \t]*(#.*)?$/ {
+      in_iface = 1
+      print
+      next
+    }
+    /^[ \t]*\[/ {
+      if (in_iface) {
+        emit_obfs()
+        in_iface = 0
+      }
+      print
+      next
+    }
+    in_iface && /^[ \t]*(Jc|Jmin|Jmax|S[1-4]|H[1-4]|I[1-5]|HeaderProtectionKey|RandomTrailers|ContentPaddingAddition|DisableCookies|RekeyAfterTime|RekeyTimeout|RejectAfterTime|KeepaliveTimeout|MaxHandshakeAttempts)[ \t]*=/ {
+      next
+    }
+    in_iface && /^[ \t]*(PostUp|PostDown)[ \t]*=/ {
+      emit_obfs()
+      print
+      next
+    }
+    in_iface && /^[ \t]*$/ {
+      emit_obfs()
+      print
+      next
+    }
+    { print }
+    END {
+      if (in_iface) emit_obfs()
+    }
+  ' "$CONF" > "$tmp_file"
+
+  atomic_replace_conf "$tmp_file"
+  trap - RETURN
+}
+
+verify_awg_reload() {
+  local target_profile="$1"
+  local verify_fail=0
+  local expected_port
+  expected_port="$(get_server_listen_port)"
+
+  if ! ip link show "$IFACE" &>/dev/null || ! ip link show "$IFACE" | grep -qE "<([^>]*,)?UP(,|>)"; then
+    err "Post-reload check failed: interface '${IFACE}' is DOWN or missing."
+    verify_fail=1
+  fi
+
+  local show_out=""
+  if ! show_out=$("$REAL_AWG" show "$IFACE" 2>/dev/null); then
+    err "Post-reload check failed: '${REAL_AWG} show ${IFACE}' returned an error."
+    verify_fail=1
+  else
+    if ! printf '%s\n' "$show_out" | grep -qiE "listening port:[[:space:]]*${expected_port}([[:space:]]|$)"; then
+      err "Post-reload check failed: UDP ListenPort ${expected_port} not active on '${IFACE}'."
+      verify_fail=1
+    fi
+    if [[ "$target_profile" != "3.1" ]]; then
+      if printf '%s\n' "$show_out" | grep -qiE "(header protection key|HeaderProtectionKey|random trailers|RandomTrailers|disable cookies|DisableCookies|content padding addition|ContentPaddingAddition|rekey after time|RekeyAfterTime|keepalive timeout|KeepaliveTimeout)"; then
+        err "Post-reload check failed: stale AWG 3.1 parameters still present in '${IFACE}' memory."
+        verify_fail=1
+      fi
+    fi
+    if [[ "$target_profile" == "1.5" ]]; then
+      if printf '%s\n' "$show_out" | grep -qiE "^[[:space:]]*(s3|s4)[[:space:]]*:"; then
+        err "Post-reload check failed: stale S3/S4 parameters still present in '${IFACE}' memory for 1.5 profile."
+        verify_fail=1
+      fi
+    fi
+  fi
+
+  local nat_ok=0 mss_ok=0 ipt_bin
+  for ipt_bin in iptables iptables-legacy; do
+    command -v "$ipt_bin" &>/dev/null || continue
+    if (( nat_ok == 0 )) && "$ipt_bin" -t nat -S 2>/dev/null | grep -qE "MASQUERADE|SNAT"; then
+      nat_ok=1
+    fi
+    if (( mss_ok == 0 )) && "$ipt_bin" -t filter -S 2>/dev/null | grep -q -- "--clamp-mss-to-pmtu"; then
+      mss_ok=1
+    fi
+  done
+  if (( nat_ok == 0 )); then
+    err "Post-reload check failed: iptables NAT MASQUERADE rule is missing."
+    verify_fail=1
+  fi
+  if (( mss_ok == 0 )); then
+    err "Post-reload check failed: iptables TCPMSS --clamp-mss-to-pmtu rule is missing."
+    verify_fail=1
+  fi
+
+  return "$verify_fail"
+}
+
+rebuild_awg_iface() {
+  local target_profile="$1"
+  if [[ "${PIAWG_SKIP_SYNC:-0}" == "1" ]]; then
+    if [[ "${PIAWG_TEST_IPVLAN_PEER_SYNC:-0}" == "1" ]]; then
+      sync_ipvlan_lan_bypass_peers || true
+    fi
+    echo "::: AmneziaWG interface rebuild skipped (PIAWG_SKIP_SYNC=1)"
+    return 0
+  fi
+
+  local quick_target="$IFACE"
+  if [[ "$DIR" != "/etc/amnezia/amneziawg" ]]; then
+    quick_target="$CONF"
+  fi
+
+  printf '%s\n' "$$" > "$RELOAD_LOCK"
+  trap 'rm -f "$RELOAD_LOCK"' RETURN
+
+  "$AWG_QUICK" down "$quick_target" >/dev/null 2>&1 || true
+  if ! "$AWG_QUICK" up "$quick_target"; then
+    rm -f "$RELOAD_LOCK"
+    trap - RETURN
+    err "Failed to bring up interface '${IFACE}' after updating obfuscation parameters."
+    if [[ -n "$LAST_BACKUP_ARCHIVE" ]]; then
+      echo "::: To restore the previous working config, run: piawg -rs $(basename "$LAST_BACKUP_ARCHIVE")" >&2
+    else
+      echo "::: To restore a previous backup, run: piawg -rs" >&2
+    fi
+    return 1
+  fi
+
+  rm -f "$RELOAD_LOCK"
+  trap - RETURN
+
+  sync_ipvlan_lan_bypass_peers || true
+
+  if ! verify_awg_reload "$target_profile"; then
+    if [[ -n "$LAST_BACKUP_ARCHIVE" ]]; then
+      echo "::: Verification failed. To restore the previous working config, run: piawg -rs $(basename "$LAST_BACKUP_ARCHIVE")" >&2
+    else
+      echo "::: Verification failed. To restore a previous backup, run: piawg -rs" >&2
+    fi
+    return 1
+  fi
+
+  echo "::: Interface '${IFACE}' rebuilt and verified (profile: ${target_profile})."
+  return 0
+}
+
+apply_obfs_profile() {
+  local target_profile="$1"
+  local client_count="$2"
+
+  _run_backup || return 1
+  if [[ -n "$LAST_BACKUP_ARCHIVE" ]]; then
+    echo "::: One-click restore command: piawg -rs $(basename "$LAST_BACKUP_ARCHIVE")"
+  fi
+
+  local new_obfs
+  new_obfs=$(generate_profile_obfs_params "$target_profile") || return 1
+  rewrite_server_obfs_params "$new_obfs" || return 1
+  mark_obfs_initialized || return 1
+
+  sync_client_confs 0
+  rebuild_awg_iface "$target_profile" || return 1
+
+  if (( client_count > 0 )); then
+    echo "::: Switched to profile '${target_profile}' ($(format_profile_label "$target_profile"))."
+    echo "::: Updated ${SYNC_UPDATED_COUNT} client config(s). Re-import or rescan via 'piawg -qr <name>' or 'piawg -s <name>'."
+  else
+    echo "::: Switched to profile '${target_profile}' (no existing clients; future 'piawg -a' will use this profile directly)."
+  fi
+}
+
+cmd_obfs() {
+  require_conf
+  local mode=""
+  local assume_yes=0
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      2.0|3.1|utr|1.5|rotate)
+        if [[ -n "$mode" ]]; then
+          err "Multiple modes specified ('$mode' and '$1')."
+          exit 1
+        fi
+        mode="$1"
+        shift
+        ;;
+      -y|--yes)
+        assume_yes=1
+        shift
+        ;;
+      -h|--help|help)
+        cat << 'OBFS_HELP'
+::: Switch AmneziaWG obfuscation profile or rotate obfuscation parameters
+:::
+::: Usage: piawg <-obfs|obfs> [2.0|3.1|utr|1.5|rotate] [-y|--yes]
+:::
+::: Profiles:
+:::   2.0     AmneziaWG 2.0 (default; official apps & mainstream routers, H1-H4 ranges + S1-S4)
+:::   3.1     AmneziaWG 3.1 (strongest anti-DPI; official apps only, HeaderProtectionKey + RandomTrailers)
+:::   utr     UniFi Travel Router compat (2.0 S1-S4 with single-integer H1-H4)
+:::   1.5     Strict AmneziaWG 1.5 (legacy compatibility, S1-S2 + single-integer H1-H4)
+:::   rotate  Keep current profile and regenerate all obfuscation parameters
+:::
+::: Options:
+:::   -y, --yes   Skip confirmation prompt (required in non-interactive mode when clients exist)
+:::   -h, --help  Show this usage dialog
+OBFS_HELP
+        exit 0
+        ;;
+      *)
+        err "Unknown argument '$1' for -obfs. Expected one of: 2.0, 3.1, utr, 1.5, rotate."
+        exit 1
+        ;;
+    esac
+  done
+
+  local current_profile target_profile client_count
+  current_profile="$(detect_obfs_profile "$CONF")"
+  client_count=$(parse_peers | wc -l || true)
+  client_count="${client_count//[[:space:]]/}"
+  client_count="${client_count:-0}"
+
+  if [[ -z "$mode" ]]; then
+    err "No profile specified. Usage: piawg -obfs <2.0|3.1|utr|1.5|rotate> [-y|--yes]"
+    exit 1
+  fi
+
+  if [[ "$mode" == "rotate" ]]; then
+    target_profile="$current_profile"
+  else
+    target_profile="$mode"
+  fi
+
+  echo "::: Current Profile : ${current_profile} ($(format_profile_label "$current_profile"))"
+  if [[ "$mode" == "rotate" ]]; then
+    echo "::: Target Action   : rotate parameters (keep profile ${target_profile})"
+  else
+    echo "::: Target Profile  : ${target_profile} ($(format_profile_label "$target_profile"))"
+  fi
+
+  if (( client_count > 0 && assume_yes == 0 )); then
+    if [[ ! -t 0 ]]; then
+      err "Switching/rotating obfuscation will disconnect ${client_count} existing client(s). Pass '-y' or '--yes' to confirm in non-interactive mode."
+      exit 1
+    fi
+    echo ""
+    echo "::: WARNING: Switching or rotating obfuscation parameters will IMMEDIATELY disconnect all ${client_count} existing client(s)!"
+    echo "::: Every client must re-import its .conf file or rescan its QR code. Do NOT run this over an active VPN session."
+    local confirm=""
+    if ! read -r -p "Proceed with backup, config update, and interface rebuild? [y/N]: " confirm; then
+      echo ""
+      echo "::: Operation cancelled."
+      exit 0
+    fi
+    if [[ ! "$confirm" =~ ^[Yy]([Ee][Ss])?$ ]]; then
+      echo "::: Operation cancelled."
+      exit 0
+    fi
+  elif (( client_count == 0 && assume_yes == 0 )) && [[ -t 0 ]]; then
+    local confirm=""
+    if ! read -r -p "No existing clients found. Proceed to apply '${target_profile}'? [Y/n]: " confirm; then
+      echo ""
+      echo "::: Operation cancelled."
+      exit 0
+    fi
+    if [[ "$confirm" =~ ^[Nn]$ ]]; then
+      echo "::: Operation cancelled."
+      exit 0
+    fi
+  fi
+
+  acquire_lock
+  apply_obfs_profile "$target_profile" "$client_count" || exit 1
 }
 
 cmd_list() {
@@ -2636,6 +3178,9 @@ cmd_remove() {
   done
 
   if (( deleted > 0 )); then
+    if [[ ! -f "$OBFS_INIT_MARKER" ]]; then
+      mark_obfs_initialized || true
+    fi
     sync_awg
   fi
 }
@@ -2698,6 +3243,11 @@ case "${1:-}" in
     [[ $EUID -ne 0 && "${PIAWG_NO_SUDO:-0}" != "1" ]] && exec sudo "$0" "$@"
     shift
     cmd_sync "$@"
+    ;;
+  -obfs|--obfs|obfs)
+    [[ $EUID -ne 0 && "${PIAWG_NO_SUDO:-0}" != "1" ]] && exec sudo "$0" "$@"
+    shift
+    cmd_obfs "$@"
     ;;
   -h|--help|help|"")
     cmd_help
