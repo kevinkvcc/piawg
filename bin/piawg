@@ -2760,8 +2760,8 @@ rebuild_awg_iface() {
   printf '%s\n' "$$" > "$RELOAD_LOCK"
   trap 'rm -f "$RELOAD_LOCK"' RETURN
 
-  "$AWG_QUICK" down "$quick_target" >/dev/null 2>&1 || true
-  if ! "$AWG_QUICK" up "$quick_target"; then
+  "$AWG_QUICK" down "$quick_target" 9>&- >/dev/null 2>&1 || true
+  if ! "$AWG_QUICK" up "$quick_target" 9>&-; then
     rm -f "$RELOAD_LOCK"
     trap - RETURN
     err "Failed to bring up interface '${IFACE}' after updating obfuscation parameters."
