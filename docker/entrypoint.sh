@@ -1145,24 +1145,32 @@ emit_sync_notices
 
 # Monitor interface & amneziawg-go process
 RELOAD_LOCK="${PIAWG_RELOAD_LOCK:-/tmp/piawg.reloading}"
+is_reload_lock_active() {
+  [[ -f "$RELOAD_LOCK" ]] || return 1
+  local rl_pid
+  rl_pid=$(cat "$RELOAD_LOCK" 2>/dev/null || true)
+  if [[ -z "$rl_pid" || ( "$rl_pid" =~ ^[0-9]+$ && -d "/proc/${rl_pid}" ) ]]; then
+    return 0
+  fi
+  rm -f "$RELOAD_LOCK" 2>/dev/null || true
+  return 1
+}
+
 while true; do
-  if [[ -f "$RELOAD_LOCK" ]]; then
-    _rl_pid=$(cat "$RELOAD_LOCK" 2>/dev/null || true)
-    if [[ -z "$_rl_pid" || ( "$_rl_pid" =~ ^[0-9]+$ && -d "/proc/${_rl_pid}" ) ]]; then
+  if ! ip link show "$IFACE" &>/dev/null; then
+    if is_reload_lock_active; then
       sleep 2 &
       SLEEP_PID=$!
       wait "$SLEEP_PID" || true
       SLEEP_PID=""
       continue
     fi
-    rm -f "$RELOAD_LOCK" 2>/dev/null || true
-  fi
-  if ! ip link show "$IFACE" &>/dev/null; then
-    if [[ -f "$RELOAD_LOCK" ]]; then
-      sleep 2 &
-      SLEEP_PID=$!
-      wait "$SLEEP_PID" || true
-      SLEEP_PID=""
+    # Grace re-check after 2s to guard against TOCTOU around reload lock creation/removal
+    sleep 2 &
+    SLEEP_PID=$!
+    wait "$SLEEP_PID" || true
+    SLEEP_PID=""
+    if is_reload_lock_active || ip link show "$IFACE" &>/dev/null; then
       continue
     fi
     log "ERROR: Interface ${IFACE} disappeared. Exiting so Docker can restart."

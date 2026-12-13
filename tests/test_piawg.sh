@@ -1025,6 +1025,12 @@ case "$action" in
     ;;
   up)
     cp "$target" "$OBFS_LIVE_CONF"
+    if [[ -n "${MOCK_BG_PIDFILE:-}" ]]; then
+      # Simulate amneziawg-go background daemon and verify stdin is detached from PTY
+      [[ ! -t 0 ]] && echo "stdin_not_tty" > "${MOCK_BG_PIDFILE}.tty"
+      (sleep 30) </dev/null >/dev/null 2>&1 &
+      echo "$!" > "$MOCK_BG_PIDFILE"
+    fi
     exit 0
     ;;
   strip)
@@ -1443,6 +1449,99 @@ echo "$obfs_utr_out" | grep -q "IMMEDIATELY disconnect" || fail "interactive pia
 [[ "$(grep -cE '^H[1-4] = [0-9]+$' "$P2_PTY20_DIR/configs/pty_second.conf")" == "4" ]] || fail "interactive piawg -obfs option 3 did not sync utr to client"
 
 pass "piawg Phase 2 (PTY first-time onboarding, interactive -obfs menu hiding 1.5, non-TTY fallback & .obfs_initialized persistence)"
+
+# 23. rebuild_awg_iface awg-quick output filter: hides userspace-fallback boilerplate while preserving real errors & exit codes
+FILTER_OBFS_QUICK="$TMP_ROOT/mock_obfs_quick_filter"
+cat << 'EOF' > "$FILTER_OBFS_QUICK"
+#!/bin/bash
+action="${1:-}"
+target="${2:-}"
+if [[ -f "$OBFS_RELOAD_LOCK" ]]; then
+  echo "$action" >> "$OBFS_LOCK_SEEN"
+fi
+cat << 'OUT' >&2
+[#] ip link add awg0 type amneziawg
+Error: Unknown device type.
+[!] Missing WireGuard (Amnezia VPN) kernel module. Falling back to slow userspace implementation.
+[#] amneziawg-go awg0
+┌──────────────────────────────────────────────────────────────┐
+│       Running amneziawg-go is not required because this      │
+└──────────────────────────────────────────────────────────────┘
+[#] awg setconf awg0 /dev/fd/63
+[#] ip link set mtu 1350 up dev awg0
+OUT
+case "$action" in
+  down)
+    rm -f "$OBFS_LIVE_CONF"
+    exit 0
+    ;;
+  up)
+    if [[ "${MOCK_QUICK_FAIL:-0}" == "1" ]]; then
+      echo "REAL_ERROR: invalid PostUp rule on obfs rebuild" >&2
+      exit 2
+    fi
+    cp "$target" "$OBFS_LIVE_CONF"
+    if [[ -n "${MOCK_BG_PIDFILE:-}" ]]; then
+      # Simulate amneziawg-go background daemon and verify stdin is detached from PTY
+      [[ ! -t 0 ]] && echo "stdin_not_tty" > "${MOCK_BG_PIDFILE}.tty"
+      (sleep 30) </dev/null >/dev/null 2>&1 &
+      echo "$!" > "$MOCK_BG_PIDFILE"
+    fi
+    exit 0
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+EOF
+chmod +x "$FILTER_OBFS_QUICK"
+
+FLT_DIR="$TMP_ROOT/obfs_filter_test"
+PIAWG_ENTRYPOINT_INIT_ONLY=1 PIAWG_DIR="$FLT_DIR" PIAWG_HOST="vpn.example.com" PIAWG_PORT="443" REAL_AWG="$OBFS_BIN/awg" "$ENTRYPOINT_BIN" >/dev/null
+cp "$FLT_DIR/awg0.conf" "$OBFS_LIVE_CONF"
+rm -f "$OBFS_LOCK_SEEN"
+
+flt_ok_out=$(
+  PATH="$OBFS_BIN:$PATH" OBFS_LIVE_CONF="$OBFS_LIVE_CONF" OBFS_RELOAD_LOCK="$OBFS_RELOAD_LOCK" \
+  OBFS_LOCK_SEEN="$OBFS_LOCK_SEEN" PIAWG_RELOAD_LOCK="$OBFS_RELOAD_LOCK" PIAWG_TEST_DOCKER=1 \
+  PIAWG_SKIP_SYNC=0 PIAWG_DIR="$FLT_DIR" REAL_AWG="$OBFS_BIN/awg" AWG_QUICK="$FILTER_OBFS_QUICK" \
+  "$PIAWG_BIN" -obfs 3.1 -y 2>&1
+)
+! echo "$flt_ok_out" | grep -q "Unknown device type" || fail "rebuild_awg_iface filter leaked 'Unknown device type'"
+! echo "$flt_ok_out" | grep -q "Missing WireGuard" || fail "rebuild_awg_iface filter leaked kmod warning"
+! echo "$flt_ok_out" | grep -q "Running amneziawg-go is not required" || fail "rebuild_awg_iface filter leaked amneziawg-go box"
+echo "$flt_ok_out" | grep -q "\[#\] amneziawg-go awg0" || fail "rebuild_awg_iface filter stripped legitimate amneziawg-go line"
+echo "$flt_ok_out" | grep -q "ip link set mtu 1350 up dev awg0" || fail "rebuild_awg_iface filter stripped legitimate ip link line"
+
+flt_fail_rc=0
+flt_fail_out=$(
+  MOCK_QUICK_FAIL=1 PATH="$OBFS_BIN:$PATH" OBFS_LIVE_CONF="$OBFS_LIVE_CONF" OBFS_RELOAD_LOCK="$OBFS_RELOAD_LOCK" \
+  OBFS_LOCK_SEEN="$OBFS_LOCK_SEEN" PIAWG_RELOAD_LOCK="$OBFS_RELOAD_LOCK" PIAWG_TEST_DOCKER=1 \
+  PIAWG_SKIP_SYNC=0 PIAWG_DIR="$FLT_DIR" REAL_AWG="$OBFS_BIN/awg" AWG_QUICK="$FILTER_OBFS_QUICK" \
+  "$PIAWG_BIN" -obfs 2.0 -y 2>&1
+) || flt_fail_rc=$?
+(( flt_fail_rc != 0 )) || fail "rebuild_awg_iface did not propagate awg-quick up failure"
+echo "$flt_fail_out" | grep -q "REAL_ERROR: invalid PostUp rule on obfs rebuild" || fail "rebuild_awg_iface hid real awg-quick error"
+echo "$flt_fail_out" | grep -q "piawg -rs" || fail "rebuild_awg_iface failure missing piawg -rs restore hint"
+[[ ! -f "$OBFS_RELOAD_LOCK" ]] || fail "rebuild_awg_iface failure left reload lock behind"
+
+# Verify background daemon spawned by awg-quick up inside a real PTY survives PTY close (setsid + SIGHUP immunity)
+BG_PIDFILE="$TMP_ROOT/mock_awg_bg.pid"
+rm -f "$BG_PIDFILE" "${BG_PIDFILE}.tty"
+PATH="$OBFS_BIN:$PATH" OBFS_LIVE_CONF="$OBFS_LIVE_CONF" OBFS_RELOAD_LOCK="$OBFS_RELOAD_LOCK" \
+  OBFS_LOCK_SEEN="$OBFS_LOCK_SEEN" PIAWG_RELOAD_LOCK="$OBFS_RELOAD_LOCK" PIAWG_TEST_DOCKER=1 \
+  PIAWG_SKIP_SYNC=0 PIAWG_DIR="$FLT_DIR" REAL_AWG="$OBFS_BIN/awg" AWG_QUICK="$FILTER_OBFS_QUICK" \
+  MOCK_BG_PIDFILE="$BG_PIDFILE" \
+  run_pty 10 "__NONE__" "$PIAWG_BIN" -obfs 3.1 -y >/dev/null
+[[ -f "${BG_PIDFILE}.tty" ]] || fail "awg-quick up inherited PTY stdin"
+bg_pid=$(cat "$BG_PIDFILE" 2>/dev/null || true)
+[[ -n "$bg_pid" ]] || fail "mock background daemon pid missing"
+sleep 0.3
+if ! kill -0 "$bg_pid" 2>/dev/null; then
+  fail "background daemon spawned by awg-quick up died after PTY closed (SIGHUP/setsid failure)"
+fi
+kill "$bg_pid" 2>/dev/null || true
+pass "rebuild_awg_iface isolates PTY/SIGHUP (setsid), filters userspace boilerplate & preserves real errors"
 
 echo ""
 echo "ALL DOCKER TESTS PASSED!"

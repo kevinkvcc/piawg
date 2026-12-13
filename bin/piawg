@@ -2751,6 +2751,46 @@ verify_awg_reload() {
   return "$verify_fail"
 }
 
+run_awg_quick_filtered() {
+  local action="$1"
+  local target="$2"
+  local has_setsid=0
+  command -v setsid &>/dev/null && has_setsid=1
+
+  # Detach from controlling PTY (setsid -w) + ignore SIGHUP + </dev/null + close flock fd 9
+  # so a background amneziawg-go daemon survives closing 'docker exec -it' / Web Console.
+  if [[ -n "${LOG_LEVEL:-}" ]]; then
+    if (( has_setsid == 1 )); then
+      (trap '' HUP; exec setsid -w "$AWG_QUICK" "$action" "$target") </dev/null 9>&-
+    else
+      (trap '' HUP; exec nohup "$AWG_QUICK" "$action" "$target") </dev/null 9>&-
+    fi
+    return $?
+  fi
+
+  local quick_log rc=0
+  quick_log=$(mktemp "${TMPDIR:-/tmp}/piawg-quick.XXXXXX")
+  if (( has_setsid == 1 )); then
+    (trap '' HUP; exec setsid -w "$AWG_QUICK" "$action" "$target") </dev/null 9>&- >"$quick_log" 2>&1 || rc=$?
+  else
+    (trap '' HUP; exec nohup "$AWG_QUICK" "$action" "$target") </dev/null 9>&- >"$quick_log" 2>&1 || rc=$?
+  fi
+
+  # Filter expected userspace-fallback boilerplate on hosts without amneziawg kmod
+  # (using byte-safe index() for full mawk/gawk compatibility), while preserving all real errors.
+  awk -v iface="$IFACE" '
+    $0 == "[#] ip link add " iface " type amneziawg" { next }
+    $0 == "Error: Unknown device type." { next }
+    index($0, "[!] Missing WireGuard (Amnezia VPN) kernel module.") == 1 { next }
+    index($0, "┌───") == 1 { in_box = 1; next }
+    in_box && index($0, "└───") == 1 { in_box = 0; next }
+    in_box { next }
+    { print }
+  ' "$quick_log"
+  rm -f "$quick_log"
+  return "$rc"
+}
+
 rebuild_awg_iface() {
   local target_profile="$1"
   if [[ "${PIAWG_SKIP_SYNC:-0}" == "1" ]]; then
@@ -2769,8 +2809,8 @@ rebuild_awg_iface() {
   printf '%s\n' "$$" > "$RELOAD_LOCK"
   trap 'rm -f "$RELOAD_LOCK"' RETURN
 
-  "$AWG_QUICK" down "$quick_target" 9>&- >/dev/null 2>&1 || true
-  if ! "$AWG_QUICK" up "$quick_target" 9>&-; then
+  run_awg_quick_filtered down "$quick_target" || true
+  if ! run_awg_quick_filtered up "$quick_target"; then
     rm -f "$RELOAD_LOCK"
     trap - RETURN
     err "Failed to bring up interface '${IFACE}' after updating obfuscation parameters."
