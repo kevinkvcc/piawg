@@ -1301,5 +1301,148 @@ PIAWG_TEST_DOCKER=1 PIAWG_DIR="$LEG_DIR" PIAWG_SKIP_SYNC=1 REAL_AWG="$OBFS_BIN/a
 
 pass "piawg -obfs Phase 1 (0-client tolerance, non-TTY guard, 2.0/3.1/1.5/utr/rotate matrix, STUN I1, live reload verify, -d profiles & .obfs_initialized backup/restore)"
 
+# 22. Phase 2: piawg -a first-time onboarding (TTY PTY), interactive piawg -obfs menu (1.5 hidden), non-TTY fallback & .obfs_initialized persistence
+P2_NONTTY_DIR="$TMP_ROOT/p2_nontty"
+PIAWG_ENTRYPOINT_INIT_ONLY=1 PIAWG_DIR="$P2_NONTTY_DIR" PIAWG_HOST="vpn.example.com" PIAWG_PORT="443" REAL_AWG="$OBFS_BIN/awg" "$ENTRYPOINT_BIN" >/dev/null
+[[ ! -f "$P2_NONTTY_DIR/.obfs_initialized" ]] || fail "fresh dir should not have .obfs_initialized"
+
+# 22a. Non-TTY piawg -a <name> WITHOUT -y must not hang or fail on EOF, uses default 2.0, and writes .obfs_initialized
+PIAWG_DIR="$P2_NONTTY_DIR" PIAWG_SKIP_SYNC=1 REAL_AWG="$OBFS_BIN/awg" "$PIAWG_BIN" -a nontty1 </dev/null >/dev/null
+[[ -f "$P2_NONTTY_DIR/configs/nontty1.conf" ]] || fail "non-TTY piawg -a without -y did not create client"
+[[ -f "$P2_NONTTY_DIR/.obfs_initialized" ]] || fail "non-TTY piawg -a did not write .obfs_initialized"
+[[ "$(grep -cE '^H[1-4] = [0-9]+-[0-9]+$' "$P2_NONTTY_DIR/configs/nontty1.conf")" == "4" ]] || fail "non-TTY piawg -a did not use default 2.0 profile"
+
+# Removing all clients keeps .obfs_initialized intact
+PIAWG_DIR="$P2_NONTTY_DIR" PIAWG_SKIP_SYNC=1 REAL_AWG="$OBFS_BIN/awg" "$PIAWG_BIN" -r nontty1 -y >/dev/null
+[[ -f "$P2_NONTTY_DIR/.obfs_initialized" ]] || fail "removing all clients deleted .obfs_initialized"
+
+# Helper to run piawg inside a real PTY with scripted inputs
+run_pty() {
+  python3 - "$@" << 'PY'
+import os, pty, select, subprocess, sys, time
+
+timeout = float(sys.argv[1])
+inputs = sys.argv[2].split("|") if sys.argv[2] != "__NONE__" else []
+cmd = sys.argv[3:]
+
+master, slave = pty.openpty()
+proc = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, close_fds=True)
+os.close(slave)
+
+out = bytearray()
+input_idx = 0
+deadline = time.monotonic() + timeout
+last_read = time.monotonic()
+
+try:
+    while True:
+        if time.monotonic() > deadline:
+            proc.kill()
+            sys.stderr.write("PTY_TIMEOUT\n")
+            sys.stdout.buffer.write(out)
+            sys.exit(124)
+        r, _, _ = select.select([master], [], [], 0.1)
+        if r:
+            try:
+                chunk = os.read(master, 4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            out.extend(chunk)
+            last_read = time.monotonic()
+        else:
+            if proc.poll() is not None:
+                break
+            if input_idx < len(inputs) and (time.monotonic() - last_read) >= 0.15:
+                os.write(master, (inputs[input_idx] + "\n").encode())
+                input_idx += 1
+                last_read = time.monotonic()
+finally:
+    os.close(master)
+
+rc = proc.wait()
+sys.stdout.buffer.write(out)
+sys.exit(rc)
+PY
+}
+
+# 22b. Real-TTY piawg -a first-time onboarding: choose 3.1 -> switches & rebuilds without disconnect warning, hides 1.5
+P2_PTY31_DIR="$TMP_ROOT/p2_pty31"
+PIAWG_ENTRYPOINT_INIT_ONLY=1 PIAWG_DIR="$P2_PTY31_DIR" PIAWG_HOST="vpn.example.com" PIAWG_PORT="443" REAL_AWG="$OBFS_BIN/awg" "$ENTRYPOINT_BIN" >/dev/null
+cp "$P2_PTY31_DIR/awg0.conf" "$OBFS_LIVE_CONF"
+rm -f "$OBFS_LOCK_SEEN"
+
+pty31_out=$(
+  PATH="$OBFS_BIN:$PATH" OBFS_LIVE_CONF="$OBFS_LIVE_CONF" OBFS_RELOAD_LOCK="$OBFS_RELOAD_LOCK" \
+  OBFS_LOCK_SEEN="$OBFS_LOCK_SEEN" PIAWG_RELOAD_LOCK="$OBFS_RELOAD_LOCK" PIAWG_TEST_DOCKER=1 \
+  PIAWG_SKIP_SYNC=0 PIAWG_DIR="$P2_PTY31_DIR" REAL_AWG="$OBFS_BIN/awg" AWG_QUICK="$OBFS_BIN/awg-quick" \
+  run_pty 10 "2|n" "$PIAWG_BIN" -a pty31
+)
+echo "$pty31_out" | grep -q "First-Time Obfuscation Profile Setup" || fail "PTY piawg -a did not show first-time setup menu"
+echo "$pty31_out" | grep -q "not a separate protocol" || fail "PTY piawg -a menu missing utr clarification"
+echo "$pty31_out" | grep -q "piawg -obfs" || fail "PTY piawg -a menu missing piawg -obfs tip"
+! echo "$pty31_out" | grep -qE "1\.5" || fail "PTY piawg -a menu leaked hidden 1.5 option"
+! echo "$pty31_out" | grep -q "IMMEDIATELY disconnect" || fail "PTY piawg -a 0-client switch showed disconnect warning"
+grep -q "down" "$OBFS_LOCK_SEEN" && grep -q "up" "$OBFS_LOCK_SEEN" || fail "PTY piawg -a choosing 3.1 did not rebuild interface"
+[[ -f "$P2_PTY31_DIR/.obfs_initialized" ]] || fail "PTY piawg -a choosing 3.1 did not write .obfs_initialized"
+grep -q "^HeaderProtectionKey = MOCK_HPK_" "$P2_PTY31_DIR/configs/pty31.conf" || fail "PTY piawg -a client did not get 3.1 HeaderProtectionKey"
+
+# 22c. Real-TTY piawg -a first-time onboarding: press Enter -> keeps 2.0 WITHOUT rebuilding interface
+P2_PTY20_DIR="$TMP_ROOT/p2_pty20"
+PIAWG_ENTRYPOINT_INIT_ONLY=1 PIAWG_DIR="$P2_PTY20_DIR" PIAWG_HOST="vpn.example.com" PIAWG_PORT="443" REAL_AWG="$OBFS_BIN/awg" "$ENTRYPOINT_BIN" >/dev/null
+cp "$P2_PTY20_DIR/awg0.conf" "$OBFS_LIVE_CONF"
+rm -f "$OBFS_LOCK_SEEN"
+
+pty20_out=$(
+  PATH="$OBFS_BIN:$PATH" OBFS_LIVE_CONF="$OBFS_LIVE_CONF" OBFS_RELOAD_LOCK="$OBFS_RELOAD_LOCK" \
+  OBFS_LOCK_SEEN="$OBFS_LOCK_SEEN" PIAWG_RELOAD_LOCK="$OBFS_RELOAD_LOCK" PIAWG_TEST_DOCKER=1 \
+  PIAWG_SKIP_SYNC=0 PIAWG_DIR="$P2_PTY20_DIR" REAL_AWG="$OBFS_BIN/awg" AWG_QUICK="$OBFS_BIN/awg-quick" \
+  run_pty 10 "|n" "$PIAWG_BIN" -a pty20
+)
+echo "$pty20_out" | grep -q "First-Time Obfuscation Profile Setup" || fail "PTY piawg -a (Enter) did not show first-time setup menu"
+[[ ! -f "$OBFS_LOCK_SEEN" ]] || fail "PTY piawg -a (Enter keeping 2.0) unexpectedly rebuilt interface"
+[[ -f "$P2_PTY20_DIR/.obfs_initialized" ]] || fail "PTY piawg -a (Enter) did not write .obfs_initialized"
+[[ "$(grep -cE '^H[1-4] = [0-9]+-[0-9]+$' "$P2_PTY20_DIR/configs/pty20.conf")" == "4" ]] || fail "PTY piawg -a (Enter) did not keep 2.0 profile"
+
+# Delete all clients -> re-running piawg -a in real PTY must NOT ask protocol again
+PIAWG_DIR="$P2_PTY20_DIR" PIAWG_SKIP_SYNC=1 REAL_AWG="$OBFS_BIN/awg" "$PIAWG_BIN" -r pty20 -y >/dev/null
+pty_repeat_out=$(
+  PIAWG_DIR="$P2_PTY20_DIR" PIAWG_SKIP_SYNC=1 REAL_AWG="$OBFS_BIN/awg" \
+  run_pty 10 "n" "$PIAWG_BIN" -a pty_second
+)
+! echo "$pty_repeat_out" | grep -q "First-Time Obfuscation Profile Setup" || fail "PTY piawg -a re-prompted after deleting all clients despite .obfs_initialized"
+[[ -f "$P2_PTY20_DIR/configs/pty_second.conf" ]] || fail "PTY second client not created"
+
+# 22d. Real-TTY piawg -a after piawg -obfs 3.1 -y does NOT prompt again and inherits 3.1
+P2_AFTER_OBFS_DIR="$TMP_ROOT/p2_after_obfs"
+PIAWG_ENTRYPOINT_INIT_ONLY=1 PIAWG_DIR="$P2_AFTER_OBFS_DIR" PIAWG_HOST="vpn.example.com" PIAWG_PORT="443" REAL_AWG="$OBFS_BIN/awg" "$ENTRYPOINT_BIN" >/dev/null
+PIAWG_TEST_DOCKER=1 PIAWG_DIR="$P2_AFTER_OBFS_DIR" PIAWG_SKIP_SYNC=1 REAL_AWG="$OBFS_BIN/awg" "$PIAWG_BIN" -obfs 3.1 -y >/dev/null
+pty_after_out=$(
+  PIAWG_DIR="$P2_AFTER_OBFS_DIR" PIAWG_SKIP_SYNC=1 REAL_AWG="$OBFS_BIN/awg" \
+  run_pty 10 "n" "$PIAWG_BIN" -a after31
+)
+! echo "$pty_after_out" | grep -q "First-Time Obfuscation Profile Setup" || fail "PTY piawg -a prompted after piawg -obfs 3.1 -y"
+grep -q "^HeaderProtectionKey = MOCK_HPK_" "$P2_AFTER_OBFS_DIR/configs/after31.conf" || fail "PTY piawg -a after -obfs 3.1 did not inherit 3.1"
+
+# 22e. Real-TTY interactive piawg -obfs menu hides 1.5, labels utr, warns on existing clients, and switches cleanly
+obfs_cancel_out=$(
+  PIAWG_DIR="$P2_PTY20_DIR" PIAWG_SKIP_SYNC=1 REAL_AWG="$OBFS_BIN/awg" \
+  run_pty 10 "q" "$PIAWG_BIN" -obfs
+)
+echo "$obfs_cancel_out" | grep -q "1) 2.0" && echo "$obfs_cancel_out" | grep -q "2) 3.1" && echo "$obfs_cancel_out" | grep -q "3) utr" && echo "$obfs_cancel_out" | grep -q "4) rotate" || fail "interactive piawg -obfs menu missing expected 4 options"
+echo "$obfs_cancel_out" | grep -q "not a separate protocol" || fail "interactive piawg -obfs menu missing utr clarification"
+! echo "$obfs_cancel_out" | grep -qE "1\.5" || fail "interactive piawg -obfs menu leaked hidden 1.5 option"
+
+obfs_utr_out=$(
+  PIAWG_TEST_DOCKER=1 PIAWG_DIR="$P2_PTY20_DIR" PIAWG_SKIP_SYNC=1 REAL_AWG="$OBFS_BIN/awg" \
+  run_pty 10 "3|y" "$PIAWG_BIN" -obfs
+)
+echo "$obfs_utr_out" | grep -q "IMMEDIATELY disconnect" || fail "interactive piawg -obfs did not show disconnect warning when clients exist"
+[[ "$(grep -cE '^H[1-4] = [0-9]+$' "$P2_PTY20_DIR/awg0.conf")" == "4" ]] || fail "interactive piawg -obfs option 3 did not switch to utr"
+[[ "$(grep -cE '^H[1-4] = [0-9]+$' "$P2_PTY20_DIR/configs/pty_second.conf")" == "4" ]] || fail "interactive piawg -obfs option 3 did not sync utr to client"
+
+pass "piawg Phase 2 (PTY first-time onboarding, interactive -obfs menu hiding 1.5, non-TTY fallback & .obfs_initialized persistence)"
+
 echo ""
 echo "ALL DOCKER TESTS PASSED!"

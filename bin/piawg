@@ -1235,7 +1235,7 @@ cmd_add() {
 :::  -n, --name <name>     Client name
 :::      --psk             Generate a PresharedKey (default from setupVars.conf)
 :::      --no-psk          Skip PresharedKey generation for this client
-:::  -y, --yes             Non-interactive (skip QR prompt)
+:::  -y, --yes             Non-interactive (skip first-time profile and QR prompts)
 :::  -h, --help            Show this help dialog
 ADD_HELP
         exit 0
@@ -1257,7 +1257,11 @@ ADD_HELP
   done
 
   if [[ -z "$dev" ]]; then
-    read -rp "Enter a Name for the Client: " dev
+    if [[ ! -t 0 ]]; then
+      err "Client name is required in non-interactive mode."
+      exit 1
+    fi
+    read -rp "Enter a Name for the Client: " dev || true
   fi
   validate_client_name "$dev" || exit 1
 
@@ -1273,6 +1277,10 @@ ADD_HELP
   if [[ -z "$srv_pub_file" ]]; then
     err "Server public key not found in '$KEYS_DIR/server_pub' or '$DIR/server_public.key'."
     exit 1
+  fi
+
+  if [[ "$auto_qr" != "n" ]]; then
+    prompt_first_obfs_setup || exit 1
   fi
 
   SUBNET="$(get_server_subnet)"
@@ -1383,13 +1391,16 @@ ADD_HELP
 
   echo "::: Updated server config"
   sync_awg
+  if [[ ! -f "$OBFS_INIT_MARKER" ]]; then
+    mark_obfs_initialized || true
+  fi
   echo "::: Client '${dev}' created (IP: ${SUBNET}.${next_ip}, MTU: ${server_mtu}, PSK: $([[ -n "$psk_key" ]] && echo "enabled" || echo "disabled"))."
   echo "::: Config file: $client_conf"
   export_client_conf "$client_conf" "$dev"
 
-  if [[ "$auto_qr" != "n" ]]; then
-    local show_qr
-    read -rp "Display QR code now? [Y/n]: " show_qr
+  if [[ "$auto_qr" != "n" && -t 0 ]]; then
+    local show_qr=""
+    read -rp "Display QR code now? [Y/n]: " show_qr || show_qr="n"
     if [[ ! "$show_qr" =~ ^[Nn]$ ]]; then
       print_qr "$client_conf"
     fi
@@ -2805,6 +2816,60 @@ apply_obfs_profile() {
   fi
 }
 
+has_any_client() {
+  if [[ -n "$(parse_peers)" ]]; then
+    return 0
+  fi
+  if [[ -d "$CONFIGS_DIR" ]]; then
+    local _cf
+    for _cf in "$CONFIGS_DIR"/*.conf; do
+      [[ -e "$_cf" ]] && return 0
+    done
+  fi
+  return 1
+}
+
+prompt_first_obfs_setup() {
+  [[ ! -f "$OBFS_INIT_MARKER" ]] || return 0
+  has_any_client && return 0
+  [[ -t 0 ]] || return 0
+
+  local cur_prof selected="" choice=""
+  cur_prof="$(detect_obfs_profile "$CONF")"
+  echo ""
+  echo "::: First-Time Obfuscation Profile Setup :::"
+  echo "::: Current server profile: ${cur_prof} ($(format_profile_label "$cur_prof"))"
+  echo ""
+  echo "  1) 2.0 — AmneziaWG 2.0 (default; official apps & mainstream routers)"
+  echo "  2) 3.1 — AmneziaWG 3.1 (strongest anti-DPI; official apps only)"
+  echo "  3) utr — UniFi Travel Router compat (not a separate protocol; 2.0 S1-S4 with single-integer H1-H4)"
+  echo ""
+  echo "::: Tip: You can change the protocol mode anytime later with 'piawg -obfs';"
+  echo "::: existing client identities and configs will be preserved with automatic backup and sync."
+  echo ""
+  if ! read -r -p "Select protocol profile [1-3, Enter to keep ${cur_prof}]: " choice; then
+    echo ""
+    choice=""
+  fi
+  choice="${choice//[[:space:]]/}"
+  case "$choice" in
+    "")    selected="$cur_prof" ;;
+    1|2.0) selected="2.0" ;;
+    2|3.1) selected="3.1" ;;
+    3|utr) selected="utr" ;;
+    *)
+      err "Invalid selection '${choice}'. Choose 1-3 (2.0, 3.1, utr) or press Enter to keep '${cur_prof}'."
+      return 1
+      ;;
+  esac
+
+  if [[ "$selected" != "$cur_prof" ]]; then
+    apply_obfs_profile "$selected" 0 || return 1
+  else
+    mark_obfs_initialized || return 1
+  fi
+}
+
 cmd_obfs() {
   require_conf
   local mode=""
@@ -2857,8 +2922,39 @@ OBFS_HELP
   client_count="${client_count:-0}"
 
   if [[ -z "$mode" ]]; then
-    err "No profile specified. Usage: piawg -obfs <2.0|3.1|utr|1.5|rotate> [-y|--yes]"
-    exit 1
+    if [[ ! -t 0 ]]; then
+      err "No profile specified in non-interactive mode. Usage: piawg -obfs <2.0|3.1|utr|1.5|rotate> [-y|--yes]"
+      exit 1
+    fi
+    echo "::: AmneziaWG Obfuscation Profile Manager :::"
+    echo "::: Current Profile: ${current_profile} ($(format_profile_label "$current_profile"))"
+    echo ""
+    echo "  1) 2.0     — AmneziaWG 2.0 (default; official apps & mainstream routers, H1-H4 ranges + S1-S4)"
+    echo "  2) 3.1     — AmneziaWG 3.1 (strongest anti-DPI; official apps only, HeaderProtectionKey + RandomTrailers + random timers)"
+    echo "  3) utr     — UniFi Travel Router compat (not a separate protocol; 2.0 S1-S4 with single-integer H1-H4)"
+    echo "  4) rotate  — Keep current profile (${current_profile}), regenerate all obfuscation parameters"
+    echo ""
+    local choice=""
+    if ! read -r -p "Select option [1-4, or q to cancel]: " choice; then
+      echo ""
+      echo "::: Operation cancelled."
+      exit 0
+    fi
+    choice="${choice//[[:space:]]/}"
+    case "$choice" in
+      1|2.0)    mode="2.0" ;;
+      2|3.1)    mode="3.1" ;;
+      3|utr)    mode="utr" ;;
+      4|rotate) mode="rotate" ;;
+      ""|q|Q)
+        echo "::: Operation cancelled."
+        exit 0
+        ;;
+      *)
+        err "Invalid selection '${choice}'. Choose 1-4 (2.0, 3.1, utr, rotate)."
+        exit 1
+        ;;
+    esac
   fi
 
   if [[ "$mode" == "rotate" ]]; then
