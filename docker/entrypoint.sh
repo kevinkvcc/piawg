@@ -543,8 +543,8 @@ for b_min, b_max in bands:
     h_ranges.append(f"{lo}-{hi}")
 
 jc = secrets.randbelow(4) + 3          # 3..6
-jmin = secrets.randbelow(41) + 10      # 10..50
-jmax = secrets.randbelow(120 - jmin + 1) + jmin  # jmin..120
+jmin = secrets.randbelow(41) + 10                        # 10..50
+jmax = secrets.randbelow(120 - (jmin + 10) + 1) + jmin + 10  # (jmin+10)..120
 
 while True:
     s1 = secrets.randbelow(101) + 15   # 15..115

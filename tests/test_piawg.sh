@@ -1207,7 +1207,7 @@ for stale_i in ("I2", "I3", "I4", "I5"):
     assert stale_i not in srv, f"Stale {stale_i} present in {prof}"
 
 jc, jmin, jmax = int(srv["Jc"]), int(srv["Jmin"]), int(srv["Jmax"])
-assert 3 <= jc <= 6 and 10 <= jmin <= jmax <= 120, f"Invalid J params: {jc}, {jmin}, {jmax}"
+assert 3 <= jc <= 6 and 10 <= jmin <= 50 and jmin + 10 <= jmax <= 120 and jmin < jmax, f"Invalid J params: {jc}, {jmin}, {jmax}"
 
 if prof == "3.1":
     req = {"Jc", "Jmin", "Jmax", "S1", "S2", "S3", "S4", "H1", "H2", "H3", "H4", "I1",
@@ -1542,6 +1542,103 @@ if ! kill -0 "$bg_pid" 2>/dev/null; then
 fi
 kill "$bg_pid" 2>/dev/null || true
 pass "rebuild_awg_iface isolates PTY/SIGHUP (setsid), filters userspace boilerplate & preserves real errors"
+
+# 25. Jmin/Jmax bounds verification across repeated runs (50 iterations) for all profiles + entrypoint.sh
+python3 - "$PIAWG_BIN" "$ENTRYPOINT_BIN" "$OBFS_BIN/awg" << 'PY'
+import re, subprocess, sys
+
+piawg_bin, entrypoint_bin, mock_awg = sys.argv[1], sys.argv[2], sys.argv[3]
+
+def extract_func(path, name):
+    with open(path, "r", encoding="utf-8") as f:
+        lines = f.readlines()
+    out, capturing = [], False
+    for line in lines:
+        if re.match(rf"^{re.escape(name)}\(\)\s*\{{", line):
+            capturing = True
+        if capturing:
+            out.append(line)
+            if line.strip() == "}":
+                break
+    assert out, f"Function {name} not found in {path}"
+    return "".join(out)
+
+piawg_fn = extract_func(piawg_bin, "generate_profile_obfs_params")
+entry_fn = extract_func(entrypoint_bin, "generate_obfs_params")
+
+def check_j_bounds(output, label):
+    vals = {}
+    for line in output.splitlines():
+        m = re.match(r"^(Jmin|Jmax)\s*=\s*(\d+)\s*$", line.strip())
+        if m:
+            vals[m.group(1)] = int(m.group(2))
+    assert "Jmin" in vals and "Jmax" in vals, f"{label}: missing Jmin/Jmax in output"
+    jmin, jmax = vals["Jmin"], vals["Jmax"]
+    assert 10 <= jmin <= 50, f"{label}: Jmin={jmin} out of 10..50"
+    assert jmin + 10 <= jmax <= 120, f"{label}: Jmax={jmax} out of ({jmin}+10)..120"
+    assert jmin < jmax, f"{label}: Jmin={jmin} not strictly < Jmax={jmax}"
+
+# 50 iterations per profile in bin/piawg
+for prof in ("2.0", "3.1", "utr", "1.5"):
+    script = f'REAL_AWG="{mock_awg}"\nerr() {{ echo "$*" >&2; }}\n{piawg_fn}\nfor _i in $(seq 1 50); do generate_profile_obfs_params "{prof}"; echo "---"; done\n'
+    res = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=True)
+    blocks = [b for b in res.stdout.split("---\n") if b.strip()]
+    assert len(blocks) == 50, f"piawg {prof}: expected 50 blocks, got {len(blocks)}"
+    for idx, blk in enumerate(blocks):
+        check_j_bounds(blk, f"piawg/{prof}#{idx+1}")
+
+# 50 iterations in docker/entrypoint.sh
+entry_script = f'{entry_fn}\nfor _i in $(seq 1 50); do generate_obfs_params; echo "---"; done\n'
+res = subprocess.run(["bash", "-c", entry_script], capture_output=True, text=True, check=True)
+blocks = [b for b in res.stdout.split("---\n") if b.strip()]
+assert len(blocks) == 50, f"entrypoint: expected 50 blocks, got {len(blocks)}"
+for idx, blk in enumerate(blocks):
+    check_j_bounds(blk, f"entrypoint#{idx+1}")
+PY
+pass "Jmin/Jmax bounds verified across 50 iterations for all profiles (2.0, 3.1, utr, 1.5) and entrypoint.sh"
+
+# 26. cmd_restore cross-profile warning & need_restart=1 preservation (no rebuild_awg_iface)
+RS_PROF_DIR="$TMP_ROOT/restore_prof_warn"
+PIAWG_ENTRYPOINT_INIT_ONLY=1 PIAWG_DIR="$RS_PROF_DIR" PIAWG_HOST="vpn.example.com" PIAWG_PORT="443" REAL_AWG="$OBFS_BIN/awg" "$ENTRYPOINT_BIN" >/dev/null
+cp "$RS_PROF_DIR/awg0.conf" "$OBFS_LIVE_CONF"
+PIAWG_TEST_DOCKER=1 PIAWG_DIR="$RS_PROF_DIR" PIAWG_SKIP_SYNC=1 REAL_AWG="$OBFS_BIN/awg" "$PIAWG_BIN" -bk >/dev/null
+bk_20_file=$(find "$RS_PROF_DIR/backups" -maxdepth 1 -type f -name 'piawg-backup-*.tgz' | head -n 1)
+[[ -n "$bk_20_file" ]] || fail "failed to create initial 2.0 backup for cross-profile restore test"
+bk_20_name=$(basename "$bk_20_file")
+
+# Switch live config from 2.0 -> 3.1
+PATH="$OBFS_BIN:$PATH" OBFS_LIVE_CONF="$OBFS_LIVE_CONF" OBFS_RELOAD_LOCK="$OBFS_RELOAD_LOCK" \
+  OBFS_LOCK_SEEN="$OBFS_LOCK_SEEN" PIAWG_RELOAD_LOCK="$OBFS_RELOAD_LOCK" PIAWG_TEST_DOCKER=1 \
+  PIAWG_SKIP_SYNC=0 PIAWG_DIR="$RS_PROF_DIR" REAL_AWG="$OBFS_BIN/awg" AWG_QUICK="$OBFS_BIN/awg-quick" \
+  "$PIAWG_BIN" -obfs 3.1 -y >/dev/null
+
+# Sentinel awg-quick to prove cmd_restore does NOT invoke rebuild_awg_iface
+NO_REBUILD_QUICK="$TMP_ROOT/no_rebuild_awg_quick"
+cat > "$NO_REBUILD_QUICK" << 'EOF'
+#!/usr/bin/env bash
+echo "UNEXPECTED_AWG_QUICK_CALL" >&2
+exit 99
+EOF
+chmod +x "$NO_REBUILD_QUICK"
+
+rs_cross_out=$(
+  PIAWG_TEST_DOCKER=1 PIAWG_DIR="$RS_PROF_DIR" PIAWG_SKIP_SYNC=1 \
+  REAL_AWG="$OBFS_BIN/awg" AWG_QUICK="$NO_REBUILD_QUICK" \
+  "$PIAWG_BIN" -rs "$bk_20_name" -y 2>&1
+)
+echo "$rs_cross_out" | grep -q "WARNING: Obfuscation profile will change: 3.1 -> 2.0" || fail "cmd_restore missing cross-profile warning (got: $rs_cross_out)"
+echo "$rs_cross_out" | grep -q "container/service restart required to apply all changes" || fail "cmd_restore did not preserve need_restart=1 warning (got: $rs_cross_out)"
+echo "$rs_cross_out" | grep -q "piawg -obfs" || fail "cmd_restore missing post-restore piawg -obfs reminder (got: $rs_cross_out)"
+! echo "$rs_cross_out" | grep -q "UNEXPECTED_AWG_QUICK_CALL" || fail "cmd_restore unexpectedly called awg-quick/rebuild_awg_iface"
+
+# Same-profile restore (2.0 -> 2.0) must NOT print cross-profile warning
+rs_same_out=$(
+  PIAWG_TEST_DOCKER=1 PIAWG_DIR="$RS_PROF_DIR" PIAWG_SKIP_SYNC=1 \
+  REAL_AWG="$OBFS_BIN/awg" AWG_QUICK="$NO_REBUILD_QUICK" \
+  "$PIAWG_BIN" -rs "$bk_20_name" -y 2>&1
+)
+! echo "$rs_same_out" | grep -q "Obfuscation profile will change" || fail "cmd_restore printed spurious cross-profile warning on same-profile restore"
+pass "cmd_restore prints cross-profile warning (3.1 -> 2.0), piawg -obfs note & preserves need_restart=1 flow"
 
 echo ""
 echo "ALL DOCKER TESTS PASSED!"

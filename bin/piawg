@@ -2145,6 +2145,16 @@ PY
     exit 1
   fi
 
+  local cur_obfs_profile bk_obfs_profile obfs_profile_changed=0
+  if [[ -f "$CONF" ]]; then
+    cur_obfs_profile="$(detect_obfs_profile "$CONF")"
+    bk_obfs_profile="$(detect_obfs_profile "${stage_dir}/${IFACE}.conf")"
+    if [[ "$cur_obfs_profile" != "$bk_obfs_profile" ]]; then
+      obfs_profile_changed=1
+      echo "::: WARNING: Obfuscation profile will change: ${cur_obfs_profile} -> ${bk_obfs_profile}"
+    fi
+  fi
+
   if (( auto_yes == 0 )); then
     local confirm=""
     if ! read -r -p "Restore '${safe_chosen}' into '${DIR}'? This overwrites current configs and keys. [y/N]: " confirm; then
@@ -2280,6 +2290,10 @@ PY
     else
       echo "::: Run 'sudo systemctl restart awg-quick@${IFACE}' to apply all restored [Interface] and NAT rules."
     fi
+  fi
+
+  if (( obfs_profile_changed == 1 )); then
+    echo "::: Note: Obfuscation profile changed (${cur_obfs_profile} -> ${bk_obfs_profile}). Run 'piawg -obfs' afterward if you want to switch profiles again."
   fi
 
   if (( _IS_DOCKER == 1 && ${#env_diffs[@]} > 0 )); then
@@ -2524,8 +2538,8 @@ def gen_stun_i1() -> str:
     return f"<b 0x{hdr.hex()}><r 12><b 0x{attr_hdr.hex()}><r {pad_len}>"
 
 jc = secrets.randbelow(4) + 3          # 3..6
-jmin = secrets.randbelow(41) + 10      # 10..50
-jmax = secrets.randbelow(120 - jmin + 1) + jmin  # jmin..120
+jmin = secrets.randbelow(41) + 10                        # 10..50
+jmax = secrets.randbelow(120 - (jmin + 10) + 1) + jmin + 10  # (jmin+10)..120
 i1 = gen_stun_i1()
 
 if profile == "2.0":
