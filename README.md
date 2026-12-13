@@ -9,16 +9,16 @@
 </p>
 
 <p align="center">
-  DPI obfuscation · QR codes · UniFi Travel Router ready · No kernel module required
+  DPI obfuscation (AWG 2.0 / 3.1 / UTR) · QR codes · STUN I1 · No kernel module required
 </p>
 
 ---
 
 ## Features
 
-- **Zero-config startup**: Auto-generates keys, DPI obfuscation parameters, and server config on first boot—no manual editing required.
-- **PiVPN-style CLI (`piawg`)**: Familiar commands to add clients, display QR codes, disable/enable, backup/restore, and sync configs.
-- **UniFi Travel Router ready**: Pre-tuned obfuscation (`H1`–`H4`) and built-in TCP MSS Clamping prevent hanging websites on hotel Wi-Fi and LTE.
+- **Zero-config startup**: Auto-generates keys, Pure AmneziaWG `2.0` obfuscation parameters (with RFC 5780 STUN `I1`), and server config on first boot—no manual editing required.
+- **PiVPN-style CLI (`piawg`)**: Familiar commands to add clients (with first-time profile onboarding), display QR codes, switch/rotate obfuscation (`piawg -obfs`), disable/enable, backup/restore, and sync configs.
+- **Multi-profile & UniFi Travel Router ready**: Defaults to Pure AWG `2.0`, with one-command switching to AWG `3.1` (strongest anti-DPI) or `utr` (UniFi Travel Router compat), plus built-in TCP MSS Clamping to prevent hanging websites on hotel Wi-Fi and LTE.
 - **All Docker network modes**: Works out of the box on `Bridge`, `Host`, and `Custom` (`ipvlan` / `macvlan`, e.g. Unraid `br0` / `br1`).
 - **Runs anywhere (`amd64` + `arm64`)**: Powered by userspace `amneziawg-go`—works on Linux, Raspberry Pi, Unraid, and Synology DSM with no kernel module needed.
 
@@ -47,6 +47,8 @@ docker exec -it piawg piawg -d
 docker exec -it piawg piawg -a
 ```
 
+> **First-Time Setup Prompt:** On a brand-new installation (0 clients), running `piawg -a` in an interactive terminal prompts once to choose a protocol profile (`2.0` default on Enter, `3.1`, or `utr`). Non-interactive calls automatically keep the current profile (`2.0`), and the prompt is not repeated afterward.
+
 > **Network Modes:**
 > - **`Bridge`:** Default mode. Uses `docker-compose.yml` as-is; forward the UDP port on your router to the **host IP**.
 > - **`Host`:** Shares the host network (`network_mode: host`). Remove `ports:` and `sysctls:`, set `PIAWG_PORT`, and forward it to the **host IP**.
@@ -72,39 +74,35 @@ docker exec -it piawg piawg -a
 | `PIAWG_EGRESS_DEV` | *(auto)* | Optional egress network interface for NAT masquerade (e.g. `eth0`, `ens18`, `wlan0`). Auto-detected from the default route when empty; usually only needed in `network_mode: host` on multi-NIC hosts. |
 | `TZ` | `UTC` | Container timezone for logs and client creation timestamps |
 
-All persistent configs, keys, client profiles, and backups (`piawg -bk`) are stored in the mounted `./data` volume (`/etc/amnezia/amneziawg`).
+All persistent configs, keys, client profiles, protocol initialization state (`.obfs_initialized`), and backups (`piawg -bk`) are stored in the mounted `./data` volume (`/etc/amnezia/amneziawg`) and preserved across backup/restore (`piawg -rs`).
 
 ---
 
-## AmneziaWG Version & UniFi Travel Router Compatibility
+## AmneziaWG Protocol Profiles & UniFi Travel Router Compatibility
 
-Because **UniFi Travel Router** does not fully support all AmneziaWG 2.0 extensions (in particular, it rejects AWG 2.0 `min-max` range syntax in `H1`–`H4`), PiAWG's auto-generated server configuration intentionally uses an **AWG 1.5 / 2.0 hybrid profile** out of the box:
+PiAWG defaults to **Pure AmneziaWG `2.0`** on first boot—including 4 non-overlapping 32-bit `H1`–`H4` `min-max` ranges, collision-safe `S1`–`S4` padding, `Jmin`/`Jmax` within `10`–`120`, and an **RFC 5780 STUN Binding Request `I1`** packet—and supports switching or rotating profiles anytime via `piawg -obfs`:
 
-| Parameter | Protocol Level | Default Behavior in PiAWG |
+| Profile | Target Clients | Key Obfuscation Behavior |
 | :--- | :--- | :--- |
-| `Jc`, `Jmin`, `Jmax`, `S1`, `S2` | AWG 1.0+ | Randomized safe values on first boot |
-| `H1`–`H4` | AWG 1.0 / 1.5 | **Single fixed 32-bit integers** (no `min-max` ranges) for UniFi Travel Router compatibility |
-| `I1` | AWG 1.5 | QUIC-like Custom Protocol Signature (CPS) packet |
-| `S3`, `S4` | AWG 2.0 | Standard padding (`S3 = 16`, `S4 = 24`) |
+| **`2.0`** *(default)* | Official AmneziaWG apps & mainstream routers | Non-overlapping 32-bit `H1`–`H4` `min-max` ranges, `S1`–`S4`, randomized `Jc`/`Jmin`/`Jmax`, RFC 5780 STUN `I1` |
+| **`3.1`** | Official AmneziaWG 3.1 apps *(strongest anti-DPI)* | `HeaderProtectionKey` + `RandomTrailers = on` + `ContentPaddingAddition = 10-100` + `DisableCookies = on` + randomized timers (`RekeyAfterTime`, `KeepaliveTimeout`), `H1`–`H4 = 1..4`, uniform `S1`–`S4 >= 12`, STUN `I1` |
+| **`utr`** | **UniFi Travel Router** *(compat preset, not a separate protocol)* | Based on AWG `2.0` (`S1`–`S4` + STUN `I1`), using single fixed 32-bit integers for `H1`–`H4` to satisfy UTR parser limits |
 
-### Customizing for Strict AWG 1.5 or Full AWG 2.0
-
-- **UniFi Travel Router compatibility (default)**: Keep `H1`–`H4` as single fixed integers—**do not** use `min-max` ranges (`piawg -d` will warn if range syntax is detected).
-- **Strict AWG 1.5** (if a router or older client rejects `S3` / `S4`): Edit `./data/awg0.conf` and remove the `S3` and `S4` lines.
-- **Full AWG 2.0** (if you do **not** need UniFi Travel Router compatibility and all clients support AWG 2.0): Edit `./data/awg0.conf` and replace `H1`–`H4` with four **non-overlapping** 32-bit `min-max` ranges (`> 4` and `<= 4294967295`):
-  ```ini
-  H1 = 100000000-199999999
-  H2 = 200000000-299999999
-  H3 = 300000000-399999999
-  H4 = 400000000-499999999
-  ```
-
-After editing `./data/awg0.conf`, restart the container and sync all existing client configs:
+### Switching Profiles or Rotating Parameters (`piawg -obfs`)
 
 ```bash
-docker compose restart
-docker exec -it piawg piawg -sync
+# Interactive menu (2.0 / 3.1 / utr / rotate)
+docker exec -it piawg piawg -obfs
+
+# Non-interactive switch or rotate (legacy '1.5' is also accepted on CLI for older clients)
+docker exec -it piawg piawg -obfs 3.1 -y
+docker exec -it piawg piawg -obfs utr -y
+docker exec -it piawg piawg -obfs rotate -y
 ```
+
+`piawg -obfs` automatically backs up your configs (`piawg -bk`), updates `awg0.conf`, strips stale fields and syncs all client `.conf` files (including `-off` disabled clients), safely rebuilds `awg0` without triggering container restarts, and verifies the live interface and `iptables` rules. Switching or rotating disconnects existing clients until they re-import their updated `.conf` or rescan their QR code (`piawg -qr <name>`).
+
+> **Upgrading from an older PiAWG version?** Existing deployments keep their current `awg0.conf` untouched across image upgrades. Run `piawg -obfs` whenever you want to switch to Pure `2.0` / `3.1` or adopt the new RFC 5780 STUN `I1` packet.
 
 ### Built-in TCP MSS Clamping (Fixes Hanging Websites on UTR)
 
@@ -121,9 +119,9 @@ Most devices send packets with a default TTL of `64`. Passing through a travel r
 ## CLI Commands (`docker exec -it piawg piawg <cmd>`)
 
 ```text
-piawg -a,  add       Create a client conf profile (auto IP reuse, synced MTU/obfs, optional PSK)
+piawg -a,  add       Create a client conf profile (first-time profile prompt, auto IP reuse, optional PSK)
 piawg -c,  clients   List connected clients and transfer stats (-b for raw bytes)
-piawg -d,  debug     Run server, interface, port, forwarding, NAT & config diagnostics
+piawg -d,  debug     Run server, interface, port, forwarding, NAT & active profile diagnostics
 piawg -l,  list      List all clients and disabled clients
 piawg -qr, qrcode    Show client QR code (-a256 supported, auto-redraw on terminal resize)
 piawg -s,  show      Print the full conf profile of one or more clients
@@ -133,6 +131,7 @@ piawg -on,  on       Re-enable one or more disabled clients (-v to list disabled
 piawg -bk, backup    Backup server config, keys & clients to ./data/backups/
 piawg -rs, restore   Restore server config, keys & clients from ./data/backups/
 piawg -sync, sync    Sync server Endpoint, MTU & obfuscation params to all client .conf files
+piawg -obfs, obfs    Switch obfuscation profile (2.0 [default], 3.1, utr [UniFi], 1.5 [legacy]) or rotate
 piawg -h,  help      Show help dialog
 ```
 
