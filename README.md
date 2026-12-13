@@ -9,7 +9,14 @@
 </p>
 
 <p align="center">
-  DPI obfuscation (AWG 2.0 / 3.1) · QR codes · STUN I1 · No kernel module required
+  DPI obfuscation (AWG 2.0 / 3.1) · QR codes · Travel-router ready · No kernel module required
+</p>
+
+<p align="center">
+  <a href="https://github.com/kevinkvcc/piawg/releases/latest"><img src="https://img.shields.io/github/v/release/kevinkvcc/piawg" alt="Latest Release" height="20" /></a>
+  <a href="https://github.com/kevinkvcc/piawg/actions/workflows/docker-publish.yml"><img src="https://img.shields.io/github/actions/workflow/status/kevinkvcc/piawg/docker-publish.yml?label=build" alt="Docker Build" height="20" /></a>
+  <img src="https://img.shields.io/badge/arch-amd64%20%7C%20arm64-blue" alt="Architectures: amd64 | arm64" height="20" />
+  <a href="https://github.com/kevinkvcc/piawg/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="License: MIT" height="20" /></a>
 </p>
 
 ---
@@ -20,6 +27,7 @@
 - **PiVPN-style CLI (`piawg`)**: Familiar commands to add clients (with first-time profile onboarding), display QR codes, switch/rotate obfuscation (`piawg -obfs`), disable/enable, backup/restore, and sync configs.
 - **Multi-profile & UniFi Travel Router ready**: Defaults to Pure AWG `2.0` (compatible with official apps & UniFi Travel Router firmware `6.6.123+`), with one-command switching to AWG `3.1` (strongest anti-DPI), plus built-in TCP MSS Clamping to prevent hanging websites on hotel Wi-Fi and LTE.
 - **All Docker network modes**: Works out of the box on `Bridge`, `Host`, and `Custom` (`ipvlan` / `macvlan`, e.g. Unraid `br0` / `br1`).
+- **Minimal privileges**: Runs without `--privileged`—requires only the `NET_ADMIN` capability and `/dev/net/tun`.
 - **Runs anywhere (`amd64` + `arm64`)**: Always uses its bundled userspace `amneziawg-go` (independent of host kernel modules) for consistent AWG `2.0`/`3.1` compatibility across Linux, Raspberry Pi, Unraid, and Synology DSM.
 
 ---
@@ -31,6 +39,49 @@
 ```bash
 cp docker/.env.example .env
 ```
+
+<details>
+<summary>Ready-to-paste <code>docker-compose.yml</code> (for Portainer / Dockge / quick copy-paste)</summary>
+
+```yaml
+services:
+  piawg:
+    image: ghcr.io/kevinkvcc/piawg:latest
+    # Uncomment 'build: .' if you want to build locally from source instead of pulling the prebuilt image
+    # build: .
+    container_name: piawg
+    init: true
+    restart: unless-stopped
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    sysctls:
+      - net.ipv4.ip_forward=1
+    ports:
+      - "${PIAWG_PORT:-443}:${PIAWG_PORT:-443}/udp"
+    volumes:
+      - ./data:/etc/amnezia/amneziawg
+    environment:
+      - TZ=${TZ:-UTC}
+      - PIAWG_HOST=${PIAWG_HOST:?Please set PIAWG_HOST (your DDNS domain or public IP)}
+      - PIAWG_PORT=${PIAWG_PORT:-443}
+      # Optional: public UDP port written to client Endpoint (defaults to PIAWG_PORT; useful for Unraid bridge or asymmetric port forwarding)
+      - PIAWG_ENDPOINT_PORT=${PIAWG_ENDPOINT_PORT:-}
+      - PIAWG_DNS1=${PIAWG_DNS1:-1.1.1.1}
+      - PIAWG_DNS2=${PIAWG_DNS2:-}
+      - PIAWG_SUBNET=${PIAWG_SUBNET:-10.8.1}
+      - PIAWG_MTU=${PIAWG_MTU:-1350}
+      - PIAWG_ALLOWED_IPS=${PIAWG_ALLOWED_IPS:-0.0.0.0/0}
+      - PIAWG_KEEPALIVE=${PIAWG_KEEPALIVE:-25}
+      - PIAWG_USE_PSK=${PIAWG_USE_PSK:-1}
+      # Optional: comma-separated LAN CIDRs to bypass NAT (e.g. 192.168.1.0/24)
+      - PIAWG_LAN_BYPASS=${PIAWG_LAN_BYPASS:-}
+      # Optional: override auto-detected egress interface for NAT (mainly for multi-NIC host mode)
+      - PIAWG_EGRESS_DEV=${PIAWG_EGRESS_DEV:-}
+```
+
+</details>
 
 2. Edit `.env` and set **`PIAWG_HOST`** to your public DDNS domain or static IP (remember to forward `PIAWG_PORT` UDP on your router).
 
@@ -47,12 +98,28 @@ docker exec -it piawg piawg -d
 docker exec -it piawg piawg -a
 ```
 
+5. Connect your device:
+   - Install the official **AmneziaWG** client app (available for iOS, Android, Windows, and macOS).
+   - Scan the QR code directly in your terminal (`docker exec -it piawg piawg -qr <name>`), or import the generated `.conf` file from `./data/configs/<name>.conf`.
+
+> **Unraid:** Unraid users can install PiAWG directly from **Community Applications** by searching `PiAWG`.
+
 > **First-Time Setup Prompt:** On a brand-new installation (0 clients), running `piawg -a` in an interactive terminal prompts once to choose a protocol profile (`2.0` default on Enter, or `3.1`). Non-interactive calls automatically keep the current profile (`2.0`), and the prompt is not repeated afterward.
 
 > **Network Modes:**
 > - **`Bridge`:** Default mode. Uses `docker-compose.yml` as-is; forward the UDP port on your router to the **host IP**.
 > - **`Host`:** Shares the host network (`network_mode: host`). Remove `ports:` and `sysctls:`, set `PIAWG_PORT`, and forward it to the **host IP**.
 > - **`Custom`:** Dedicated container LAN IP (`ipvlan` / `macvlan`, e.g. `br0`, `br1`). Remove `ports:`, set `PIAWG_PORT`, and forward it to the **container IP**.
+
+---
+
+## Updating
+
+```bash
+docker compose pull && docker compose up -d
+```
+
+Updating the image preserves your existing server and client configs in `./data`—there is no need to re-import `.conf` files or rescan QR codes, and connected clients will reconnect automatically once the container restarts.
 
 ---
 
@@ -70,7 +137,7 @@ docker exec -it piawg piawg -a
 | `PIAWG_ALLOWED_IPS` | `0.0.0.0/0` | Client routing (`0.0.0.0/0` = full tunnel) |
 | `PIAWG_KEEPALIVE` | `25` | `PersistentKeepalive` interval in seconds (set `0` to disable) |
 | `PIAWG_USE_PSK` | `1` | Generate a PresharedKey (`1` = enabled, `0` = disabled) |
-| `PIAWG_LAN_BYPASS` | *(empty)* | Optional home LAN subnet(s) (e.g. `192.168.1.0/24`) to show real VPN IPs on your LAN.<br>`Host` / `Custom` mode only (requires a router static route); not supported in `Bridge` mode. |
+| `PIAWG_LAN_BYPASS` | *(empty)* | Optional home LAN subnet(s) (e.g. `192.168.1.0/24`) to show real VPN IPs on your LAN.<br>`Host` / `Custom` mode only (requires a static route on your main router, e.g. route `10.8.1.0/24` via the container/host LAN IP); not supported in `Bridge` mode. |
 | `PIAWG_EGRESS_DEV` | *(auto)* | Optional egress network interface for NAT masquerade (e.g. `eth0`, `ens18`, `wlan0`). Auto-detected from the default route when empty; usually only needed in `network_mode: host` on multi-NIC hosts. |
 | `TZ` | `UTC` | Container timezone for logs and client creation timestamps |
 
@@ -80,14 +147,19 @@ All persistent configs, keys, client profiles, protocol initialization state (`.
 
 ## AmneziaWG Protocol Profiles & UniFi Travel Router Compatibility
 
+**Which profile should I choose?**
+- **Stay on default `2.0`:** Best for most users, official AmneziaWG apps, and UniFi Travel Router firmware `6.6.123+`.
+- **Switch to `3.1` (`piawg -obfs 3.1`):** Strongest anti-DPI obfuscation; official AmneziaWG 3.1 apps only (not compatible with UTR).
+- **Legacy CLI-only (`utr` / `1.5`):** Only needed for older UTR firmware (`< 6.6.123`), single-value `H1`–`H4` routers, or legacy AWG 1.5 clients.
+
 PiAWG defaults to **Pure AmneziaWG `2.0`** on first boot—including 4 non-overlapping 32-bit `H1`–`H4` `min-max` ranges, collision-safe `S1`–`S4` padding, `Jmin`/`Jmax` within `10`–`120`, and an **RFC 5780 STUN Binding Request `I1`** packet—and supports switching or rotating profiles anytime via `piawg -obfs`:
 
 | Profile | Target Clients | Key Obfuscation Behavior |
 | :--- | :--- | :--- |
-| **`2.0`** *(default)* | Official AmneziaWG apps & UniFi Travel Router (`6.6.123+`) | Non-overlapping 32-bit `H1`–`H4` `min-max` ranges, `S1`–`S4`, randomized `Jc`/`Jmin`/`Jmax`, RFC 5780 STUN `I1` |
+| **`2.0`** *(default)* | Official AmneziaWG apps & UniFi Travel Router (`6.6.123+`) | Non-overlapping 32-bit `H1`–`H4` `min-max` ranges, `S1`–`S4`, randomized `Jc`/`Jmin`/`Jmax`, STUN `I1` |
 | **`3.1`** | Official AmneziaWG 3.1 apps only *(strongest anti-DPI; incompatible with UTR)* | `HeaderProtectionKey` + `RandomTrailers = on` + `ContentPaddingAddition = 10-100` + `DisableCookies = on` + randomized timers (`RekeyAfterTime`, `KeepaliveTimeout`), `H1`–`H4 = 1..4`, uniform `S1`–`S4 >= 12`, STUN `I1` |
-| **`utr`** *(CLI-only)* | Older UTR firmware (`< 6.6.123`) or single-`H` routers | Legacy single-value `H1`–`H4` fallback (`piawg -obfs utr`) with AWG `2.0` `S1`–`S4` + STUN `I1` |
-| **`1.5`** *(CLI-only)* | Older AWG 1.5 clients | Strict legacy fallback (`piawg -obfs 1.5`) with `S1`–`S2` + single-value `H1`–`H4` |
+| **`utr`** *(CLI-only)* | Older UTR firmware (`< 6.6.123`) or single-`H` routers | Legacy single-value `H1`–`H4` fallback (`piawg -obfs utr`) with AWG `2.0` `S1`–`S4`, randomized `Jc`/`Jmin`/`Jmax`, STUN `I1` |
+| **`1.5`** *(CLI-only)* | Older AWG 1.5 clients | Strict legacy fallback (`piawg -obfs 1.5`) with `S1`–`S2`, single-value `H1`–`H4`, randomized `Jc`/`Jmin`/`Jmax`, STUN `I1` |
 
 ### Switching Profiles or Rotating Parameters (`piawg -obfs`)
 
@@ -111,11 +183,14 @@ When using a **UniFi Travel Router** over VPN (even with standard WireGuard, and
 
 PiAWG automatically configures server-side **TCP MSS Clamping** (`iptables -I FORWARD 1 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu`) alongside the default `MTU = 1350`, dynamically adjusting TCP packet sizes to fit the tunnel without manual router tweaking.
 
-> **Cellular / IPv6 MTU Tip:** Default `PIAWG_MTU=1350` is fragmentation-free on Ethernet (`1500`) and PPPoE (`1492`) even under AWG `3.1` (since `amneziawg-go` clamps padding to the tunnel MTU). If you use the VPN primarily over 4G/5G cellular networks (e.g. MTU `1420`) or IPv6 and notice UDP/video stalling, set `PIAWG_MTU=1280` and run `piawg -sync`.
+> **Cellular / IPv6 MTU Tip:** Default `PIAWG_MTU=1350` is fragmentation-free on Ethernet (`1500`) and PPPoE (`1492`) even under AWG `3.1` (since `amneziawg-go` clamps padding to the tunnel MTU). If you use the VPN primarily over 4G/5G cellular networks (e.g. MTU `1420`) or IPv6 and notice UDP/video stalling, set `PIAWG_MTU=1280`, run `piawg -sync`, and re-import the updated client config (or set MTU to `1280` directly in the app).
 
-### Optional: UniFi Travel Router (UTR) TTL Tip
+<details>
+<summary>Optional: UniFi Travel Router (UTR) TTL Tip</summary>
 
 Most devices send packets with a default TTL of `64`. Passing through a travel router reduces it to `63`, which some paid Wi-Fi hotspots (hotels, flights, cruises) use to detect and block connection sharing. Setting **TTL Send = `65`** and **TTL Receive = `65`** on the UTR offsets that extra hop (`65 - 1 = 64`), making traffic look like a single device.
+
+</details>
 
 ---
 
@@ -138,7 +213,23 @@ piawg -obfs, obfs    Switch obfuscation profile (2.0 [default], 3.1; CLI-only le
 piawg -h,  help      Show help dialog
 ```
 
-### Optional: Host Performance Tuning (UDP Buffers & BBR)
+> **Tip:** Add `alias piawg='docker exec -it piawg piawg'` to your shell profile (`~/.bashrc` or `~/.zshrc`) to run shorter commands like `piawg -a` or `piawg -d`.
+
+---
+
+## Troubleshooting
+
+- **VPN connects (or handshake fails) with no internet:** Verify UDP port forwarding for `PIAWG_PORT` on your router, double-check that `PIAWG_HOST` resolves to your public IP, and run `docker exec -it piawg piawg -d` to check interface, port, IP forwarding, and NAT status.
+- **Port `443/udp` conflict in `Host` mode:** Another service (such as Nginx or Caddy with HTTP/3 QUIC) may already be using UDP `443`. Change `PIAWG_PORT` (e.g. `51820`), restart the container, and update your router's UDP port forward.
+- **Some websites hang or video stalls on 4G/5G or IPv6:** Built-in TCP MSS clamping handles most hotel Wi-Fi and UTR path MTU issues automatically. If you still see UDP/video stalling over cellular (4G/5G) or IPv6 networks, set `PIAWG_MTU=1280`, recreate the container, run `docker exec -it piawg piawg -sync`, and re-import the updated client config (or set MTU to `1280` directly in the app).
+- **Clients stopped connecting after `piawg -obfs`:** Switching or rotating obfuscation parameters invalidates previously exported client configs. Re-import the updated `.conf` from `./data/configs/<name>.conf` or rescan its QR code with `docker exec -it piawg piawg -qr <name>`.
+
+---
+
+## Advanced & Development
+
+<details>
+<summary>Optional: Host Performance Tuning (UDP Buffers &amp; BBR)</summary>
 
 Because `amneziawg-go` runs in userspace, standard Linux hosts (such as Raspberry Pi OS, which defaults to ~208 KB UDP socket buffers and `cubic`) may see asymmetric download/upload speeds over high-latency external networks. You can optionally tune your **Linux host** (not inside the container) by creating `/etc/sysctl.d/99-piawg-bbr.conf`:
 
@@ -158,9 +249,10 @@ sudo sysctl --system
 
 *(Note: Modern Unraid releases typically enable `fq`, `bbr`, and 4 MB buffers by default, so no host tuning is usually needed on Unraid.)*
 
----
+</details>
 
-## Repository Structure
+<details>
+<summary>Repository Structure</summary>
 
 ```text
 .
@@ -182,11 +274,18 @@ sudo sysctl --system
 └── README.md
 ```
 
-## Running Tests
+</details>
+
+<details>
+<summary>Running Tests</summary>
 
 ```bash
 ./tests/test_piawg.sh
 ```
+
+</details>
+
+---
 
 ## License & Credits
 
