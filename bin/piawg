@@ -337,7 +337,7 @@ sync_ipvlan_lan_bypass_peers() {
   ip link show ctscrub0 &>/dev/null || return 0
   [[ -f "$CONF" ]] || return 0
 
-  local egress_dev="" detail="" srv_addr="" tok="" srv_ip="" srv_prefix="" srv_cidr="" egress_ip="" _i
+  local egress_dev="" detail="" l2_drv="" srv_addr="" tok="" srv_ip="" srv_prefix="" srv_cidr="" egress_ip="" _i
   egress_dev=$(awk '
     /^\[Interface\][ \t]*(#.*)?$/ { in_i=1; next }
     /^\[/ { in_i=0; next }
@@ -357,7 +357,13 @@ sync_ipvlan_lan_bypass_peers() {
   [[ -n "$egress_dev" ]] || return 0
   ip link show docker0 &>/dev/null && return 0
   detail=$(ip -d -o link show "$egress_dev" 2>/dev/null || true)
-  [[ "$detail" =~ [[:space:]]ipvlan[[:space:]] && "$detail" =~ [[:space:]]link-netnsid[[:space:]] ]] || return 0
+  [[ "$detail" =~ [[:space:]]link-netnsid[[:space:]] && "$detail" =~ [[:space:]](ipvlan|macvlan)[[:space:]] ]] || return 0
+  l2_drv="${BASH_REMATCH[1]}"
+
+  for (( _i=0; _i<10; _i++ )); do
+    iptables -t filter -D FORWARD -i "$egress_dev" -o ctscrub0 -j ACCEPT 2>/dev/null || break
+  done
+  iptables -t filter -I FORWARD 1 -i "$egress_dev" -o ctscrub0 -j ACCEPT 2>/dev/null || true
 
   srv_addr=$(awk '
     /^\[Interface\][ \t]*(#.*)?$/ { in_i=1; next }
@@ -383,7 +389,7 @@ sync_ipvlan_lan_bypass_peers() {
   local old_ip peer_ip active_ips tmp_state
 
   if ! awk '/^[ \t]*\[Interface\][ \t]*(#.*)?$/{i=1;next}/^[ \t]*\[/{i=0} i && /^[ \t]*PostUp[ \t]*=.*-j[ \t]+RETURN([ \t;]|$)/{f=1} END{exit !f}' "$CONF"; then
-    if [[ -f "$state_file" ]]; then
+    if [[ "$l2_drv" == "ipvlan" && -f "$state_file" ]]; then
       while IFS= read -r old_ip; do
         [[ -n "$old_ip" ]] || continue
         ip -4 addr del "${old_ip}/32" dev "$egress_dev" 2>/dev/null || true
@@ -408,6 +414,8 @@ sync_ipvlan_lan_bypass_peers() {
   iptables -t mangle -C PREROUTING -i "$egress_dev" -d "$srv_cidr" -j MARK --set-xmark 0x51a/0xfff 2>/dev/null || \
     iptables -t mangle -I PREROUTING 2 -i "$egress_dev" -d "$srv_cidr" -j MARK --set-xmark 0x51a/0xfff 2>/dev/null || \
     iptables -t mangle -A PREROUTING -i "$egress_dev" -d "$srv_cidr" -j MARK --set-xmark 0x51a/0xfff 2>/dev/null || true
+
+  [[ "$l2_drv" == "ipvlan" ]] || return 0
 
   active_ips=$(awk -v pfx="${srv_prefix}." -v skip1="$egress_ip" -v skip2="$srv_ip" '
     /^[ \t]*\[Peer\][ \t]*(#.*)?$/ { in_p=1; next }
@@ -712,7 +720,7 @@ cmd_help() {
 :::   -bk, backup           Backup AmneziaWG configs and client profiles
 :::   -rs, restore          Restore AmneziaWG configs and client profiles from backup
 ::: -sync, sync             Sync server Endpoint, MTU & obfuscation params to all client confs
-::: -obfs, obfs             Switch obfuscation profile (2.0 [default], 3.1, utr [UniFi], 1.5 [legacy]) or rotate
+::: -obfs, obfs             Switch obfuscation profile (2.0 [default], 3.1; CLI-only legacy: utr, 1.5) or rotate
 :::    -h, help             Show this help dialog
 HELP
 }
@@ -746,12 +754,21 @@ cmd_debug() {
     fi
   fi
 
-  if pgrep -f "amneziawg-go.*${IFACE}" &>/dev/null; then
-    echo -e "  [\e[1;32mOK\e[0m]   amneziawg-go (${IFACE}) userspace process is running"
-  elif lsmod 2>/dev/null | grep -q "^amneziawg\b"; then
-    echo -e "  [\e[1;32mOK\e[0m]   amneziawg kernel module is loaded"
+  if (( _IS_DOCKER == 1 )); then
+    if pgrep -f "amneziawg-go.*${IFACE}" &>/dev/null; then
+      echo -e "  [\e[1;32mOK\e[0m]   amneziawg-go (${IFACE}) userspace process is running"
+    else
+      echo -e "  [\e[1;31mFAIL\e[0m] amneziawg-go (${IFACE}) userspace process is not running"
+      has_error=1
+    fi
   else
-    echo -e "  [\e[1;33mWARN\e[0m] Neither amneziawg-go (${IFACE}) process nor amneziawg kernel module detected"
+    if pgrep -f "amneziawg-go.*${IFACE}" &>/dev/null; then
+      echo -e "  [\e[1;32mOK\e[0m]   amneziawg-go (${IFACE}) userspace process is running"
+    elif [[ -e /sys/module/amneziawg ]] || lsmod 2>/dev/null | grep -q "^amneziawg\b"; then
+      echo -e "  [\e[1;32mOK\e[0m]   amneziawg kernel module is loaded"
+    else
+      echo -e "  [\e[1;33mWARN\e[0m] Neither amneziawg-go (${IFACE}) process nor amneziawg kernel module detected"
+    fi
   fi
 
   local listen_port
@@ -813,6 +830,9 @@ cmd_debug() {
 
   local dbg_dev dbg_link=""
   dbg_dev="${PIAWG_EGRESS_DEV:-}"
+  if [[ -z "$dbg_dev" ]]; then
+    dbg_dev="$(extract_postup_egress_dev "$CONF")"
+  fi
   if [[ -z "$dbg_dev" ]]; then
     dbg_dev=$(ip route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
   fi
@@ -892,14 +912,16 @@ cmd_debug() {
       if (( s_bad == 0 )); then
         echo -e "\n  [\e[1;32mOK\e[0m]   AWG 3.1 parameters validated (HeaderProtectionKey + S1-S4 >= 12)"
       fi
-      echo -e "  [\e[1;36mINFO\e[0m] AmneziaWG 3.1 is for official apps and is not compatible with UniFi Travel Router"
+      echo -e "  [\e[1;36mINFO\e[0m] AmneziaWG 3.1 is for official apps only and is not compatible with UniFi Travel Router (use '2.0' for UTR 6.6.123+)"
       ;;
     2.0)
-      echo -e "\n  [\e[1;36mINFO\e[0m] Range syntax (-) in H1-H4 is standard for AWG 2.0 (incompatible with UniFi Travel Router; use 'piawg -obfs utr' if needed)"
+      echo -e "\n  [\e[1;36mINFO\e[0m] Standard AWG 2.0 H1-H4 ranges active (compatible with official apps & UniFi Travel Router firmware 6.6.123+; use 'piawg -obfs utr' for older firmware < 6.6.123 or single-H routers)"
       ;;
     utr)
       if awk '/^[ \t]*\[Interface\][ \t]*(#.*)?$/{in_i=1;next}/^[ \t]*\[/{in_i=0} in_i && /^[ \t]*H[1-4][ \t]*=.*-/' "$CONF" | grep -q .; then
-        echo -e "\n  [\e[1;33mWARN\e[0m] Range syntax (-) detected in H1-H4 (incompatible with UniFi Travel Router)"
+        echo -e "\n  [\e[1;33mWARN\e[0m] Range syntax (-) detected in H1-H4 (incompatible with older UTR firmware < 6.6.123 / single-H routers)"
+      else
+        echo -e "\n  [\e[1;36mINFO\e[0m] Legacy single-value H1-H4 fallback active (for older UTR firmware < 6.6.123 or single-H routers; UTR 6.6.123+ supports standard '2.0')"
       fi
       ;;
     1.5)
@@ -2903,14 +2925,13 @@ prompt_first_obfs_setup() {
   echo "::: First-Time Obfuscation Profile Setup :::"
   echo "::: Current server profile: ${cur_prof} ($(format_profile_label "$cur_prof"))"
   echo ""
-  echo "  1) 2.0 — AmneziaWG 2.0 (default; official apps & mainstream routers)"
-  echo "  2) 3.1 — AmneziaWG 3.1 (strongest anti-DPI; official apps only)"
-  echo "  3) utr — UniFi Travel Router compat (not a separate protocol; 2.0 S1-S4 with single-integer H1-H4)"
+  echo "  1) 2.0 — AmneziaWG 2.0 (default; official apps & UniFi Travel Router firmware 6.6.123+)"
+  echo "  2) 3.1 — AmneziaWG 3.1 (strongest anti-DPI; official AWG 3.1 apps only; incompatible with UTR)"
   echo ""
   echo "::: Tip: You can change the protocol mode anytime later with 'piawg -obfs';"
   echo "::: existing client identities and configs will be preserved with automatic backup and sync."
   echo ""
-  if ! read -r -p "Select protocol profile [1-3, Enter to keep ${cur_prof}]: " choice; then
+  if ! read -r -p "Select protocol profile [1-2, Enter to keep ${cur_prof}]: " choice; then
     echo ""
     choice=""
   fi
@@ -2919,9 +2940,8 @@ prompt_first_obfs_setup() {
     "")    selected="$cur_prof" ;;
     1|2.0) selected="2.0" ;;
     2|3.1) selected="3.1" ;;
-    3|utr) selected="utr" ;;
     *)
-      err "Invalid selection '${choice}'. Choose 1-3 (2.0, 3.1, utr) or press Enter to keep '${cur_prof}'."
+      err "Invalid selection '${choice}'. Choose 1-2 (2.0, 3.1) or press Enter to keep '${cur_prof}'."
       return 1
       ;;
   esac
@@ -2959,10 +2979,10 @@ cmd_obfs() {
 ::: Usage: piawg <-obfs|obfs> [2.0|3.1|utr|1.5|rotate] [-y|--yes]
 :::
 ::: Profiles:
-:::   2.0     AmneziaWG 2.0 (default; official apps & mainstream routers, H1-H4 ranges + S1-S4)
-:::   3.1     AmneziaWG 3.1 (strongest anti-DPI; official apps only, HeaderProtectionKey + RandomTrailers)
-:::   utr     UniFi Travel Router compat (2.0 S1-S4 with single-integer H1-H4)
-:::   1.5     Strict AmneziaWG 1.5 (legacy compatibility, S1-S2 + single-integer H1-H4)
+:::   2.0     AmneziaWG 2.0 (default; official apps & UniFi Travel Router 6.6.123+, H1-H4 ranges + S1-S4)
+:::   3.1     AmneziaWG 3.1 (strongest anti-DPI; official AWG 3.1 apps only, HeaderProtectionKey + RandomTrailers)
+:::   utr     CLI-only legacy fallback (2.0 S1-S4 + single-value H1-H4 for older UTR < 6.6.123 / single-H routers)
+:::   1.5     CLI-only legacy fallback (Strict AWG 1.5, S1-S2 + single-value H1-H4)
 :::   rotate  Keep current profile and regenerate all obfuscation parameters
 :::
 ::: Options:
@@ -2992,13 +3012,12 @@ OBFS_HELP
     echo "::: AmneziaWG Obfuscation Profile Manager :::"
     echo "::: Current Profile: ${current_profile} ($(format_profile_label "$current_profile"))"
     echo ""
-    echo "  1) 2.0     — AmneziaWG 2.0 (default; official apps & mainstream routers, H1-H4 ranges + S1-S4)"
-    echo "  2) 3.1     — AmneziaWG 3.1 (strongest anti-DPI; official apps only, HeaderProtectionKey + RandomTrailers + random timers)"
-    echo "  3) utr     — UniFi Travel Router compat (not a separate protocol; 2.0 S1-S4 with single-integer H1-H4)"
-    echo "  4) rotate  — Keep current profile (${current_profile}), regenerate all obfuscation parameters"
+    echo "  1) 2.0     — AmneziaWG 2.0 (default; official apps & UniFi Travel Router firmware 6.6.123+, H1-H4 ranges + S1-S4)"
+    echo "  2) 3.1     — AmneziaWG 3.1 (strongest anti-DPI; official AWG 3.1 apps only; incompatible with UTR)"
+    echo "  3) rotate  — Keep current profile (${current_profile}), regenerate all obfuscation parameters"
     echo ""
     local choice=""
-    if ! read -r -p "Select option [1-4, or q to cancel]: " choice; then
+    if ! read -r -p "Select option [1-3, or q to cancel]: " choice; then
       echo ""
       echo "::: Operation cancelled."
       exit 0
@@ -3007,14 +3026,13 @@ OBFS_HELP
     case "$choice" in
       1|2.0)    mode="2.0" ;;
       2|3.1)    mode="3.1" ;;
-      3|utr)    mode="utr" ;;
-      4|rotate) mode="rotate" ;;
+      3|rotate) mode="rotate" ;;
       ""|q|Q)
         echo "::: Operation cancelled."
         exit 0
         ;;
       *)
-        err "Invalid selection '${choice}'. Choose 1-4 (2.0, 3.1, utr, rotate)."
+        err "Invalid selection '${choice}'. Choose 1-3 (2.0, 3.1, rotate)."
         exit 1
         ;;
     esac

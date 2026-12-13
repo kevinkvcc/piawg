@@ -61,6 +61,7 @@ COPY docker/entrypoint.sh /usr/local/bin/piawg-entrypoint
 
 RUN chmod 755 /usr/local/bin/amneziawg-go /usr/bin/awg /usr/bin/awg-quick \
               /usr/local/bin/piawg /usr/local/bin/piawg-entrypoint \
+ && python3 -c 'import pathlib, re, sys; p = pathlib.Path("/usr/bin/awg-quick"); pat = re.compile(r"(?m)^add_if\(\) \{\n(?:(?!^\}$).*\n)*?\tif ! cmd ip link add \"\$INTERFACE\" type amneziawg; then\n(?:(?!^\}$).*\n)*?\t\tcmd \"\$\{WG_QUICK_USERSPACE_IMPLEMENTATION:-amneziawg-go\}\" \"\$INTERFACE\"\n\tfi\n\}\n"); rep = "add_if() {\n\tcmd \"${WG_QUICK_USERSPACE_IMPLEMENTATION:-amneziawg-go}\" \"$INTERFACE\"\n}\n"; out, n = pat.subn(rep, p.read_text()); sys.exit(f"ERROR: add_if() patch failed ({n} matches)") if n != 1 else p.write_text(out)' \
  && chmod 644 /etc/bash_completion.d/piawg \
  && touch /etc/piawg-docker && chmod 644 /etc/piawg-docker \
  && echo '[ -f /etc/bash_completion.d/piawg ] && . /etc/bash_completion.d/piawg' >> /root/.bashrc
@@ -74,6 +75,6 @@ EXPOSE 443/udp
 VOLUME ["/etc/amnezia/amneziawg"]
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD ip link show "${PIAWG_IFACE:-awg0}" >/dev/null 2>&1 || exit 1
+  CMD awg show "${PIAWG_IFACE:-awg0}" >/dev/null 2>&1 || exit 1
 
 ENTRYPOINT ["/usr/local/bin/piawg-entrypoint"]

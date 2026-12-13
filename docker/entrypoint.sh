@@ -1133,11 +1133,7 @@ cleanup() {
 trap cleanup SIGTERM SIGINT
 
 # Bring up AmneziaWG interface
-if [[ -e /sys/module/amneziawg ]]; then
-  log "Starting AmneziaWG interface ${IFACE} (kernel module)..."
-else
-  log "Starting AmneziaWG interface ${IFACE} (userspace: amneziawg-go)..."
-fi
+log "Starting AmneziaWG interface ${IFACE} (userspace: amneziawg-go)..."
 run_awg_quick_up
 setup_ipvlan_ct_scrubber
 log "PiAWG is ready! Run 'docker exec -it piawg piawg -a' to create clients or 'piawg -d' for diagnostics."

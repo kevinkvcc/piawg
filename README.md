@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  DPI obfuscation (AWG 2.0 / 3.1 / UTR) · QR codes · STUN I1 · No kernel module required
+  DPI obfuscation (AWG 2.0 / 3.1) · QR codes · STUN I1 · No kernel module required
 </p>
 
 ---
@@ -18,9 +18,9 @@
 
 - **Zero-config startup**: Auto-generates keys, Pure AmneziaWG `2.0` obfuscation parameters (with RFC 5780 STUN `I1`), and server config on first boot—no manual editing required.
 - **PiVPN-style CLI (`piawg`)**: Familiar commands to add clients (with first-time profile onboarding), display QR codes, switch/rotate obfuscation (`piawg -obfs`), disable/enable, backup/restore, and sync configs.
-- **Multi-profile & UniFi Travel Router ready**: Defaults to Pure AWG `2.0`, with one-command switching to AWG `3.1` (strongest anti-DPI) or `utr` (UniFi Travel Router compat), plus built-in TCP MSS Clamping to prevent hanging websites on hotel Wi-Fi and LTE.
+- **Multi-profile & UniFi Travel Router ready**: Defaults to Pure AWG `2.0` (compatible with official apps & UniFi Travel Router firmware `6.6.123+`), with one-command switching to AWG `3.1` (strongest anti-DPI), plus built-in TCP MSS Clamping to prevent hanging websites on hotel Wi-Fi and LTE.
 - **All Docker network modes**: Works out of the box on `Bridge`, `Host`, and `Custom` (`ipvlan` / `macvlan`, e.g. Unraid `br0` / `br1`).
-- **Runs anywhere (`amd64` + `arm64`)**: Powered by userspace `amneziawg-go`—works on Linux, Raspberry Pi, Unraid, and Synology DSM with no kernel module needed.
+- **Runs anywhere (`amd64` + `arm64`)**: Always uses its bundled userspace `amneziawg-go` (independent of host kernel modules) for consistent AWG `2.0`/`3.1` compatibility across Linux, Raspberry Pi, Unraid, and Synology DSM.
 
 ---
 
@@ -47,7 +47,7 @@ docker exec -it piawg piawg -d
 docker exec -it piawg piawg -a
 ```
 
-> **First-Time Setup Prompt:** On a brand-new installation (0 clients), running `piawg -a` in an interactive terminal prompts once to choose a protocol profile (`2.0` default on Enter, `3.1`, or `utr`). Non-interactive calls automatically keep the current profile (`2.0`), and the prompt is not repeated afterward.
+> **First-Time Setup Prompt:** On a brand-new installation (0 clients), running `piawg -a` in an interactive terminal prompts once to choose a protocol profile (`2.0` default on Enter, or `3.1`). Non-interactive calls automatically keep the current profile (`2.0`), and the prompt is not repeated afterward.
 
 > **Network Modes:**
 > - **`Bridge`:** Default mode. Uses `docker-compose.yml` as-is; forward the UDP port on your router to the **host IP**.
@@ -84,17 +84,18 @@ PiAWG defaults to **Pure AmneziaWG `2.0`** on first boot—including 4 non-overl
 
 | Profile | Target Clients | Key Obfuscation Behavior |
 | :--- | :--- | :--- |
-| **`2.0`** *(default)* | Official AmneziaWG apps & mainstream routers | Non-overlapping 32-bit `H1`–`H4` `min-max` ranges, `S1`–`S4`, randomized `Jc`/`Jmin`/`Jmax`, RFC 5780 STUN `I1` |
-| **`3.1`** | Official AmneziaWG 3.1 apps *(strongest anti-DPI)* | `HeaderProtectionKey` + `RandomTrailers = on` + `ContentPaddingAddition = 10-100` + `DisableCookies = on` + randomized timers (`RekeyAfterTime`, `KeepaliveTimeout`), `H1`–`H4 = 1..4`, uniform `S1`–`S4 >= 12`, STUN `I1` |
-| **`utr`** | **UniFi Travel Router** *(compat preset, not a separate protocol)* | Based on AWG `2.0` (`S1`–`S4` + STUN `I1`), using single fixed 32-bit integers for `H1`–`H4` to satisfy UTR parser limits |
+| **`2.0`** *(default)* | Official AmneziaWG apps & UniFi Travel Router (`6.6.123+`) | Non-overlapping 32-bit `H1`–`H4` `min-max` ranges, `S1`–`S4`, randomized `Jc`/`Jmin`/`Jmax`, RFC 5780 STUN `I1` |
+| **`3.1`** | Official AmneziaWG 3.1 apps only *(strongest anti-DPI; incompatible with UTR)* | `HeaderProtectionKey` + `RandomTrailers = on` + `ContentPaddingAddition = 10-100` + `DisableCookies = on` + randomized timers (`RekeyAfterTime`, `KeepaliveTimeout`), `H1`–`H4 = 1..4`, uniform `S1`–`S4 >= 12`, STUN `I1` |
+| **`utr`** *(CLI-only)* | Older UTR firmware (`< 6.6.123`) or single-`H` routers | Legacy single-value `H1`–`H4` fallback (`piawg -obfs utr`) with AWG `2.0` `S1`–`S4` + STUN `I1` |
+| **`1.5`** *(CLI-only)* | Older AWG 1.5 clients | Strict legacy fallback (`piawg -obfs 1.5`) with `S1`–`S2` + single-value `H1`–`H4` |
 
 ### Switching Profiles or Rotating Parameters (`piawg -obfs`)
 
 ```bash
-# Interactive menu (2.0 / 3.1 / utr / rotate)
+# Interactive menu (2.0 / 3.1 / rotate)
 docker exec -it piawg piawg -obfs
 
-# Non-interactive switch or rotate (legacy '1.5' is also accepted on CLI for older clients)
+# Non-interactive switch or rotate (CLI-only legacy fallbacks 'utr' and '1.5' are also accepted)
 docker exec -it piawg piawg -obfs 3.1 -y
 docker exec -it piawg piawg -obfs utr -y
 docker exec -it piawg piawg -obfs rotate -y
@@ -109,6 +110,8 @@ docker exec -it piawg piawg -obfs rotate -y
 When using a **UniFi Travel Router** over VPN (even with standard WireGuard, and especially with AmneziaWG's extra obfuscation overhead on hotel Wi-Fi or LTE), devices behind the router often experience Path MTU issues where the VPN connects and pings succeed, but certain HTTPS websites or apps hang or fail to load.
 
 PiAWG automatically configures server-side **TCP MSS Clamping** (`iptables -I FORWARD 1 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu`) alongside the default `MTU = 1350`, dynamically adjusting TCP packet sizes to fit the tunnel without manual router tweaking.
+
+> **Cellular / IPv6 MTU Tip:** Default `PIAWG_MTU=1350` is fragmentation-free on Ethernet (`1500`) and PPPoE (`1492`) even under AWG `3.1` (since `amneziawg-go` clamps padding to the tunnel MTU). If you use the VPN primarily over 4G/5G cellular networks (e.g. MTU `1420`) or IPv6 and notice UDP/video stalling, set `PIAWG_MTU=1280` and run `piawg -sync`.
 
 ### Optional: UniFi Travel Router (UTR) TTL Tip
 
@@ -131,7 +134,7 @@ piawg -on,  on       Re-enable one or more disabled clients (-v to list disabled
 piawg -bk, backup    Backup server config, keys & clients to ./data/backups/
 piawg -rs, restore   Restore server config, keys & clients from ./data/backups/
 piawg -sync, sync    Sync server Endpoint, MTU & obfuscation params to all client .conf files
-piawg -obfs, obfs    Switch obfuscation profile (2.0 [default], 3.1, utr [UniFi], 1.5 [legacy]) or rotate
+piawg -obfs, obfs    Switch obfuscation profile (2.0 [default], 3.1; CLI-only legacy: utr, 1.5) or rotate
 piawg -h,  help      Show help dialog
 ```
 
