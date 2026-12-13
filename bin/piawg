@@ -2707,14 +2707,23 @@ verify_awg_reload() {
       verify_fail=1
     fi
     if [[ "$target_profile" != "3.1" ]]; then
-      if printf '%s\n' "$show_out" | grep -qiE "(header protection key|HeaderProtectionKey|random trailers|RandomTrailers|disable cookies|DisableCookies|content padding addition|ContentPaddingAddition|rekey after time|RekeyAfterTime|keepalive timeout|KeepaliveTimeout)"; then
-        err "Post-reload check failed: stale AWG 3.1 parameters still present in '${IFACE}' memory."
+      if printf '%s\n' "$show_out" | grep -qiE "^[[:space:]]*(header protection key|HeaderProtectionKey)[[:space:]]*:" && \
+         ! printf '%s\n' "$show_out" | grep -qiE "^[[:space:]]*(header protection key|HeaderProtectionKey)[[:space:]]*:[[:space:]]*(\(none\)|off|0)?[[:space:]]*$"; then
+        err "Post-reload check failed: stale HeaderProtectionKey still active in '${IFACE}' memory."
+        verify_fail=1
+      fi
+      if printf '%s\n' "$show_out" | grep -qiE "^[[:space:]]*(random trailers|RandomTrailers|disable cookies|DisableCookies)[[:space:]]*:[[:space:]]*(on|true|1)([[:space:]]|$)"; then
+        err "Post-reload check failed: stale AWG 3.1 feature (RandomTrailers/DisableCookies) still active in '${IFACE}' memory."
+        verify_fail=1
+      fi
+      if printf '%s\n' "$show_out" | grep -qiE "^[[:space:]]*(content padding addition|ContentPaddingAddition)[[:space:]]*:[[:space:]]*([1-9]|[0-9]+-[1-9])"; then
+        err "Post-reload check failed: stale ContentPaddingAddition still active in '${IFACE}' memory."
         verify_fail=1
       fi
     fi
     if [[ "$target_profile" == "1.5" ]]; then
-      if printf '%s\n' "$show_out" | grep -qiE "^[[:space:]]*(s3|s4)[[:space:]]*:"; then
-        err "Post-reload check failed: stale S3/S4 parameters still present in '${IFACE}' memory for 1.5 profile."
+      if printf '%s\n' "$show_out" | grep -qiE "^[[:space:]]*(s3|s4)[[:space:]]*:[[:space:]]*[1-9]"; then
+        err "Post-reload check failed: stale S3/S4 parameters still active in '${IFACE}' memory for 1.5 profile."
         verify_fail=1
       fi
     fi
