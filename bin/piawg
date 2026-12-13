@@ -151,7 +151,7 @@ ENDPOINT_PORT="${ENDPOINT_PORT//[[:space:]]/}"
 DNS1="${PIAWG_DNS1:-}"
 DNS2="${PIAWG_DNS2:-}"
 SUBNET="$(normalize_subnet "${PIAWG_SUBNET:-10.8.1}")"
-DEFAULT_MTU="${PIAWG_MTU:-1350}"
+DEFAULT_MTU="${PIAWG_MTU:-1280}"
 DEFAULT_MTU="${DEFAULT_MTU//[[:space:]]/}"
 CLIENT_ALLOWED_IPS="${PIAWG_ALLOWED_IPS:-0.0.0.0/0}"
 KEEPALIVE="${PIAWG_KEEPALIVE:-25}"
@@ -2336,7 +2336,7 @@ sync_client_confs() {
   server_mtu=$(get_server_mtu)
   server_mtu="${server_mtu//[[:space:]]/}"
   if [[ ! "$server_mtu" =~ ^[0-9]+$ ]] || (( 10#$server_mtu < 576 || 10#$server_mtu > 9000 )); then
-    server_mtu=1350
+    server_mtu=1280
   else
     server_mtu="$((10#$server_mtu))"
   fi

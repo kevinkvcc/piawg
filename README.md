@@ -71,7 +71,7 @@ services:
       - PIAWG_DNS1=${PIAWG_DNS1:-1.1.1.1}
       - PIAWG_DNS2=${PIAWG_DNS2:-}
       - PIAWG_SUBNET=${PIAWG_SUBNET:-10.8.1}
-      - PIAWG_MTU=${PIAWG_MTU:-1350}
+      - PIAWG_MTU=${PIAWG_MTU:-1280}
       - PIAWG_ALLOWED_IPS=${PIAWG_ALLOWED_IPS:-0.0.0.0/0}
       - PIAWG_KEEPALIVE=${PIAWG_KEEPALIVE:-25}
       - PIAWG_USE_PSK=${PIAWG_USE_PSK:-1}
@@ -133,7 +133,7 @@ Updating the image preserves your existing server and client configs in `./data`
 | `PIAWG_DNS1` | `1.1.1.1` | Primary DNS pushed to VPN clients |
 | `PIAWG_DNS2` | *(empty)* | Optional secondary DNS |
 | `PIAWG_SUBNET` | `10.8.1` | Client VPN subnet prefix (also accepts `10.8.1.0/24`; applies on initial setup only) |
-| `PIAWG_MTU` | `1350` | Tunnel MTU (recommended for AmneziaWG obfuscation overhead) |
+| `PIAWG_MTU` | `1280` | Tunnel MTU (default `1280` prevents Path MTU blackholes on 4G/5G, hotel Wi-Fi, IPv6, and AWG 2.0/3.1 obfuscation; fiber users can optionally set `1350`–`1380`) |
 | `PIAWG_ALLOWED_IPS` | `0.0.0.0/0` | Client routing (`0.0.0.0/0` = full tunnel) |
 | `PIAWG_KEEPALIVE` | `25` | `PersistentKeepalive` interval in seconds (set `0` to disable) |
 | `PIAWG_USE_PSK` | `1` | Generate a PresharedKey (`1` = enabled, `0` = disabled) |
@@ -181,9 +181,9 @@ docker exec -it piawg piawg -obfs rotate -y
 
 When using a **UniFi Travel Router** over VPN (even with standard WireGuard, and especially with AmneziaWG's extra obfuscation overhead on hotel Wi-Fi or LTE), devices behind the router often experience Path MTU issues where the VPN connects and pings succeed, but certain HTTPS websites or apps hang or fail to load.
 
-PiAWG automatically configures server-side **TCP MSS Clamping** (`iptables -I FORWARD 1 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu`) alongside the default `MTU = 1350`, dynamically adjusting TCP packet sizes to fit the tunnel without manual router tweaking.
+PiAWG automatically configures server-side **TCP MSS Clamping** (`iptables -I FORWARD 1 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu`) alongside the default `MTU = 1280`, dynamically adjusting TCP packet sizes to fit the tunnel without manual router tweaking.
 
-> **Cellular / IPv6 MTU Tip:** Default `PIAWG_MTU=1350` is fragmentation-free on Ethernet (`1500`) and PPPoE (`1492`) even under AWG `3.1` (since `amneziawg-go` clamps padding to the tunnel MTU). If you use the VPN primarily over 4G/5G cellular networks (e.g. MTU `1420`) or IPv6 and notice UDP/video stalling, set `PIAWG_MTU=1280`, run `piawg -sync`, and re-import the updated client config (or set MTU to `1280` directly in the app).
+> **Why `PIAWG_MTU=1280` by default?** `1280` is now the default to prevent Path MTU blackholes on 4G/5G cellular networks, hotel Wi-Fi, IPv6, and AWG 2.0/3.1 obfuscation (aligning with Tailscale, Cloudflare WARP, and official WireGuard mobile clients). Advanced users on pure fiber networks seeking maximum raw throughput can optionally override `PIAWG_MTU` to `1350`–`1380` (then run `docker exec -it piawg piawg -sync` and re-import client configs).
 
 <details>
 <summary>Optional: UniFi Travel Router (UTR) TTL Tip</summary>
@@ -221,7 +221,7 @@ piawg -h,  help      Show help dialog
 
 - **VPN connects (or handshake fails) with no internet:** Verify UDP port forwarding for `PIAWG_PORT` on your router, double-check that `PIAWG_HOST` resolves to your public IP, and run `docker exec -it piawg piawg -d` to check interface, port, IP forwarding, and NAT status.
 - **Port `443/udp` conflict in `Host` mode:** Another service (such as Nginx or Caddy with HTTP/3 QUIC) may already be using UDP `443`. Change `PIAWG_PORT` (e.g. `51820`), restart the container, and update your router's UDP port forward.
-- **Some websites hang or video stalls on 4G/5G or IPv6:** Built-in TCP MSS clamping handles most hotel Wi-Fi and UTR path MTU issues automatically. If you still see UDP/video stalling over cellular (4G/5G) or IPv6 networks, set `PIAWG_MTU=1280`, recreate the container, run `docker exec -it piawg piawg -sync`, and re-import the updated client config (or set MTU to `1280` directly in the app).
+- **Some websites hang or video stalls on 4G/5G, hotel Wi-Fi, or IPv6:** PiAWG defaults to `PIAWG_MTU=1280` with built-in TCP MSS clamping to prevent Path MTU blackholes across cellular, hotel Wi-Fi, IPv6, and AWG 2.0/3.1 obfuscation (aligning with Tailscale, Cloudflare WARP, and official WireGuard mobile clients). If you upgraded from an older version still using `1350`, set `PIAWG_MTU=1280`, recreate the container, run `docker exec -it piawg piawg -sync`, and re-import the updated client config (or set MTU to `1280` directly in the app). Advanced users on pure fiber networks seeking maximum raw throughput can optionally override `PIAWG_MTU` to `1350`–`1380`.
 - **Clients stopped connecting after `piawg -obfs`:** Switching or rotating obfuscation parameters invalidates previously exported client configs. Re-import the updated `.conf` from `./data/configs/<name>.conf` or rescan its QR code with `docker exec -it piawg piawg -qr <name>`.
 
 ---

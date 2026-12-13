@@ -76,6 +76,8 @@ REAL_AWG="$MOCK_AWG" \
 grep -q "^Address = 10.9.0.1/24$" "$TEST_DIR/awg0.conf" || fail "docker entrypoint did not normalize /24 PIAWG_SUBNET"
 grep -q 'PIAWG_HOST="nas.example.com"' "$TEST_DIR/setupVars.conf" || fail "docker entrypoint did not normalize URL/port in PIAWG_HOST"
 grep -q "ListenPort = 51820" "$TEST_DIR/awg0.conf" || fail "docker entrypoint did not apply PIAWG_PORT"
+grep -q "^MTU = 1280$" "$TEST_DIR/awg0.conf" || fail "docker entrypoint did not default MTU to 1280"
+grep -q '^PIAWG_MTU="1280"$' "$TEST_DIR/setupVars.conf" || fail "docker entrypoint did not default PIAWG_MTU to 1280 in setupVars.conf"
 grep -q "198.51.100.0/24 -j RETURN" "$TEST_DIR/awg0.conf" || fail "docker entrypoint did not apply valid PIAWG_LAN_BYPASS"
 ! grep -q "bad;cidr" "$TEST_DIR/awg0.conf" || fail "docker entrypoint injected invalid CIDR into awg0.conf"
 [[ "$(grep -cE '^H[1-4] = [0-9]+-[0-9]+$' "$TEST_DIR/awg0.conf")" == "4" ]] || fail "docker entrypoint did not generate AWG 2.0 range syntax in H1-H4"
@@ -448,7 +450,7 @@ Error: Unknown device type.
 │       Running amneziawg-go is not required because this      │
 └──────────────────────────────────────────────────────────────┘
 [#] awg setconf awg0 /dev/fd/63
-[#] ip link set mtu 1350 up dev awg0
+[#] ip link set mtu 1280 up dev awg0
 OUT
 if [[ "${MOCK_FAIL:-0}" == "1" ]]; then
   echo "REAL_ERROR: invalid PostUp rule" >&2
@@ -461,7 +463,7 @@ up_out=$(PIAWG_ENTRYPOINT_INIT_ONLY=1 PIAWG_TEST_UP_FILTER=1 PIAWG_DIR="$EP_DIR"
 ! echo "$up_out" | grep -q "Unknown device type" || fail "startup filter leaked 'Unknown device type'"
 ! echo "$up_out" | grep -q "Running amneziawg-go is not required" || fail "startup filter leaked amneziawg-go box"
 echo "$up_out" | grep -q "\[#\] amneziawg-go awg0" || fail "startup filter stripped legitimate amneziawg-go line"
-echo "$up_out" | grep -q "ip link set mtu 1350 up dev awg0" || fail "startup filter stripped legitimate ip link line"
+echo "$up_out" | grep -q "ip link set mtu 1280 up dev awg0" || fail "startup filter stripped legitimate ip link line"
 
 fail_rc=0
 fail_out=$(MOCK_FAIL=1 PIAWG_ENTRYPOINT_INIT_ONLY=1 PIAWG_TEST_UP_FILTER=1 PIAWG_DIR="$EP_DIR" REAL_AWG="$MOCK_AWG" AWG_QUICK="$MOCK_AWG_QUICK" "$ENTRYPOINT_BIN" 2>&1) || fail_rc=$?
@@ -525,16 +527,16 @@ echo "$force_out" | grep -q "Restored backup:" || fail "piawg -rs --force did no
 grep -q '^PIAWG_NET_MODE="bridge"' "$RS_DIR/setupVars.conf" || fail "--force restore did not update PIAWG_NET_MODE to bridge"
 
 # Interface / Network Type change detection + container settings diff checklist: modify current awg0.conf MTU & setupVars PIAWG_HOST/PIAWG_MTU, then restore backup
-sed -i 's/MTU = 1350/MTU = 1400/' "$RS_DIR/awg0.conf"
+sed -i 's/MTU = 1280/MTU = 1400/' "$RS_DIR/awg0.conf"
 sed -i 's/PIAWG_HOST="vpn.example.com"/PIAWG_HOST="changed.example.com"/' "$RS_DIR/setupVars.conf"
-sed -i 's/PIAWG_MTU="1350"/PIAWG_MTU="1400"/' "$RS_DIR/setupVars.conf"
+sed -i 's/PIAWG_MTU="1280"/PIAWG_MTU="1400"/' "$RS_DIR/setupVars.conf"
 rs_chg_out=$(TEST_NET_MODE="bridge" run_rs_piawg -rs "$(basename "$bk_file")" -y --force)
 echo "$rs_chg_out" | grep -q "restart required to apply all changes" || fail "piawg -rs did not warn when [Interface] changed"
 ! echo "$rs_chg_out" | grep -q "AmneziaWG reloaded" || fail "piawg -rs ran partial sync_awg when restart was required"
 echo "$rs_chg_out" | grep -q "docker restart" || fail "piawg -rs did not advise docker restart in Docker mode"
 echo "$rs_chg_out" | grep -q "Update these container settings (Docker GUI / .env) to match the restored backup" || fail "piawg -rs did not print container settings diff header"
 echo "$rs_chg_out" | grep -q "PIAWG_HOST          : changed.example.com -> vpn.example.com" || fail "piawg -rs diff missing PIAWG_HOST change"
-echo "$rs_chg_out" | grep -q "PIAWG_MTU           : 1400 -> 1350" || fail "piawg -rs diff missing PIAWG_MTU change"
+echo "$rs_chg_out" | grep -q "PIAWG_MTU           : 1400 -> 1280" || fail "piawg -rs diff missing PIAWG_MTU change"
 
 # Security & cross-environment sanitization tests: path traversal, symlink, unexpected file, missing awg0.conf, duplicate entry, native setupVars sanitization & .DS_Store ignore
 python3 - "$RS_DIR/backups" "$RS_DIR/awg0.conf" << 'PY'
@@ -569,7 +571,7 @@ make_tgz("ansi-spoof.tgz", [
     ("amneziawg/setupVars.conf", 'PIAWG_NET_MODE="host"\nPIAWG_HOST="evil\x1b[31mSPOOF.example.com"\n', "file"),
 ])
 make_tgz("conf-only.tgz", [
-    ("amneziawg/awg0.conf", conf_body.replace("ListenPort = 443", "ListenPort = 51821").replace("MTU = 1350", "MTU = 1380"), "file"),
+    ("amneziawg/awg0.conf", conf_body.replace("ListenPort = 443", "ListenPort = 51821").replace("MTU = 1280", "MTU = 1380"), "file"),
 ])
 make_tgz("native-with-junk.tgz", [
     ("amneziawg/awg0.conf", conf_body, "file"),
@@ -1059,7 +1061,7 @@ cat > "$OBFS_BIN/ip" << 'EOF'
 case "$*" in
   "link show awg0")
     if [[ -f "$OBFS_LIVE_CONF" ]]; then
-      echo "99: awg0: <POINTOPOINT,NOARP,UP,LOWER_UP> mtu 1350 qdisc noqueue state UNKNOWN"
+      echo "99: awg0: <POINTOPOINT,NOARP,UP,LOWER_UP> mtu 1280 qdisc noqueue state UNKNOWN"
       exit 0
     fi
     exit 1
@@ -1489,7 +1491,7 @@ Error: Unknown device type.
 │       Running amneziawg-go is not required because this      │
 └──────────────────────────────────────────────────────────────┘
 [#] awg setconf awg0 /dev/fd/63
-[#] ip link set mtu 1350 up dev awg0
+[#] ip link set mtu 1280 up dev awg0
 OUT
 case "$action" in
   down)
@@ -1532,7 +1534,7 @@ flt_ok_out=$(
 ! echo "$flt_ok_out" | grep -q "Missing WireGuard" || fail "rebuild_awg_iface filter leaked kmod warning"
 ! echo "$flt_ok_out" | grep -q "Running amneziawg-go is not required" || fail "rebuild_awg_iface filter leaked amneziawg-go box"
 echo "$flt_ok_out" | grep -q "\[#\] amneziawg-go awg0" || fail "rebuild_awg_iface filter stripped legitimate amneziawg-go line"
-echo "$flt_ok_out" | grep -q "ip link set mtu 1350 up dev awg0" || fail "rebuild_awg_iface filter stripped legitimate ip link line"
+echo "$flt_ok_out" | grep -q "ip link set mtu 1280 up dev awg0" || fail "rebuild_awg_iface filter stripped legitimate ip link line"
 
 flt_fail_rc=0
 flt_fail_out=$(
