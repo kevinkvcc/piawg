@@ -790,22 +790,22 @@ cmd_help() {
   cat << 'HELP'
 ::: Control all PiAWG (AmneziaWG) specific functions!
 :::
-::: Usage: piawg <command> [option]
+::: Usage: piawg <command> [option]  (run 'piawg <command> -h' for details)
 :::
 ::: Commands:
-:::    -a, add              Create a client conf profile
-:::    -c, clients          List any connected clients to the server
-:::    -d, debug            Start a debugging session if having trouble
-:::    -l, list             List all clients
-:::   -qr, qrcode           Show the qrcode of a client for use with the mobile app
-:::    -s, show             Print the conf profile of a client
-:::    -r, remove           Remove a client
-:::  -off, off              Disable a client
-:::   -on, on               Enable a client
-:::   -bk, backup           Backup AmneziaWG configs and client profiles
-:::   -rs, restore          Restore AmneziaWG configs and client profiles from backup
-::: -sync, sync             Sync server Endpoint, MTU & obfuscation params to all client confs
-::: -obfs, obfs             Switch obfuscation profile (2.0 [default], 3.1; CLI-only legacy: utr, 1.5) or rotate
+:::    -a, add              Create a client conf profile (-ipv4 for IPv4-only)
+:::    -c, clients          List connected clients and transfer stats (-b for bytes)
+:::    -d, debug            Run server, network, NAT & profile diagnostics
+:::    -l, list             List all clients and disabled clients
+:::   -qr, qrcode           Show client QR code (-a256 supported)
+:::    -s, show             Print the conf profile of one or more clients
+:::    -r, remove           Remove one or more clients and revoke access
+:::  -off, off              Disable one or more clients (-v to list disabled)
+:::   -on, on               Re-enable one or more disabled clients (-v to list)
+:::   -bk, backup           Backup server config, keys & client profiles
+:::   -rs, restore          Restore server config, keys & client profiles
+::: -sync, sync             Sync Endpoint, MTU & obfuscation to client confs
+::: -obfs, obfs             Switch obfuscation profile (2.0 / 3.1) or rotate
 :::    -h, help             Show this help dialog
 HELP
 }
@@ -1738,12 +1738,13 @@ _run_backup() {
 }
 
 cmd_backup() {
-  require_conf
   if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
     echo "::: Usage: piawg -bk"
-    echo "::: Backups are saved to PIAWG_BACKUP_DIR (setupVars.conf) or ~/piawgbackup/."
+    echo "::: Backup dir: $(resolve_backup_dir)"
     exit 0
-  elif [[ $# -gt 0 && -n "${1:-}" ]]; then
+  fi
+  require_conf
+  if [[ $# -gt 0 && -n "${1:-}" ]]; then
     err "Custom backup path on CLI is disabled for safety. Configure PIAWG_BACKUP_DIR in $PIAWG_SETUP_VARS instead."
     exit 1
   fi
@@ -1909,6 +1910,7 @@ cmd_restore() {
 :::  --force             Allow restoring even if Network Type differs (host / bridge / br0/macvlan)
 :::  -h, --help          Show this usage dialog
 RS_HELP
+        echo "::: Backup dir: $(resolve_backup_dir)"
         exit 0
         ;;
       -y|--yes)
@@ -3556,7 +3558,7 @@ case "${1:-}" in
     shift
     cmd_obfs "$@"
     ;;
-  -h|--help|help|"")
+  -h|-help|--help|help|"")
     cmd_help
     ;;
   *)

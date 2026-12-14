@@ -209,20 +209,20 @@ Most devices send packets with a default TTL of `64`. Passing through a travel r
 ## CLI Commands (`docker exec -it piawg piawg <cmd>`)
 
 ```text
-piawg -a,  add       Create a client conf profile (first-time profile prompt, auto IP reuse, optional PSK, -ipv4 for IPv4-only)
-piawg -c,  clients   List connected clients and transfer stats (-b for raw bytes)
-piawg -d,  debug     Run server, interface, port, forwarding, NAT & active profile diagnostics
+piawg -a,  add       Create a client conf profile (-ipv4 for IPv4-only)
+piawg -c,  clients   List connected clients and transfer stats (-b for bytes)
+piawg -d,  debug     Run server, network, NAT & profile diagnostics
 piawg -l,  list      List all clients and disabled clients
-piawg -qr, qrcode    Show client QR code (-a256 supported, auto-redraw on terminal resize)
-piawg -s,  show      Print the full conf profile of one or more clients
-piawg -r,  remove    Remove one or more clients and revoke access (with confirmation)
-piawg -off, off      Disable one or more clients without deleting keys (-v to list disabled)
-piawg -on,  on       Re-enable one or more disabled clients (-v to list disabled)
-piawg -bk, backup    Backup server config, keys & clients to ./data/backups/
-piawg -rs, restore   Restore server config, keys & clients from ./data/backups/
-piawg -sync, sync    Sync server Endpoint, MTU & obfuscation params to all client .conf files
-piawg -obfs, obfs    Switch obfuscation profile (2.0 [default], 3.1; CLI-only legacy: utr, 1.5) or rotate
-piawg -h,  help      Show help dialog
+piawg -qr, qrcode    Show client QR code (-a256 supported)
+piawg -s,  show      Print the conf profile of one or more clients
+piawg -r,  remove    Remove one or more clients and revoke access
+piawg -off, off      Disable one or more clients (-v to list disabled)
+piawg -on,  on       Re-enable one or more disabled clients (-v to list)
+piawg -bk, backup    Backup server config, keys & client profiles to ./data/backups/
+piawg -rs, restore   Restore server config, keys & client profiles from ./data/backups/
+piawg -sync, sync    Sync Endpoint, MTU & obfuscation to client confs
+piawg -obfs, obfs    Switch obfuscation profile (2.0 / 3.1) or rotate
+piawg -h,  help      Show this help dialog
 ```
 
 > **Tip:** Add `alias piawg='docker exec -it piawg piawg'` to your shell profile (`~/.bashrc` or `~/.zshrc`) to run shorter commands like `piawg -a` or `piawg -d`.
