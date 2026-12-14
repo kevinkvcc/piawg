@@ -141,7 +141,7 @@ Updating the image preserves your existing server and client configs in `./data`
 | `PIAWG_ALLOWED_IPS` | `0.0.0.0/0` | Client routing (`0.0.0.0/0` = full tunnel) |
 | `PIAWG_KEEPALIVE` | `25` | `PersistentKeepalive` interval in seconds (set `0` to disable) |
 | `PIAWG_USE_PSK` | `1` | Generate a PresharedKey (`1` = enabled, `0` = disabled) |
-| `PIAWG_IPV6_BLOCK` | `1` | Automatic IPv6 leak prevention via ULA + `ip6tables` `FORWARD REJECT` (`1` = auto-probe & enable, `0` = disable). Requires `--sysctl net.ipv6.conf.all.forwarding=1` and `PIAWG_MTU >= 1280`; gracefully falls back to IPv4-only with a warning if any check fails. |
+| `PIAWG_IPV6_BLOCK` | `1` | Prevent IPv6 leaks by blocking IPv6 traffic (`1` = enabled, `0` = disabled). Requires `net.ipv6.conf.all.forwarding=1`; otherwise protection is off and IPv6 may leak. |
 | `PIAWG_LAN_BYPASS` | *(empty)* | Optional home LAN subnet(s) (e.g. `192.168.1.0/24`) to show real VPN IPs on your LAN.<br>`Host` / `Custom` mode only (requires a static route on your main router, e.g. route `10.8.1.0/24` via the container/host LAN IP); not supported in `Bridge` mode. |
 | `PIAWG_EGRESS_DEV` | *(auto)* | Optional egress network interface for NAT masquerade (e.g. `eth0`, `ens18`, `wlan0`). Auto-detected from the default route when empty; usually only needed in `network_mode: host` on multi-NIC hosts. |
 | `TZ` | `UTC` | Container timezone for logs and client creation timestamps |
@@ -182,24 +182,12 @@ docker exec -it piawg piawg -obfs rotate -y
 
 > **Upgrading from an older PiAWG version?** Existing deployments keep their current `awg0.conf` untouched across image upgrades. Run `piawg -obfs` whenever you want to switch to Pure `2.0` / `3.1` or adopt the new RFC 5780 STUN `I1` packet.
 
-### Built-in IPv6 Leak Prevention (`PIAWG_IPV6_BLOCK`)
+### IPv6 Leak Prevention
 
-On dual-stack client networks (such as 5G/LTE or home Wi-Fi with native IPv6), an IPv4-only VPN tunnel (`AllowedIPs = 0.0.0.0/0`) allows IPv6 traffic to bypass the VPN completely and leak your real IP/ISP.
-
-When `PIAWG_IPV6_BLOCK=1` (default), PiAWG automatically probes the container environment at startup and, if supported:
-- Derives a deterministic IPv6 ULA `/64` subnet from `PIAWG_SUBNET` (e.g., `10.8.1` → `fd00:10:8:1::/64`) and assigns `::1/64` to `awg0`.
-- Adds a scoped `ip6tables` rule (`FORWARD -i awg0 -j REJECT --reject-with icmp6-adm-prohibited`) so forwarded IPv6 packets fail immediately instead of hanging for 5+ seconds, letting Happy Eyeballs fall back to IPv4 instantaneously.
-- Generates dual-stack client configs by default (`Address = <v4>/32, <ula>::<id>/128`, `AllowedIPs = 0.0.0.0/0, ::/0`).
-
-**Requirements & Graceful Fallback:** Docker containers need `--sysctl net.ipv6.conf.all.forwarding=1` (included in `docker-compose.yml`) and `PIAWG_MTU >= 1280`. If IPv6 is disabled, `net.ipv6.conf.all.forwarding` is not `1`, `ip6tables REJECT` is unavailable, or `PIAWG_MTU < 1280`, PiAWG logs a warning and gracefully falls back to IPv4-only mode without failing container startup.
-
-**IPv4-Only Opt-Out (`-ipv4`):** For strict routers or clients that reject IPv6 fields on import, pass `-ipv4` (or `--ipv4`) when creating a peer:
-
-```bash
-docker exec -it piawg piawg -a my-router -ipv4
-```
-
-Both dual-stack and `-ipv4` peers coexist cleanly on the same server.
+- **Enabled by default (`PIAWG_IPV6_BLOCK=1`)**: Stops your real IPv6 address from leaking on dual-stack networks (e.g., 5G or modern home broadband) by blocking IPv6 inside the tunnel so devices switch to IPv4 immediately without delays.
+- **Requirement**: Requires `--sysctl net.ipv6.conf.all.forwarding=1` (already included in `docker-compose.yml` and the Unraid template). If omitted, PiAWG logs a warning and IPv6 leak protection stays off (clients with IPv6 may leak their real IP).
+- **IPv4-only devices**: If a router or client refuses to import a dual-stack config, generate an IPv4-only profile with `piawg -a <name> -ipv4`.
+- **Disable**: Set `PIAWG_IPV6_BLOCK=0` if your network has no IPv6 and you don't need leak protection (though leaving it enabled has no downside).
 
 ### Built-in TCP MSS Clamping (Fixes Hanging Websites on UTR)
 

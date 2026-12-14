@@ -1696,7 +1696,7 @@ echo "$dbg_host_out" | grep -q "amneziawg kernel module is loaded" || fail "cmd_
 echo "$dbg_host_out" | grep -q "All core checks passed!" || fail "cmd_debug on native host failed with kernel module loaded (got: $dbg_host_out)"
 pass "cmd_debug requires amneziawg-go in Docker mode (no host kmod fallback) and accepts kmod on native host"
 
-# 28. IPv6 leak prevention (ULA + ip6tables FORWARD REJECT, auto-probe, -ipv4/--ipv4, unified dual-stack across profiles, backup/restore & graceful fallback)
+# 28. IPv6 leak prevention (ULA + ip6tables FORWARD REJECT, auto-probe, -ipv4 only, unified dual-stack across profiles, backup/restore & graceful fallback)
 V6_DIR="$TMP_ROOT/ipv6_block_test"
 V6_PROC="$TMP_ROOT/mock_proc_v6"
 V6_BIN="$TMP_ROOT/mock_v6_bin"
@@ -1739,38 +1739,50 @@ grep -q "^Address = 10.8.1.2/32, fd00:10:8:1::2/128$" "$V6_DIR/configs/v6peer.co
 grep -q "^AllowedIPs = 0.0.0.0/0, ::/0$" "$V6_DIR/configs/v6peer.conf" || fail "v6peer.conf missing ::/0 in AllowedIPs"
 grep -q "^AllowedIPs = 10.8.1.2/32, fd00:10:8:1::2/128$" "$V6_DIR/awg0.conf" || fail "server awg0.conf missing v6peer ULA /128"
 
-# -ipv4 (primary) and --ipv4 (alias) peers coexist without IPv6
+# -ipv4 peer coexists without IPv6, and --ipv4 is rejected & not advertised in help
 PIAWG_DIR="$V6_DIR" "$PIAWG_BIN" -a v4peer -ipv4 -y >/dev/null
 grep -q "^Address = 10.8.1.3/32$" "$V6_DIR/configs/v4peer.conf" || fail "v4peer.conf (-ipv4) should be IPv4-only Address"
 grep -q "^AllowedIPs = 0.0.0.0/0$" "$V6_DIR/configs/v4peer.conf" || fail "v4peer.conf (-ipv4) should be IPv4-only AllowedIPs"
 ! grep -q "fd00:" "$V6_DIR/configs/v4peer.conf" || fail "v4peer.conf (-ipv4) leaked ULA"
 grep -q "^AllowedIPs = 10.8.1.3/32$" "$V6_DIR/awg0.conf" || fail "server awg0.conf v4peer should be IPv4-only"
 
-PIAWG_DIR="$V6_DIR" "$PIAWG_BIN" -a v4alias --ipv4 -y >/dev/null
-grep -q "^Address = 10.8.1.4/32$" "$V6_DIR/configs/v4alias.conf" || fail "v4alias.conf (--ipv4) should be IPv4-only Address"
-grep -q "^AllowedIPs = 0.0.0.0/0$" "$V6_DIR/configs/v4alias.conf" || fail "v4alias.conf (--ipv4) should be IPv4-only AllowedIPs"
-! grep -q "fd00:" "$V6_DIR/configs/v4alias.conf" || fail "v4alias.conf (--ipv4) leaked ULA"
+if PIAWG_DIR="$V6_DIR" "$PIAWG_BIN" -a v4reject --ipv4 -y &>/dev/null; then
+  fail "piawg -a should reject deprecated --ipv4 flag"
+fi
+if PIAWG_DIR="$V6_DIR" "$PIAWG_BIN" -a -h | grep -q -- "--ipv4"; then
+  fail "piawg -a -h should not advertise --ipv4"
+fi
 
 # Backup & restore validates ip6tables PostDown (2>/dev/null || true) cleanly
 PIAWG_TEST_DOCKER=1 PIAWG_DIR="$V6_DIR" "$PIAWG_BIN" -bk >/dev/null
 PIAWG_TEST_DOCKER=1 PIAWG_DIR="$V6_DIR" "$PIAWG_BIN" -rs 1 -y >/dev/null
 
-# All profiles (including utr) default to dual-stack unless -ipv4/--ipv4 is explicitly passed
+# All profiles (including utr) default to dual-stack unless -ipv4 is explicitly passed
 PIAWG_DIR="$V6_DIR" "$PIAWG_BIN" -obfs utr -y >/dev/null
 PIAWG_DIR="$V6_DIR" "$PIAWG_BIN" -a utrdual -y >/dev/null
-grep -q "^Address = 10.8.1.5/32, fd00:10:8:1::5/128$" "$V6_DIR/configs/utrdual.conf" || fail "utrdual.conf should default to dual-stack Address"
+grep -q "^Address = 10.8.1.4/32, fd00:10:8:1::4/128$" "$V6_DIR/configs/utrdual.conf" || fail "utrdual.conf should default to dual-stack Address"
 grep -q "^AllowedIPs = 0.0.0.0/0, ::/0$" "$V6_DIR/configs/utrdual.conf" || fail "utrdual.conf should default to dual-stack AllowedIPs"
-grep -q "^AllowedIPs = 10.8.1.5/32, fd00:10:8:1::5/128$" "$V6_DIR/awg0.conf" || fail "server awg0.conf utrdual should include ULA /128"
+grep -q "^AllowedIPs = 10.8.1.4/32, fd00:10:8:1::4/128$" "$V6_DIR/awg0.conf" || fail "server awg0.conf utrdual should include ULA /128"
 
-# Graceful fallback checks: MTU < 1280, disable_ipv6=1, forwarding=0, REJECT unsupported, PIAWG_IPV6_BLOCK=0
+# Graceful fallback checks: MTU < 1280, forwarding=0, disable_ipv6=1, REJECT unsupported, PIAWG_IPV6_BLOCK=0
 fb_mtu_out=$(
   PATH="$V6_BIN:$PATH" PIAWG_PROC_IPV6_DIR="$V6_PROC" PIAWG_ENTRYPOINT_INIT_ONLY=1 \
   PIAWG_DIR="$V6_DIR" PIAWG_MTU="1200" PIAWG_IPV6_BLOCK="1" REAL_AWG="$MOCK_AWG" \
     "$ENTRYPOINT_BIN" 2>&1
 )
-echo "$fb_mtu_out" | grep -q "falling back to IPv4-only mode" || fail "MTU=1200 did not fall back gracefully"
+echo "$fb_mtu_out" | grep -q "WARNING: IPv6 leak protection is off — clients with IPv6 may leak their real IP (PIAWG_MTU=1200 < 1280)." || fail "MTU=1200 did not emit expected warning (got: $fb_mtu_out)"
 grep -q "^Address = 10.8.1.1/24$" "$V6_DIR/awg0.conf" || fail "fallback did not strip ULA from awg0.conf Address"
 ! grep -q "icmp6-adm-prohibited" "$V6_DIR/awg0.conf" || fail "fallback did not remove ip6tables PostUp/PostDown"
+
+echo "0" > "$V6_PROC/forwarding"
+fb_fwd_out=$(
+  PATH="$V6_BIN:$PATH" PIAWG_PROC_IPV6_DIR="$V6_PROC" PIAWG_ENTRYPOINT_INIT_ONLY=1 \
+  PIAWG_DIR="$TMP_ROOT/v6_fb_fwd" PIAWG_HOST="vpn.example.com" PIAWG_MTU="1280" PIAWG_IPV6_BLOCK="1" REAL_AWG="$MOCK_AWG" \
+    "$ENTRYPOINT_BIN" 2>&1
+)
+echo "$fb_fwd_out" | grep -q "WARNING: IPv6 leak protection is off — clients with IPv6 may leak their real IP\." || fail "forwarding=0 warning mismatch (got: $fb_fwd_out)"
+echo "$fb_fwd_out" | grep -q "HINT: Add '--sysctl net.ipv6.conf.all.forwarding=1' to fix this." || fail "forwarding=0 hint mismatch (got: $fb_fwd_out)"
+echo "1" > "$V6_PROC/forwarding"
 
 echo "1" > "$V6_PROC/disable_ipv6"
 fb_dis_out=$(
@@ -1778,7 +1790,7 @@ fb_dis_out=$(
   PIAWG_DIR="$TMP_ROOT/v6_fb_dis" PIAWG_HOST="vpn.example.com" PIAWG_MTU="1280" PIAWG_IPV6_BLOCK="1" REAL_AWG="$MOCK_AWG" \
     "$ENTRYPOINT_BIN" 2>&1
 )
-echo "$fb_dis_out" | grep -q "disable_ipv6=1" || fail "disable_ipv6=1 probe failure not reported"
+echo "$fb_dis_out" | grep -q "IPv6 disabled" || fail "disable_ipv6=1 probe failure not reported (got: $fb_dis_out)"
 echo "0" > "$V6_PROC/disable_ipv6"
 
 fb_rej_out=$(
@@ -1786,7 +1798,7 @@ fb_rej_out=$(
   PIAWG_DIR="$TMP_ROOT/v6_fb_rej" PIAWG_HOST="vpn.example.com" PIAWG_MTU="1280" PIAWG_IPV6_BLOCK="1" REAL_AWG="$MOCK_AWG" \
     "$ENTRYPOINT_BIN" 2>&1
 )
-echo "$fb_rej_out" | grep -q "REJECT target unsupported" || fail "REJECT unsupported probe failure not reported"
+echo "$fb_rej_out" | grep -q "ip6tables REJECT unsupported" || fail "REJECT unsupported probe failure not reported (got: $fb_rej_out)"
 
 fb_off_out=$(
   PATH="$V6_BIN:$PATH" PIAWG_PROC_IPV6_DIR="$V6_PROC" PIAWG_ENTRYPOINT_INIT_ONLY=1 \
@@ -1795,7 +1807,7 @@ fb_off_out=$(
 )
 echo "$fb_off_out" | grep -q "PIAWG_IPV6_BLOCK=0" || fail "PIAWG_IPV6_BLOCK=0 did not log disabled"
 grep -q "^Address = 10.8.1.1/24$" "$TMP_ROOT/v6_fb_off/awg0.conf" || fail "PIAWG_IPV6_BLOCK=0 added ULA"
-pass "IPv6 leak prevention (auto-probe, ULA + ip6tables REJECT, -ipv4/--ipv4, unified dual-stack, backup/restore & graceful fallbacks)"
+pass "IPv6 leak prevention (auto-probe, ULA + ip6tables REJECT, -ipv4 only, unified dual-stack, backup/restore & graceful fallbacks)"
 
 echo ""
 echo "ALL DOCKER TESTS PASSED!"

@@ -1299,7 +1299,7 @@ cmd_add() {
         use_psk=1
         shift
         ;;
-      -ipv4|--ipv4)
+      -ipv4)
         ipv4_only=1
         shift
         ;;
@@ -1317,7 +1317,7 @@ cmd_add() {
 :::  -n, --name <name>     Client name
 :::      --psk             Generate a PresharedKey (default from setupVars.conf)
 :::      --no-psk          Skip PresharedKey generation for this client
-:::  -ipv4, --ipv4         Generate an IPv4-only client profile (omit IPv6 ULA & ::/0, e.g. for strict routers)
+:::  -ipv4                 Generate an IPv4-only client profile (omit IPv6 ULA & ::/0, e.g. for strict routers)
 :::  -y, --yes             Non-interactive (skip first-time profile and QR prompts)
 :::  -h, --help            Show this help dialog
 ADD_HELP

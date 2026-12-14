@@ -539,7 +539,8 @@ probe_ipv6_block() {
   fi
 
   local proc_v6_dir="${PIAWG_PROC_IPV6_DIR:-/proc/sys/net/ipv6/conf/all}"
-  local -a failures=()
+  local -a other_failures=()
+  local need_fwd_hint=0 need_mtu_hint=0 need_v6_hint=0
 
   local v6_disabled=""
   if [[ -r "${proc_v6_dir}/disable_ipv6" ]]; then
@@ -547,7 +548,8 @@ probe_ipv6_block() {
     v6_disabled="${v6_disabled//[[:space:]]/}"
   fi
   if [[ "$v6_disabled" != "0" ]]; then
-    failures+=("disable_ipv6=${v6_disabled:-unreadable} (need 0)")
+    other_failures+=("IPv6 disabled")
+    need_v6_hint=1
   fi
 
   local v6_fwd=""
@@ -556,11 +558,11 @@ probe_ipv6_block() {
     v6_fwd="${v6_fwd//[[:space:]]/}"
   fi
   if [[ "$v6_fwd" != "1" ]]; then
-    failures+=("net.ipv6.conf.all.forwarding=${v6_fwd:-unreadable} (need 1)")
+    need_fwd_hint=1
   fi
 
   if ! command -v ip6tables &>/dev/null || ! ip6tables -L FORWARD >/dev/null 2>&1; then
-    failures+=("ip6tables FORWARD chain unavailable")
+    other_failures+=("ip6tables unavailable")
   else
     local probe_chain="PIAWG_V6P_$$"
     local reject_ok=0
@@ -572,20 +574,38 @@ probe_ipv6_block() {
       ip6tables -X "$probe_chain" >/dev/null 2>&1 || true
     fi
     if (( reject_ok == 0 )); then
-      failures+=("ip6tables REJECT target unsupported")
+      other_failures+=("ip6tables REJECT unsupported")
     fi
   fi
 
   if [[ ! "$eff_mtu" =~ ^[0-9]+$ ]] || (( 10#$eff_mtu < 1280 )); then
-    failures+=("PIAWG_MTU=${eff_mtu} (< 1280 IPv6 minimum)")
+    other_failures+=("PIAWG_MTU=${eff_mtu} < 1280")
+    need_mtu_hint=1
   fi
 
-  if (( ${#failures[@]} > 0 )); then
-    local reason_str="" f
-    for f in "${failures[@]}"; do
-      reason_str="${reason_str:+${reason_str}; }${f}"
-    done
-    log "WARNING: IPv6 leak prevention probe failed (${reason_str}); falling back to IPv4-only mode."
+  if (( need_fwd_hint == 1 || ${#other_failures[@]} > 0 )); then
+    if (( need_fwd_hint == 1 && ${#other_failures[@]} == 0 )); then
+      log "WARNING: IPv6 leak protection is off — clients with IPv6 may leak their real IP."
+      log "HINT: Add '--sysctl net.ipv6.conf.all.forwarding=1' to fix this."
+    else
+      local reason_str="" f
+      if (( need_fwd_hint == 1 )); then
+        other_failures=("IPv6 forwarding off" "${other_failures[@]}")
+      fi
+      for f in "${other_failures[@]}"; do
+        reason_str="${reason_str:+${reason_str}; }${f}"
+      done
+      log "WARNING: IPv6 leak protection is off — clients with IPv6 may leak their real IP (${reason_str})."
+      if (( need_fwd_hint == 1 )); then
+        log "HINT: Add '--sysctl net.ipv6.conf.all.forwarding=1' to fix this."
+      fi
+      if (( need_mtu_hint == 1 )); then
+        log "HINT: Set PIAWG_MTU=1280 (minimum required for IPv6) to enable it."
+      fi
+      if (( need_v6_hint == 1 )); then
+        log "HINT: Enable IPv6 on the container (net.ipv6.conf.all.disable_ipv6=0) to fix this."
+      fi
+    fi
     return 0
   fi
 
