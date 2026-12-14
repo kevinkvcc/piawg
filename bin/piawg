@@ -264,6 +264,46 @@ resolve_client_conf() {
   fi
 }
 
+is_client_ipv4_only() {
+  local dev="$1" fallback_allowed="${2:-}"
+  local conf_file
+  conf_file="$(resolve_client_conf "$dev")"
+  if [[ -n "$conf_file" && -f "$conf_file" && ! -L "$conf_file" ]]; then
+    awk '
+      /^[ \t]*\[Interface\][ \t]*(#.*)?$/ { sec = "i"; next }
+      /^[ \t]*\[Peer\][ \t]*(#.*)?$/      { sec = "p"; next }
+      /^[ \t]*\[/                         { sec = ""; next }
+      {
+        line = $0
+        sub(/[ \t]*#.*$/, "", line)
+        if (sec == "i" && line ~ /^[ \t]*Address[ \t]*=/) {
+          sub(/^[ \t]*Address[ \t]*=[ \t]*/, "", line)
+          if (index(line, ":") > 0) has_v6 = 1
+        } else if (sec == "p" && line ~ /^[ \t]*AllowedIPs[ \t]*=/) {
+          sub(/^[ \t]*AllowedIPs[ \t]*=[ \t]*/, "", line)
+          if (index(line, ":") > 0) has_v6 = 1
+        }
+      }
+      END { exit (has_v6 ? 1 : 0) }
+    ' "$conf_file"
+    return $?
+  fi
+  if [[ -n "$fallback_allowed" ]]; then
+    [[ "$fallback_allowed" != *:* ]]
+    return $?
+  fi
+  return 1
+}
+
+format_client_label() {
+  local dev="$1" fallback_allowed="${2:-}"
+  if [[ -n "$dev" && "$dev" != "Unknown" ]] && is_client_ipv4_only "$dev" "$fallback_allowed"; then
+    printf '%s (IPv4 only)\n' "$dev"
+  else
+    printf '%s\n' "$dev"
+  fi
+}
+
 resolve_server_pub() {
   if [[ -f "$KEYS_DIR/server_pub" ]]; then
     echo "$KEYS_DIR/server_pub"
@@ -1047,6 +1087,7 @@ CONN_HELP
     printf '%s\n' "$dump_out" | tail -n +2 | while IFS=$'\t' read -r pub psk endpoint allowed hs rx tx keepalive; do
       [[ -z "$pub" ]] && continue
       name="${NAMES[$pub]:-Unknown}"
+      name_disp="$(format_client_label "$name" "$allowed")"
       vip="${allowed%%,*}"
       vip="${vip%%/*}"
       if [[ "$hs" == "0" ]]; then
@@ -1061,12 +1102,16 @@ CONN_HELP
         rx_h="$rx"
         tx_h="$tx"
       fi
-      printf "%s\t%s\t%s\t%s\t%s\t%s\n" "$name" "$endpoint" "$vip" "$rx_h" "$tx_h" "$hs_str"
+      printf "%s\t%s\t%s\t%s\t%s\t%s\n" "$name_disp" "$endpoint" "$vip" "$rx_h" "$tx_h" "$hs_str"
     done | sort -t$'\t' -k3,3V
   } | sed 's/\t/    \t/g' | column -t -s $'\t'
 
   echo "::: Disabled clients :::"
-  parse_peers | awk -F'\t' '$1 == "disabled" { print $2 }'
+  local dname
+  while IFS= read -r dname; do
+    [[ -n "$dname" ]] || continue
+    format_client_label "$dname"
+  done < <(parse_peers | awk -F'\t' '$1 == "disabled" { print $2 }')
 }
 
 print_qr() {
@@ -1197,7 +1242,7 @@ prompt_select_clients() {
 
   local i
   for i in "${!candidates[@]}"; do
-    echo "  $((i+1))) ${candidates[$i]}"
+    echo "  $((i+1))) $(format_client_label "${candidates[$i]}")"
   done
 
   local line
@@ -1492,7 +1537,11 @@ ADD_HELP
   if [[ ! -f "$OBFS_INIT_MARKER" ]]; then
     mark_obfs_initialized || true
   fi
-  echo "::: Client '${dev}' created (IP: ${SUBNET}.${next_ip}, MTU: ${server_mtu}, PSK: $([[ -n "$psk_key" ]] && echo "enabled" || echo "disabled"))."
+  local mode_note=""
+  if is_client_ipv4_only "$dev"; then
+    mode_note=", IPv4 only"
+  fi
+  echo "::: Client '${dev}' created (IP: ${SUBNET}.${next_ip}${mode_note}, MTU: ${server_mtu}, PSK: $([[ -n "$psk_key" ]] && echo "enabled" || echo "disabled"))."
   echo "::: Config file: $client_conf"
   export_client_conf "$client_conf" "$dev"
 
@@ -1552,7 +1601,7 @@ cmd_qr() {
       err "Client config for '${dev}' not found in '$CONFIGS_DIR' or '$DIR'."
       exit 1
     fi
-    echo "::: Showing QR code for ${dev} :::"
+    echo "::: Showing QR code for $(format_client_label "$dev") :::"
     print_qr "$conf_file" "$encoding"
   done
 }
@@ -1599,7 +1648,7 @@ cmd_show() {
       err "Client config for '${dev}' not found in '$CONFIGS_DIR' or '$DIR'."
       exit 1
     fi
-    echo "::: Config for ${dev} (${conf_file}) :::"
+    echo "::: Config for $(format_client_label "$dev") (${conf_file}) :::"
     cat "$conf_file"
   done
 }
@@ -3178,12 +3227,17 @@ cmd_list() {
       else
         created="Unknown"
       fi
-      printf "%s\t%s\t%s\n" "$name" "$pub" "$created"
+      name_disp="$(format_client_label "$name")"
+      printf "%s\t%s\t%s\n" "$name_disp" "$pub" "$created"
     done
   } | sed 's/\t/    \t/g' | column -t -s $'\t'
 
   echo "::: Disabled clients :::"
-  parse_peers | awk -F'\t' '$1 == "disabled" { print $2 }'
+  local dname
+  while IFS= read -r dname; do
+    [[ -n "$dname" ]] || continue
+    format_client_label "$dname"
+  done < <(parse_peers | awk -F'\t' '$1 == "disabled" { print $2 }')
 }
 
 cmd_off() {
