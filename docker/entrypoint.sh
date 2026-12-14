@@ -18,6 +18,7 @@ HAS_ENV_ALLOWED_IPS="${PIAWG_ALLOWED_IPS+1}"
 HAS_ENV_KEEPALIVE="${PIAWG_KEEPALIVE+1}"
 HAS_ENV_USE_PSK="${PIAWG_USE_PSK+1}"
 HAS_ENV_LAN_BYPASS="${PIAWG_LAN_BYPASS+1}"
+HAS_ENV_IPV6_BLOCK="${PIAWG_IPV6_BLOCK+1}"
 
 DIR="${PIAWG_DIR:-/etc/amnezia/amneziawg}"
 IFACE="${PIAWG_IFACE:-awg0}"
@@ -435,6 +436,7 @@ KEEPALIVE="${PIAWG_KEEPALIVE:-25}"
 KEEPALIVE="${KEEPALIVE//[[:space:]]/}"
 USE_PSK="$(normalize_bool "${PIAWG_USE_PSK:-1}")"
 LAN_BYPASS="${PIAWG_LAN_BYPASS:-}"
+IPV6_BLOCK="$(normalize_bool "${PIAWG_IPV6_BLOCK:-1}")"
 
 if [[ -n "$HOST" && ! "$HOST" =~ ^[a-zA-Z0-9.:_-]+$ ]]; then
   log "ERROR: Invalid PIAWG_HOST '${HOST}'. Only hostname, IPv4, or IPv6 characters are allowed."
@@ -483,6 +485,10 @@ if [[ "$USE_PSK" != "0" && "$USE_PSK" != "1" ]]; then
   log "ERROR: Invalid PIAWG_USE_PSK '${PIAWG_USE_PSK:-}'. Expected 1/true/yes or 0/false/no."
   exit 1
 fi
+if [[ "$IPV6_BLOCK" != "0" && "$IPV6_BLOCK" != "1" ]]; then
+  log "ERROR: Invalid PIAWG_IPV6_BLOCK '${PIAWG_IPV6_BLOCK:-}'. Expected 1/true/yes or 0/false/no."
+  exit 1
+fi
 
 build_nat_rules() {
   local sub="$1" egress_dev="$2" bypass_list="$3"
@@ -509,6 +515,148 @@ build_nat_rules() {
   down="${down}; iptables -t nat -D POSTROUTING -o ${egress_dev} -j MASQUERADE"
   POST_UP_RULE="$up"
   POST_DOWN_RULE="$down"
+}
+
+IPV6_BLOCK_ACTIVE=0
+IPV6_ULA_PREFIX=""
+IPV6_POST_UP_RULE="ip6tables -I FORWARD 1 -i %i -j REJECT --reject-with icmp6-adm-prohibited"
+IPV6_POST_DOWN_RULE="ip6tables -D FORWARD -i %i -j REJECT --reject-with icmp6-adm-prohibited 2>/dev/null || true"
+
+derive_ula_prefix() {
+  local sub="$1" o1 o2 o3
+  IFS='.' read -r o1 o2 o3 <<< "$sub"
+  printf 'fd00:%d:%d:%d\n' "$((10#$o1))" "$((10#$o2))" "$((10#$o3))"
+}
+
+probe_ipv6_block() {
+  local eff_sub="$1" eff_mtu="$2" eff_enabled="$3"
+  IPV6_BLOCK_ACTIVE=0
+  IPV6_ULA_PREFIX=""
+
+  if [[ "$eff_enabled" != "1" ]]; then
+    log "IPv6 leak prevention disabled (PIAWG_IPV6_BLOCK=0); running in IPv4-only mode."
+    return 0
+  fi
+
+  local proc_v6_dir="${PIAWG_PROC_IPV6_DIR:-/proc/sys/net/ipv6/conf/all}"
+  local -a failures=()
+
+  local v6_disabled=""
+  if [[ -r "${proc_v6_dir}/disable_ipv6" ]]; then
+    v6_disabled=$(cat "${proc_v6_dir}/disable_ipv6" 2>/dev/null || true)
+    v6_disabled="${v6_disabled//[[:space:]]/}"
+  fi
+  if [[ "$v6_disabled" != "0" ]]; then
+    failures+=("disable_ipv6=${v6_disabled:-unreadable} (need 0)")
+  fi
+
+  local v6_fwd=""
+  if [[ -r "${proc_v6_dir}/forwarding" ]]; then
+    v6_fwd=$(cat "${proc_v6_dir}/forwarding" 2>/dev/null || true)
+    v6_fwd="${v6_fwd//[[:space:]]/}"
+  fi
+  if [[ "$v6_fwd" != "1" ]]; then
+    failures+=("net.ipv6.conf.all.forwarding=${v6_fwd:-unreadable} (need 1)")
+  fi
+
+  if ! command -v ip6tables &>/dev/null || ! ip6tables -L FORWARD >/dev/null 2>&1; then
+    failures+=("ip6tables FORWARD chain unavailable")
+  else
+    local probe_chain="PIAWG_V6P_$$"
+    local reject_ok=0
+    if ip6tables -N "$probe_chain" >/dev/null 2>&1; then
+      if ip6tables -A "$probe_chain" -j REJECT --reject-with icmp6-adm-prohibited >/dev/null 2>&1; then
+        reject_ok=1
+      fi
+      ip6tables -F "$probe_chain" >/dev/null 2>&1 || true
+      ip6tables -X "$probe_chain" >/dev/null 2>&1 || true
+    fi
+    if (( reject_ok == 0 )); then
+      failures+=("ip6tables REJECT target unsupported")
+    fi
+  fi
+
+  if [[ ! "$eff_mtu" =~ ^[0-9]+$ ]] || (( 10#$eff_mtu < 1280 )); then
+    failures+=("PIAWG_MTU=${eff_mtu} (< 1280 IPv6 minimum)")
+  fi
+
+  if (( ${#failures[@]} > 0 )); then
+    local reason_str="" f
+    for f in "${failures[@]}"; do
+      reason_str="${reason_str:+${reason_str}; }${f}"
+    done
+    log "WARNING: IPv6 leak prevention probe failed (${reason_str}); falling back to IPv4-only mode."
+    return 0
+  fi
+
+  IPV6_BLOCK_ACTIVE=1
+  IPV6_ULA_PREFIX="$(derive_ula_prefix "$eff_sub")"
+  log "IPv6 leak prevention active (ULA: ${IPV6_ULA_PREFIX}::/64, ip6tables FORWARD REJECT)."
+  return 0
+}
+
+sync_ipv6_block_conf() {
+  local file="$1" eff_sub="$2"
+  local cur_addr tmp_conf
+  cur_addr="$(read_iface_key "$file" "Address")"
+
+  if (( IPV6_BLOCK_ACTIVE == 1 )); then
+    local ula_addr="${IPV6_ULA_PREFIX}::1/64"
+    if [[ -n "$cur_addr" && "$cur_addr" != *:* ]]; then
+      upsert_iface_key "$file" "Address" "${cur_addr}, ${ula_addr}"
+    fi
+    if ! awk '/^[ \t]*\[Interface\][ \t]*(#.*)?$/{i=1;next}/^[ \t]*\[/{i=0} i && /^[ \t]*PostUp[ \t]*=.*ip6tables.*icmp6-adm-prohibited/{f=1} END{exit !f}' "$file"; then
+      tmp_conf=$(mktemp "${DIR}/.${IFACE}.conf.XXXXXX")
+      V6_UP="$IPV6_POST_UP_RULE" V6_DOWN="$IPV6_POST_DOWN_RULE" awk '
+        BEGIN { up = ENVIRON["V6_UP"]; down = ENVIRON["V6_DOWN"]; in_i = 0; inserted = 0 }
+        /^[ \t]*\[Interface\][ \t]*(#.*)?$/ { in_i = 1; print; next }
+        /^[ \t]*\[/ {
+          if (in_i && !inserted) {
+            print "PostUp = " up
+            print "PostDown = " down
+            inserted = 1
+          }
+          in_i = 0; print; next
+        }
+        in_i && /^[ \t]*Post(Up|Down)[ \t]*=.*ip6tables.*icmp6-adm-prohibited/ { next }
+        { print }
+        END {
+          if (in_i && !inserted) {
+            print "PostUp = " up
+            print "PostDown = " down
+          }
+        }
+      ' "$file" > "$tmp_conf"
+      chmod 600 "$tmp_conf" 2>/dev/null || true
+      mv -f "$tmp_conf" "$file"
+    fi
+  else
+    if [[ "$cur_addr" == *:* ]]; then
+      local v4_only="" tok
+      local -a addrs=()
+      IFS=',' read -ra addrs <<< "$cur_addr"
+      for tok in "${addrs[@]}"; do
+        tok="${tok#"${tok%%[![:space:]]*}"}"
+        tok="${tok%"${tok##*[![:space:]]}"}"
+        [[ -z "$tok" || "$tok" == *:* ]] && continue
+        v4_only="${v4_only:+${v4_only}, }${tok}"
+      done
+      if [[ -n "$v4_only" ]]; then
+        upsert_iface_key "$file" "Address" "$v4_only"
+      fi
+    fi
+    if awk '/^[ \t]*\[Interface\][ \t]*(#.*)?$/{i=1;next}/^[ \t]*\[/{i=0} i && /^[ \t]*Post(Up|Down)[ \t]*=.*ip6tables.*icmp6-adm-prohibited/{f=1} END{exit !f}' "$file"; then
+      tmp_conf=$(mktemp "${DIR}/.${IFACE}.conf.XXXXXX")
+      awk '
+        /^[ \t]*\[Interface\][ \t]*(#.*)?$/ { in_i = 1; print; next }
+        /^[ \t]*\[/ { in_i = 0; print; next }
+        in_i && /^[ \t]*Post(Up|Down)[ \t]*=.*ip6tables.*icmp6-adm-prohibited/ { next }
+        { print }
+      ' "$file" > "$tmp_conf"
+      chmod 600 "$tmp_conf" 2>/dev/null || true
+      mv -f "$tmp_conf" "$file"
+    fi
+  fi
 }
 
 generate_obfs_params() {
@@ -803,7 +951,20 @@ sync_existing_server_conf() {
   if [[ "$HAS_ENV_MTU" == "1" && -n "${PIAWG_MTU:-}" && "$MTU" != "$cur_mtu" ]]; then
     upsert_iface_key "$CONF" "MTU" "$MTU"
     SYNC_NOTICES+=("Updated MTU in ${CONF}: ${cur_mtu:-unset} -> ${MTU}")
+    cur_mtu="$MTU"
   fi
+
+  local eff_mtu="${cur_mtu:-$MTU}"
+  local eff_ipv6_block="$IPV6_BLOCK"
+  if [[ "$HAS_ENV_IPV6_BLOCK" != "1" && -f "$SETUP_VARS" ]]; then
+    local saved_v6
+    saved_v6="$(read_setup_var "$SETUP_VARS" "PIAWG_IPV6_BLOCK")"
+    if [[ -n "$saved_v6" ]]; then
+      eff_ipv6_block="$(normalize_bool "$saved_v6")"
+    fi
+  fi
+  probe_ipv6_block "$cur_sub" "$eff_mtu" "$eff_ipv6_block"
+  sync_ipv6_block_conf "$CONF" "$cur_sub"
 
   egress_dev="$(detect_egress_dev)"
   if [[ "$HAS_ENV_LAN_BYPASS" == "1" ]]; then
@@ -892,6 +1053,7 @@ sync_existing_setup_vars() {
   if [[ "$HAS_ENV_ALLOWED_IPS" == "1" && -n "${PIAWG_ALLOWED_IPS:-}" ]]; then upsert_setup_var "$SETUP_VARS" "PIAWG_ALLOWED_IPS" "$ALLOWED_IPS"; fi
   if [[ "$HAS_ENV_KEEPALIVE" == "1" && -n "${PIAWG_KEEPALIVE:-}" ]]; then upsert_setup_var "$SETUP_VARS" "PIAWG_KEEPALIVE" "$KEEPALIVE"; fi
   if [[ "$HAS_ENV_USE_PSK" == "1" && -n "${PIAWG_USE_PSK:-}" ]]; then upsert_setup_var "$SETUP_VARS" "PIAWG_USE_PSK" "$USE_PSK"; fi
+  if [[ "$HAS_ENV_IPV6_BLOCK" == "1" && -n "${PIAWG_IPV6_BLOCK:-}" ]]; then upsert_setup_var "$SETUP_VARS" "PIAWG_IPV6_BLOCK" "$IPV6_BLOCK"; fi
   upsert_setup_var "$SETUP_VARS" "PIAWG_DIR" "$DIR"
   upsert_setup_var "$SETUP_VARS" "PIAWG_BACKUP_DIR" "$BACKUP_DIR"
   local exp_user
@@ -984,12 +1146,17 @@ init_if_needed() {
     POST_UP_RULE=""
     POST_DOWN_RULE=""
     build_nat_rules "$SUBNET" "$egress_dev" "$LAN_BYPASS"
+    probe_ipv6_block "$SUBNET" "$MTU" "$IPV6_BLOCK"
+    local srv_addr="${SUBNET}.1/24"
+    if (( IPV6_BLOCK_ACTIVE == 1 )); then
+      srv_addr="${srv_addr}, ${IPV6_ULA_PREFIX}::1/64"
+    fi
 
     (
       umask 077
       cat << EOF > "$CONF"
 [Interface]
-Address = ${SUBNET}.1/24
+Address = ${srv_addr}
 ListenPort = ${PORT}
 MTU = ${MTU}
 PrivateKey = ${srv_priv}
@@ -1000,6 +1167,12 @@ PostDown = ${POST_DOWN_RULE}
 PostUp = iptables -I FORWARD 1 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
 PostDown = iptables -D FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
 EOF
+      if (( IPV6_BLOCK_ACTIVE == 1 )); then
+        cat << EOF >> "$CONF"
+PostUp = ${IPV6_POST_UP_RULE}
+PostDown = ${IPV6_POST_DOWN_RULE}
+EOF
+      fi
     )
     chown 0:0 "$CONF" 2>/dev/null || true
     chmod 600 "$CONF" 2>/dev/null || true
@@ -1027,6 +1200,7 @@ PIAWG_MTU="$(escape_dq "$MTU")"
 PIAWG_ALLOWED_IPS="$(escape_dq "$ALLOWED_IPS")"
 PIAWG_KEEPALIVE="$(escape_dq "$KEEPALIVE")"
 PIAWG_USE_PSK="$(escape_dq "$USE_PSK")"
+PIAWG_IPV6_BLOCK="$(escape_dq "$IPV6_BLOCK")"
 PIAWG_BACKUP_DIR="$(escape_dq "$BACKUP_DIR")"
 PIAWG_NET_MODE="$(escape_dq "$(detect_net_mode)")"
 PIAWG_EXPORT_DIR=""

@@ -83,7 +83,7 @@ _piawg() {
       return 0
       ;;
     -a|--add|add)
-      mapfile -t COMPREPLY < <(compgen -W "-n --name --psk --no-psk -y --yes -h --help" -- "$cur")
+      mapfile -t COMPREPLY < <(compgen -W "-n --name --psk --no-psk -ipv4 --ipv4 -y --yes -h --help" -- "$cur")
       return 0
       ;;
     -sync|--sync|sync)

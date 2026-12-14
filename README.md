@@ -26,6 +26,7 @@
 - **Zero-config startup**: Auto-generates keys, Pure AmneziaWG `2.0` obfuscation parameters (with RFC 5780 STUN `I1`), and server config on first boot—no manual editing required.
 - **PiVPN-style CLI (`piawg`)**: Familiar commands to add clients (with first-time profile onboarding), display QR codes, switch/rotate obfuscation (`piawg -obfs`), disable/enable, backup/restore, and sync configs.
 - **Multi-profile & UniFi Travel Router ready**: Defaults to Pure AWG `2.0` (compatible with official apps & UniFi Travel Router firmware `6.6.123+`), with one-command switching to AWG `3.1` (strongest anti-DPI), plus built-in TCP MSS Clamping to prevent hanging websites on hotel Wi-Fi and LTE.
+- **Automatic IPv6 leak prevention**: Routes client IPv6 traffic (`::/0`) into the tunnel over a deterministic ULA `/64` and immediately rejects forwarded IPv6 via `ip6tables` (`icmp6-adm-prohibited`), preventing IPv6 leaks on dual-stack networks with instant IPv4 fallback and zero timeouts. Gracefully falls back to IPv4-only when unsupported, with a `-ipv4` CLI opt-out for strict routers.
 - **All Docker network modes**: Works out of the box on `Bridge`, `Host`, and `Custom` (`ipvlan` / `macvlan`, e.g. Unraid `br0` / `br1`).
 - **Minimal privileges**: Runs without `--privileged`—requires only the `NET_ADMIN` capability and `/dev/net/tun`.
 - **Runs anywhere (`amd64` + `arm64`)**: Always uses its bundled userspace `amneziawg-go` (independent of host kernel modules) for consistent AWG `2.0`/`3.1` compatibility across Linux, Raspberry Pi, Unraid, and Synology DSM.
@@ -58,6 +59,7 @@ services:
       - /dev/net/tun:/dev/net/tun
     sysctls:
       - net.ipv4.ip_forward=1
+      - net.ipv6.conf.all.forwarding=1
     ports:
       - "${PIAWG_PORT:-443}:${PIAWG_PORT:-443}/udp"
     volumes:
@@ -75,6 +77,8 @@ services:
       - PIAWG_ALLOWED_IPS=${PIAWG_ALLOWED_IPS:-0.0.0.0/0}
       - PIAWG_KEEPALIVE=${PIAWG_KEEPALIVE:-25}
       - PIAWG_USE_PSK=${PIAWG_USE_PSK:-1}
+      # Automatic IPv6 leak prevention (ULA + ip6tables FORWARD REJECT; 1=auto-probe & enable, 0=disable)
+      - PIAWG_IPV6_BLOCK=${PIAWG_IPV6_BLOCK:-1}
       # Optional: comma-separated LAN CIDRs to bypass NAT (e.g. 192.168.1.0/24)
       - PIAWG_LAN_BYPASS=${PIAWG_LAN_BYPASS:-}
       # Optional: override auto-detected egress interface for NAT (mainly for multi-NIC host mode)
@@ -137,6 +141,7 @@ Updating the image preserves your existing server and client configs in `./data`
 | `PIAWG_ALLOWED_IPS` | `0.0.0.0/0` | Client routing (`0.0.0.0/0` = full tunnel) |
 | `PIAWG_KEEPALIVE` | `25` | `PersistentKeepalive` interval in seconds (set `0` to disable) |
 | `PIAWG_USE_PSK` | `1` | Generate a PresharedKey (`1` = enabled, `0` = disabled) |
+| `PIAWG_IPV6_BLOCK` | `1` | Automatic IPv6 leak prevention via ULA + `ip6tables` `FORWARD REJECT` (`1` = auto-probe & enable, `0` = disable). Requires `--sysctl net.ipv6.conf.all.forwarding=1` and `PIAWG_MTU >= 1280`; gracefully falls back to IPv4-only with a warning if any check fails. |
 | `PIAWG_LAN_BYPASS` | *(empty)* | Optional home LAN subnet(s) (e.g. `192.168.1.0/24`) to show real VPN IPs on your LAN.<br>`Host` / `Custom` mode only (requires a static route on your main router, e.g. route `10.8.1.0/24` via the container/host LAN IP); not supported in `Bridge` mode. |
 | `PIAWG_EGRESS_DEV` | *(auto)* | Optional egress network interface for NAT masquerade (e.g. `eth0`, `ens18`, `wlan0`). Auto-detected from the default route when empty; usually only needed in `network_mode: host` on multi-NIC hosts. |
 | `TZ` | `UTC` | Container timezone for logs and client creation timestamps |
@@ -177,6 +182,25 @@ docker exec -it piawg piawg -obfs rotate -y
 
 > **Upgrading from an older PiAWG version?** Existing deployments keep their current `awg0.conf` untouched across image upgrades. Run `piawg -obfs` whenever you want to switch to Pure `2.0` / `3.1` or adopt the new RFC 5780 STUN `I1` packet.
 
+### Built-in IPv6 Leak Prevention (`PIAWG_IPV6_BLOCK`)
+
+On dual-stack client networks (such as 5G/LTE or home Wi-Fi with native IPv6), an IPv4-only VPN tunnel (`AllowedIPs = 0.0.0.0/0`) allows IPv6 traffic to bypass the VPN completely and leak your real IP/ISP.
+
+When `PIAWG_IPV6_BLOCK=1` (default), PiAWG automatically probes the container environment at startup and, if supported:
+- Derives a deterministic IPv6 ULA `/64` subnet from `PIAWG_SUBNET` (e.g., `10.8.1` → `fd00:10:8:1::/64`) and assigns `::1/64` to `awg0`.
+- Adds a scoped `ip6tables` rule (`FORWARD -i awg0 -j REJECT --reject-with icmp6-adm-prohibited`) so forwarded IPv6 packets fail immediately instead of hanging for 5+ seconds, letting Happy Eyeballs fall back to IPv4 instantaneously.
+- Generates dual-stack client configs by default (`Address = <v4>/32, <ula>::<id>/128`, `AllowedIPs = 0.0.0.0/0, ::/0`).
+
+**Requirements & Graceful Fallback:** Docker containers need `--sysctl net.ipv6.conf.all.forwarding=1` (included in `docker-compose.yml`) and `PIAWG_MTU >= 1280`. If IPv6 is disabled, `net.ipv6.conf.all.forwarding` is not `1`, `ip6tables REJECT` is unavailable, or `PIAWG_MTU < 1280`, PiAWG logs a warning and gracefully falls back to IPv4-only mode without failing container startup.
+
+**IPv4-Only Opt-Out (`-ipv4`):** For strict routers or clients that reject IPv6 fields on import, pass `-ipv4` (or `--ipv4`) when creating a peer:
+
+```bash
+docker exec -it piawg piawg -a my-router -ipv4
+```
+
+Both dual-stack and `-ipv4` peers coexist cleanly on the same server.
+
 ### Built-in TCP MSS Clamping (Fixes Hanging Websites on UTR)
 
 When using a **UniFi Travel Router** over VPN (even with standard WireGuard, and especially with AmneziaWG's extra obfuscation overhead on hotel Wi-Fi or LTE), devices behind the router often experience Path MTU issues where the VPN connects and pings succeed, but certain HTTPS websites or apps hang or fail to load.
@@ -197,7 +221,7 @@ Most devices send packets with a default TTL of `64`. Passing through a travel r
 ## CLI Commands (`docker exec -it piawg piawg <cmd>`)
 
 ```text
-piawg -a,  add       Create a client conf profile (first-time profile prompt, auto IP reuse, optional PSK)
+piawg -a,  add       Create a client conf profile (first-time profile prompt, auto IP reuse, optional PSK, -ipv4 for IPv4-only)
 piawg -c,  clients   List connected clients and transfer stats (-b for raw bytes)
 piawg -d,  debug     Run server, interface, port, forwarding, NAT & active profile diagnostics
 piawg -l,  list      List all clients and disabled clients

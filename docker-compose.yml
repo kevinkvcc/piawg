@@ -12,6 +12,7 @@ services:
       - /dev/net/tun:/dev/net/tun
     sysctls:
       - net.ipv4.ip_forward=1
+      - net.ipv6.conf.all.forwarding=1
     ports:
       - "${PIAWG_PORT:-443}:${PIAWG_PORT:-443}/udp"
     volumes:
@@ -29,6 +30,8 @@ services:
       - PIAWG_ALLOWED_IPS=${PIAWG_ALLOWED_IPS:-0.0.0.0/0}
       - PIAWG_KEEPALIVE=${PIAWG_KEEPALIVE:-25}
       - PIAWG_USE_PSK=${PIAWG_USE_PSK:-1}
+      # Automatic IPv6 leak prevention (ULA + ip6tables FORWARD REJECT; 1=auto-probe & enable, 0=disable)
+      - PIAWG_IPV6_BLOCK=${PIAWG_IPV6_BLOCK:-1}
       # Optional: comma-separated LAN CIDRs to bypass NAT (e.g. 192.168.1.0/24)
       - PIAWG_LAN_BYPASS=${PIAWG_LAN_BYPASS:-}
       # Optional: override auto-detected egress interface for NAT (mainly for multi-NIC host mode)

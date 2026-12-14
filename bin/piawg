@@ -24,7 +24,7 @@ load_setup_vars() {
   while IFS= read -r _line || [[ -n "$_line" ]]; do
     _line="${_line%$'\r'}"
     [[ "$_line" =~ ^[[:space:]]*($|#) ]] && continue
-    if [[ "$_line" =~ ^[[:space:]]*(PIAWG_(IFACE|DIR|HOST|PORT|ENDPOINT_PORT|DNS1|DNS2|SUBNET|MTU|ALLOWED_IPS|KEEPALIVE|USE_PSK|BACKUP_DIR|EXPORT_DIR|EXPORT_USER|NET_MODE))=(.*)$ ]]; then
+    if [[ "$_line" =~ ^[[:space:]]*(PIAWG_(IFACE|DIR|HOST|PORT|ENDPOINT_PORT|DNS1|DNS2|SUBNET|MTU|ALLOWED_IPS|KEEPALIVE|USE_PSK|IPV6_BLOCK|BACKUP_DIR|EXPORT_DIR|EXPORT_USER|NET_MODE))=(.*)$ ]]; then
       _key="${BASH_REMATCH[1]}"
       _val="${BASH_REMATCH[3]}"
       _val="${_val#"${_val%%[![:space:]]*}"}"
@@ -328,6 +328,51 @@ get_server_subnet() {
     fi
   fi
   echo "${sub:-$SUBNET}"
+}
+
+get_server_ula_prefix() {
+  local addr tok v6_part=""
+  addr="$(read_iface_key "Address")"
+  local -a parts=()
+  IFS=',' read -ra parts <<< "$addr"
+  for tok in "${parts[@]}"; do
+    tok="${tok//[[:space:]]/}"
+    if [[ "$tok" == *:* ]]; then
+      v6_part="${tok%%/*}"
+      break
+    fi
+  done
+  if [[ "$v6_part" =~ ^([0-9a-fA-F:]+)::([0-9a-fA-F]+)?$ ]]; then
+    printf '%s\n' "${BASH_REMATCH[1]}"
+  fi
+}
+
+build_client_allowed_ips() {
+  local base="$1" mode="$2"
+  local tok has_v6_default=0 out=""
+  local -a parts=()
+  IFS=',' read -ra parts <<< "$base"
+  if [[ "$mode" == "1" ]]; then
+    for tok in "${parts[@]}"; do
+      tok="${tok#"${tok%%[![:space:]]*}"}"
+      tok="${tok%"${tok##*[![:space:]]}"}"
+      [[ -z "$tok" ]] && continue
+      [[ "$tok" == "::/0" ]] && has_v6_default=1
+      out="${out:+${out}, }${tok}"
+    done
+    if (( has_v6_default == 0 )); then
+      out="${out:+${out}, }::/0"
+    fi
+    printf '%s\n' "$out"
+  else
+    for tok in "${parts[@]}"; do
+      tok="${tok#"${tok%%[![:space:]]*}"}"
+      tok="${tok%"${tok##*[![:space:]]}"}"
+      [[ -z "$tok" || "$tok" == *:* ]] && continue
+      out="${out:+${out}, }${tok}"
+    done
+    printf '%s\n' "${out:-0.0.0.0/0}"
+  fi
 }
 
 sync_ipvlan_lan_bypass_peers() {
@@ -828,6 +873,16 @@ cmd_debug() {
     has_error=1
   fi
 
+  local dbg_ula
+  dbg_ula="$(get_server_ula_prefix)"
+  if [[ -n "$dbg_ula" ]]; then
+    if command -v ip6tables &>/dev/null && ip6tables -S FORWARD 2>/dev/null | grep -q "icmp6-adm-prohibited"; then
+      echo -e "  [\e[1;32mOK\e[0m]   IPv6 leak prevention active (ULA: ${dbg_ula}::/64, ip6tables FORWARD REJECT)"
+    else
+      echo -e "  [\e[1;33mWARN\e[0m] IPv6 ULA (${dbg_ula}::/64) configured but ip6tables FORWARD REJECT rule not detected"
+    fi
+  fi
+
   local dbg_dev dbg_link=""
   dbg_dev="${PIAWG_EGRESS_DEV:-}"
   if [[ -z "$dbg_dev" ]]; then
@@ -1216,6 +1271,7 @@ cmd_add() {
   local dev=""
   local auto_qr=""
   local use_psk="$USE_PSK"
+  local ipv4_only=0
 
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -1243,6 +1299,10 @@ cmd_add() {
         use_psk=1
         shift
         ;;
+      -ipv4|--ipv4)
+        ipv4_only=1
+        shift
+        ;;
       -y|--yes)
         auto_qr="n"
         shift
@@ -1257,6 +1317,7 @@ cmd_add() {
 :::  -n, --name <name>     Client name
 :::      --psk             Generate a PresharedKey (default from setupVars.conf)
 :::      --no-psk          Skip PresharedKey generation for this client
+:::  -ipv4, --ipv4         Generate an IPv4-only client profile (omit IPv6 ULA & ::/0, e.g. for strict routers)
 :::  -y, --yes             Non-interactive (skip first-time profile and QR prompts)
 :::  -h, --help            Show this help dialog
 ADD_HELP
@@ -1360,6 +1421,21 @@ ADD_HELP
     fi
   fi
 
+  local server_ula_prefix client_addr peer_allowed_ips client_allowed_ips
+  server_ula_prefix="$(get_server_ula_prefix)"
+
+  client_addr="${SUBNET}.${next_ip}/32"
+  peer_allowed_ips="${SUBNET}.${next_ip}/32"
+  client_allowed_ips="$CLIENT_ALLOWED_IPS"
+  if [[ -n "$server_ula_prefix" ]] && (( ipv4_only == 0 )); then
+    local client_v6="${server_ula_prefix}::${next_ip}/128"
+    client_addr="${client_addr}, ${client_v6}"
+    peer_allowed_ips="${peer_allowed_ips}, ${client_v6}"
+    client_allowed_ips="$(build_client_allowed_ips "$CLIENT_ALLOWED_IPS" 1)"
+  elif (( ipv4_only == 1 )); then
+    client_allowed_ips="$(build_client_allowed_ips "$CLIENT_ALLOWED_IPS" 0)"
+  fi
+
   local client_conf="$CONFIGS_DIR/${dev}.conf"
   (
     umask 077
@@ -1371,7 +1447,7 @@ ADD_HELP
     {
       echo "[Interface]"
       echo "PrivateKey = ${priv_key}"
-      echo "Address = ${SUBNET}.${next_ip}/32"
+      echo "Address = ${client_addr}"
       echo "DNS = ${dns_line}"
       echo "MTU = ${server_mtu}"
       if [[ -n "$obfs_params" ]]; then
@@ -1384,7 +1460,7 @@ ADD_HELP
         echo "PresharedKey = ${psk_key}"
       fi
       echo "Endpoint = ${endpoint}"
-      echo "AllowedIPs = ${CLIENT_ALLOWED_IPS}"
+      echo "AllowedIPs = ${client_allowed_ips}"
       echo "PersistentKeepalive = ${KEEPALIVE}"
     } > "$client_conf"
   )
@@ -1405,7 +1481,7 @@ ADD_HELP
     if [[ -n "$psk_key" ]]; then
       echo "PresharedKey = ${psk_key}"
     fi
-    echo "AllowedIPs = ${SUBNET}.${next_ip}/32"
+    echo "AllowedIPs = ${peer_allowed_ips}"
     echo "### end ${dev} ###"
   } >> "$tmp_file"
   atomic_replace_conf "$tmp_file"
@@ -1947,7 +2023,7 @@ MAX_ARCHIVE_BYTES = 20 * 1024 * 1024  # 20 MiB compressed cap
 MAX_MEMBERS = 2000
 MAX_BYTES = 50 * 1024 * 1024          # 50 MiB uncompressed cap
 SAFE_FILE_RE = re.compile(r'^[A-Za-z0-9._-]{1,128}$')
-SAFE_IPTABLES_CMD_RE = re.compile(r'^ip6?tables[ \t]+[A-Za-z0-9_./:%@ ,=-]+$')
+SAFE_IPTABLES_CMD_RE = re.compile(r'^ip6?tables[ \t]+[A-Za-z0-9_./:%@ ,=-]+(?:[ \t]+2>/dev/null[ \t]+\|\|[ \t]+true)?$')
 ALLOWED_ROOTS = {f"{iface}.conf", "setupVars.conf", ".obfs_initialized", "keys", "configs"}
 IGNORED_OS_JUNK = {".DS_Store", "Thumbs.db", "desktop.ini"}
 
@@ -2193,7 +2269,7 @@ PY
   local -a env_diffs=()
   if [[ -f "$PIAWG_SETUP_VARS" && -f "${stage_dir}/setupVars.conf" ]]; then
     local ek ev_cur ev_bk
-    for ek in PIAWG_HOST PIAWG_PORT PIAWG_ENDPOINT_PORT PIAWG_MTU PIAWG_DNS1 PIAWG_DNS2 PIAWG_ALLOWED_IPS PIAWG_KEEPALIVE PIAWG_USE_PSK; do
+    for ek in PIAWG_HOST PIAWG_PORT PIAWG_ENDPOINT_PORT PIAWG_MTU PIAWG_DNS1 PIAWG_DNS2 PIAWG_ALLOWED_IPS PIAWG_KEEPALIVE PIAWG_USE_PSK PIAWG_IPV6_BLOCK; do
       ev_cur="$(sanitize_tty "$(read_setup_var_from_file "$PIAWG_SETUP_VARS" "$ek")")"
       ev_bk="$(sanitize_tty "$(read_setup_var_from_file "${stage_dir}/setupVars.conf" "$ek")")"
       if [[ "$ev_cur" != "$ev_bk" ]]; then
