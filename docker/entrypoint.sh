@@ -615,6 +615,31 @@ probe_ipv6_block() {
   return 0
 }
 
+extract_client_conf_ula() {
+  local cf="$1"
+  [[ -f "$cf" && ! -L "$cf" ]] || return 0
+  awk '
+    /^[ \t]*\[Interface\][ \t]*(#.*)?$/ { in_i = 1; next }
+    /^[ \t]*\[/ { in_i = 0; next }
+    in_i {
+      line = $0
+      sub(/[ \t]*#.*$/, "", line)
+      if (line ~ /^[ \t]*Address[ \t]*=/) {
+        sub(/^[ \t]*Address[ \t]*=[ \t]*/, "", line)
+        n = split(line, arr, ",")
+        for (i = 1; i <= n; i++) {
+          tok = arr[i]
+          gsub(/^[ \t]+|[ \t\r]+$/, "", tok)
+          if (index(tok, ":") > 0) {
+            print tok
+            exit
+          }
+        }
+      }
+    }
+  ' "$cf"
+}
+
 sync_ipv6_block_conf() {
   local file="$1" eff_sub="$2"
   local cur_addr tmp_conf
@@ -650,6 +675,81 @@ sync_ipv6_block_conf() {
       chmod 600 "$tmp_conf" 2>/dev/null || true
       mv -f "$tmp_conf" "$file"
     fi
+
+    # Restore dual-stack peer ULA /128 AllowedIPs if previously stripped during an IPv6-off fallback
+    local peer_ula_map="" pname pcf pula
+    while IFS= read -r pname; do
+      [[ -n "$pname" ]] || continue
+      [[ "${pname,,}" == "setupvars" || "${pname,,}" == "${IFACE,,}" ]] && continue
+      pcf=""
+      if [[ -f "$CONFIGS_DIR/${pname}.conf" ]]; then
+        pcf="$CONFIGS_DIR/${pname}.conf"
+      elif [[ -f "$DIR/${pname}.conf" && "$DIR/${pname}.conf" != "$SETUP_VARS" && "$DIR/${pname}.conf" != "$CONF" ]]; then
+        pcf="$DIR/${pname}.conf"
+      fi
+      [[ -n "$pcf" ]] || continue
+      pula="$(extract_client_conf_ula "$pcf")"
+      if [[ -n "$pula" ]]; then
+        peer_ula_map="${peer_ula_map}${pname}=${pula}"$'\n'
+      fi
+    done < <(list_registered_peer_names "$file")
+
+    if [[ -n "$peer_ula_map" ]]; then
+      tmp_conf=$(mktemp "${DIR}/.${IFACE}.conf.XXXXXX")
+      PEER_ULA_MAP="$peer_ula_map" awk '
+        BEGIN {
+          n = split(ENVIRON["PEER_ULA_MAP"], lines, "\n")
+          for (i = 1; i <= n; i++) {
+            eq = index(lines[i], "=")
+            if (eq > 1) ula[substr(lines[i], 1, eq - 1)] = substr(lines[i], eq + 1)
+          }
+          cur_p = ""; cand = ""
+        }
+        /^### begin [A-Za-z0-9_-]+ ###[ \t]*$/ {
+          cur_p = $0; sub(/^### begin /, "", cur_p); sub(/ ###[ \t]*$/, "", cur_p); cand = ""; print; next
+        }
+        /^#\[disabled\] ### begin [A-Za-z0-9_-]+ ###[ \t]*$/ {
+          cur_p = $0; sub(/^#\[disabled\] ### begin /, "", cur_p); sub(/ ###[ \t]*$/, "", cur_p); cand = ""; print; next
+        }
+        /^### end / || /^#\[disabled\] ### end / { cur_p = ""; cand = ""; print; next }
+        cur_p == "" && /^# [A-Za-z0-9_-]+[ \t]*$/ && !/^# \[DISABLED\] / {
+          cand = $0; sub(/^# /, "", cand); gsub(/[ \t\r]+$/, "", cand); print; next
+        }
+        cur_p == "" && /^# \[DISABLED\] [A-Za-z0-9_-]+[ \t]*$/ {
+          cand = $0; sub(/^# \[DISABLED\] /, "", cand); gsub(/[ \t\r]+$/, "", cand); print; next
+        }
+        /^(\[Peer\]|#\[disabled\] \[Peer\]|#DISABLED# \[Peer\])[ \t]*(#.*)?$/ {
+          if (cand != "") { cur_p = cand; cand = "" }
+          print; next
+        }
+        /^[ \t]*\[/ { cur_p = ""; cand = ""; print; next }
+        /^[ \t]*$/ {
+          if (cand != "") cand = ""
+          print; next
+        }
+        cur_p != "" && (cur_p in ula) && /^((#\[disabled\] |#DISABLED# )?[ \t]*AllowedIPs[ \t]*=)/ {
+          if (index($0, ":") == 0) {
+            line = $0; prefix = ""; cmt = ""
+            if (match(line, /^(#\[disabled\] |#DISABLED# )?[ \t]*AllowedIPs[ \t]*=[ \t]*/)) {
+              prefix = substr(line, 1, RLENGTH)
+              rest = substr(line, RLENGTH + 1)
+            } else {
+              print; next
+            }
+            if (match(rest, /[ \t]*#.*$/)) {
+              cmt = substr(rest, RSTART)
+              rest = substr(rest, 1, RSTART - 1)
+            }
+            gsub(/[ \t\r]+$/, "", rest)
+            print prefix rest ", " ula[cur_p] cmt
+            next
+          }
+        }
+        { cand = ""; print }
+      ' "$file" > "$tmp_conf"
+      chmod 600 "$tmp_conf" 2>/dev/null || true
+      mv -f "$tmp_conf" "$file"
+    fi
   else
     if [[ "$cur_addr" == *:* ]]; then
       local v4_only="" tok
@@ -665,12 +765,45 @@ sync_ipv6_block_conf() {
         upsert_iface_key "$file" "Address" "$v4_only"
       fi
     fi
-    if awk '/^[ \t]*\[Interface\][ \t]*(#.*)?$/{i=1;next}/^[ \t]*\[/{i=0} i && /^[ \t]*Post(Up|Down)[ \t]*=.*ip6tables.*icmp6-adm-prohibited/{f=1} END{exit !f}' "$file"; then
+    if awk '
+      /^[ \t]*\[Interface\][ \t]*(#.*)?$/ { sec = "i"; next }
+      /^((#\[disabled\] |#DISABLED# )?[ \t]*\[Peer\])[ \t]*(#.*)?$/ { sec = "p"; next }
+      /^[ \t]*\[/ { sec = ""; next }
+      sec == "i" && /^[ \t]*Post(Up|Down)[ \t]*=.*ip6tables.*icmp6-adm-prohibited/ { f = 1 }
+      sec == "p" && /^((#\[disabled\] |#DISABLED# )?[ \t]*AllowedIPs[ \t]*=)/ && index($0, ":") > 0 { f = 1 }
+      END { exit !f }
+    ' "$file"; then
       tmp_conf=$(mktemp "${DIR}/.${IFACE}.conf.XXXXXX")
       awk '
-        /^[ \t]*\[Interface\][ \t]*(#.*)?$/ { in_i = 1; print; next }
-        /^[ \t]*\[/ { in_i = 0; print; next }
-        in_i && /^[ \t]*Post(Up|Down)[ \t]*=.*ip6tables.*icmp6-adm-prohibited/ { next }
+        /^[ \t]*\[Interface\][ \t]*(#.*)?$/ { sec = "i"; print; next }
+        /^((#\[disabled\] |#DISABLED# )?[ \t]*\[Peer\])[ \t]*(#.*)?$/ { sec = "p"; print; next }
+        /^[ \t]*\[/ { sec = ""; print; next }
+        sec == "i" && /^[ \t]*Post(Up|Down)[ \t]*=.*ip6tables.*icmp6-adm-prohibited/ { next }
+        sec == "p" && /^((#\[disabled\] |#DISABLED# )?[ \t]*AllowedIPs[ \t]*=)/ && index($0, ":") > 0 {
+          line = $0; prefix = ""; cmt = ""
+          if (match(line, /^(#\[disabled\] |#DISABLED# )?[ \t]*AllowedIPs[ \t]*=[ \t]*/)) {
+            prefix = substr(line, 1, RLENGTH)
+            rest = substr(line, RLENGTH + 1)
+          } else {
+            print; next
+          }
+          if (match(rest, /[ \t]*#.*$/)) {
+            cmt = substr(rest, RSTART)
+            rest = substr(rest, 1, RSTART - 1)
+          }
+          n = split(rest, arr, ",")
+          out = ""
+          for (i = 1; i <= n; i++) {
+            t = arr[i]
+            gsub(/^[ \t]+|[ \t\r]+$/, "", t)
+            if (t == "" || index(t, ":") > 0) continue
+            out = (out == "" ? t : out ", " t)
+          }
+          if (out != "") {
+            print prefix out cmt
+            next
+          }
+        }
         { print }
       ' "$file" > "$tmp_conf"
       chmod 600 "$tmp_conf" 2>/dev/null || true
@@ -905,12 +1038,13 @@ check_outdated_clients() {
   cur_mtu="$(read_iface_key "$CONF" "MTU")"
   cur_obfs="$(extract_obfs_fingerprint "$CONF")"
 
-  local outdated=0 bad_ep=0 bad_mtu=0 bad_obfs=0 pname cf c_ep c_mtu c_obfs is_bad
+  local outdated=0 bad_ep=0 bad_mtu=0 bad_obfs=0 v6_mismatch=0 pname cf c_ep c_mtu c_obfs is_bad
   while IFS= read -r pname; do
     [[ -n "$pname" ]] || continue
+    [[ "${pname,,}" == "setupvars" || "${pname,,}" == "${IFACE,,}" ]] && continue
     if [[ -f "$CONFIGS_DIR/${pname}.conf" ]]; then
       cf="$CONFIGS_DIR/${pname}.conf"
-    elif [[ -f "$DIR/${pname}.conf" ]]; then
+    elif [[ -f "$DIR/${pname}.conf" && "$DIR/${pname}.conf" != "$SETUP_VARS" && "$DIR/${pname}.conf" != "$CONF" ]]; then
       cf="$DIR/${pname}.conf"
     else
       continue
@@ -930,6 +1064,9 @@ check_outdated_clients() {
       bad_obfs=1; is_bad=1
     fi
     (( is_bad == 1 )) && outdated=$((outdated + 1))
+    if (( IPV6_BLOCK_ACTIVE == 0 )) && [[ -n "$(extract_client_conf_ula "$cf")" ]]; then
+      v6_mismatch=$((v6_mismatch + 1))
+    fi
   done < <(list_registered_peer_names "$CONF")
 
   if (( outdated > 0 )); then
@@ -942,6 +1079,9 @@ check_outdated_clients() {
       reason_str="${reason_str:+${reason_str}, }${r}"
     done
     SYNC_NOTICES+=("NOTICE: ${outdated} client config(s) outdated (${reason_str}) — run 'piawg -sync' to update.")
+  fi
+  if (( v6_mismatch > 0 )); then
+    SYNC_NOTICES+=("WARNING: ${v6_mismatch} dual-stack client config(s) include IPv6 (::/0) while IPv6 leak protection is off — enable IPv6 leak protection or recreate IPv4-only profiles ('piawg -a <name> -ipv4').")
   fi
 }
 
@@ -1074,13 +1214,46 @@ sync_existing_setup_vars() {
   if [[ "$HAS_ENV_KEEPALIVE" == "1" && -n "${PIAWG_KEEPALIVE:-}" ]]; then upsert_setup_var "$SETUP_VARS" "PIAWG_KEEPALIVE" "$KEEPALIVE"; fi
   if [[ "$HAS_ENV_USE_PSK" == "1" && -n "${PIAWG_USE_PSK:-}" ]]; then upsert_setup_var "$SETUP_VARS" "PIAWG_USE_PSK" "$USE_PSK"; fi
   if [[ "$HAS_ENV_IPV6_BLOCK" == "1" && -n "${PIAWG_IPV6_BLOCK:-}" ]]; then upsert_setup_var "$SETUP_VARS" "PIAWG_IPV6_BLOCK" "$IPV6_BLOCK"; fi
+  if [[ "$HAS_ENV_LAN_BYPASS" == "1" ]]; then
+    upsert_setup_var "$SETUP_VARS" "PIAWG_LAN_BYPASS" "$LAN_BYPASS"
+  elif ! grep -q '^PIAWG_LAN_BYPASS=' "$SETUP_VARS" 2>/dev/null; then
+    local existing_bypass=""
+    if [[ -f "$CONF" ]]; then
+      existing_bypass=$(awk '
+        /^[ \t]*\[Interface\][ \t]*(#.*)?$/ { in_i=1; next }
+        /^[ \t]*\[/ { in_i=0; next }
+        in_i && /^[ \t]*PostUp[ \t]*=.*-j[ \t]+RETURN/ {
+          n = split($0, cmds, ";")
+          out = ""
+          for (c = 1; c <= n; c++) {
+            if (cmds[c] ~ /-j[ \t]+RETURN/) {
+              m = split(cmds[c], tok, /[ \t]+/)
+              for (j = 1; j < m; j++) {
+                if (tok[j] == "-d") {
+                  out = (out == "" ? tok[j+1] : out "," tok[j+1])
+                  break
+                }
+              }
+            }
+          }
+          if (out != "") { print out; exit }
+        }
+      ' "$CONF")
+    fi
+    upsert_setup_var "$SETUP_VARS" "PIAWG_LAN_BYPASS" "$existing_bypass"
+  fi
   upsert_setup_var "$SETUP_VARS" "PIAWG_DIR" "$DIR"
   upsert_setup_var "$SETUP_VARS" "PIAWG_BACKUP_DIR" "$BACKUP_DIR"
-  local exp_user
-  exp_user=$(awk -F'=' '/^PIAWG_EXPORT_USER=/{v=substr($0,19); gsub(/^["'\'' \t]+|["'\'' \t\r]+$/,"",v); print v; exit}' "$SETUP_VARS" 2>/dev/null || true)
-  if [[ -n "$exp_user" ]] && ! id "$exp_user" &>/dev/null; then
+  if [[ -f /etc/piawg-docker ]]; then
     upsert_setup_var "$SETUP_VARS" "PIAWG_EXPORT_USER" ""
     upsert_setup_var "$SETUP_VARS" "PIAWG_EXPORT_DIR" ""
+  else
+    local exp_user
+    exp_user=$(awk -F'=' '/^PIAWG_EXPORT_USER=/{v=substr($0,19); gsub(/^["'\'' \t]+|["'\'' \t\r]+$/,"",v); print v; exit}' "$SETUP_VARS" 2>/dev/null || true)
+    if [[ -n "$exp_user" ]] && ! id "$exp_user" &>/dev/null; then
+      upsert_setup_var "$SETUP_VARS" "PIAWG_EXPORT_USER" ""
+      upsert_setup_var "$SETUP_VARS" "PIAWG_EXPORT_DIR" ""
+    fi
   fi
   local cur_net_mode
   cur_net_mode="$(detect_net_mode)"
@@ -1143,15 +1316,33 @@ init_if_needed() {
 
   # 1. Server keys
   if [[ ! -f "$KEYS_DIR/server_priv" || ! -f "$KEYS_DIR/server_pub" ]]; then
-    log "Generating server keypair..."
-    (
-      umask 077
-      local priv pub
-      priv=$("$REAL_AWG" genkey)
-      pub=$(printf '%s\n' "$priv" | "$REAL_AWG" pubkey)
-      printf '%s\n' "$priv" > "$KEYS_DIR/server_priv"
-      printf '%s\n' "$pub" > "$KEYS_DIR/server_pub"
-    )
+    local existing_priv=""
+    if [[ -f "$CONF" ]]; then
+      existing_priv="$(read_iface_key "$CONF" "PrivateKey")"
+    fi
+    if [[ -z "$existing_priv" && -f "$KEYS_DIR/server_priv" ]]; then
+      existing_priv="$(tr -d '[:space:]' < "$KEYS_DIR/server_priv")"
+    fi
+    if [[ -n "$existing_priv" ]]; then
+      log "Reconstructing missing server key file(s) from existing configuration..."
+      (
+        umask 077
+        local pub
+        pub=$(printf '%s\n' "$existing_priv" | "$REAL_AWG" pubkey)
+        printf '%s\n' "$existing_priv" > "$KEYS_DIR/server_priv"
+        printf '%s\n' "$pub" > "$KEYS_DIR/server_pub"
+      )
+    else
+      log "Generating server keypair..."
+      (
+        umask 077
+        local priv pub
+        priv=$("$REAL_AWG" genkey)
+        pub=$(printf '%s\n' "$priv" | "$REAL_AWG" pubkey)
+        printf '%s\n' "$priv" > "$KEYS_DIR/server_priv"
+        printf '%s\n' "$pub" > "$KEYS_DIR/server_pub"
+      )
+    fi
     chown 0:0 "$KEYS_DIR/server_priv" "$KEYS_DIR/server_pub" 2>/dev/null || true
     chmod 600 "$KEYS_DIR/server_priv" "$KEYS_DIR/server_pub" 2>/dev/null || true
   fi
@@ -1221,6 +1412,7 @@ PIAWG_ALLOWED_IPS="$(escape_dq "$ALLOWED_IPS")"
 PIAWG_KEEPALIVE="$(escape_dq "$KEEPALIVE")"
 PIAWG_USE_PSK="$(escape_dq "$USE_PSK")"
 PIAWG_IPV6_BLOCK="$(escape_dq "$IPV6_BLOCK")"
+PIAWG_LAN_BYPASS="$(escape_dq "$LAN_BYPASS")"
 PIAWG_BACKUP_DIR="$(escape_dq "$BACKUP_DIR")"
 PIAWG_NET_MODE="$(escape_dq "$(detect_net_mode)")"
 PIAWG_EXPORT_DIR=""
@@ -1315,10 +1507,25 @@ init_if_needed
 check_outdated_clients
 
 SLEEP_PID=""
+COLLECTOR_PID=""
+PIAWG_STAT_BIN="${PIAWG_STAT_BIN:-/usr/local/bin/piawg-stat}"
+
+start_traffic_collector() {
+  if [[ -x "$PIAWG_STAT_BIN" ]]; then
+    "$PIAWG_STAT_BIN" --daemon --dir "$DIR" --iface "$IFACE" --conf "$CONF" --awg "$REAL_AWG" &
+    COLLECTOR_PID=$!
+  fi
+}
+
 cleanup() {
   log "Stopping ${IFACE}..."
   if [[ -n "$SLEEP_PID" ]]; then
     kill "$SLEEP_PID" 2>/dev/null || true
+  fi
+  if [[ -n "$COLLECTOR_PID" ]]; then
+    kill "$COLLECTOR_PID" 2>/dev/null || true
+    wait "$COLLECTOR_PID" 2>/dev/null || true
+    COLLECTOR_PID=""
   fi
   "$AWG_QUICK" down "$IFACE" || true
   teardown_ipvlan_ct_scrubber
@@ -1330,13 +1537,19 @@ trap cleanup SIGTERM SIGINT
 log "Starting AmneziaWG interface ${IFACE} (userspace: amneziawg-go)..."
 run_awg_quick_up
 setup_ipvlan_ct_scrubber
+start_traffic_collector
 log "PiAWG is ready! Run 'docker exec -it piawg piawg -a' to create clients or 'piawg -d' for diagnostics."
 emit_sync_notices
 
 # Monitor interface & amneziawg-go process
-RELOAD_LOCK="${PIAWG_RELOAD_LOCK:-/tmp/piawg.reloading}"
+if [[ -d /run && -w /run ]]; then
+  _DEFAULT_RELOAD_LOCK="/run/piawg.reloading"
+else
+  _DEFAULT_RELOAD_LOCK="${DIR}/.piawg.reloading"
+fi
+RELOAD_LOCK="${PIAWG_RELOAD_LOCK:-$_DEFAULT_RELOAD_LOCK}"
 is_reload_lock_active() {
-  [[ -f "$RELOAD_LOCK" ]] || return 1
+  [[ -f "$RELOAD_LOCK" && ! -L "$RELOAD_LOCK" ]] || return 1
   local rl_pid
   rl_pid=$(cat "$RELOAD_LOCK" 2>/dev/null || true)
   if [[ -z "$rl_pid" || ( "$rl_pid" =~ ^[0-9]+$ && -d "/proc/${rl_pid}" ) ]]; then
@@ -1365,6 +1578,12 @@ while true; do
     fi
     log "ERROR: Interface ${IFACE} disappeared. Exiting so Docker can restart."
     exit 1
+  fi
+  if [[ -n "$COLLECTOR_PID" ]] && ! kill -0 "$COLLECTOR_PID" 2>/dev/null; then
+    if ! is_reload_lock_active; then
+      wait "$COLLECTOR_PID" 2>/dev/null || true
+      start_traffic_collector
+    fi
   fi
   sleep 10 &
   SLEEP_PID=$!

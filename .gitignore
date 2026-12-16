@@ -22,7 +22,9 @@ data/
 *.bak
 *.tmp
 
-# OS / editor noise
+# OS / editor / Python bytecode noise
+__pycache__/
+*.py[cod]
 .DS_Store
 Thumbs.db
 *~

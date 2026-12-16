@@ -1,14 +1,45 @@
 # Bash completion for piawg
 # Install to /etc/bash_completion.d/piawg
 
+_piawg_read_setup_var() {
+  local key="$1"
+  local sv="/etc/amnezia/amneziawg/setupVars.conf"
+  if [[ -r "$sv" ]]; then
+    KEY="$key" awk '
+      BEGIN { k = ENVIRON["KEY"] }
+      index($0, k "=") == 1 {
+        v = substr($0, length(k) + 2)
+        sub(/\r$/, "", v)
+        gsub(/^[ \t]+|[ \t]+$/, "", v)
+        if ((substr(v, 1, 1) == "\"" && substr(v, length(v), 1) == "\"") || (substr(v, 1, 1) == "\x27" && substr(v, length(v), 1) == "\x27")) {
+          v = substr(v, 2, length(v) - 2)
+        }
+        print v
+        exit
+      }
+    ' "$sv" 2>/dev/null
+  elif sudo -n test -r "$sv" 2>/dev/null; then
+    sudo -n awk -v k="$key" '
+      index($0, k "=") == 1 {
+        v = substr($0, length(k) + 2)
+        sub(/\r$/, "", v)
+        gsub(/^[ \t]+|[ \t]+$/, "", v)
+        if ((substr(v, 1, 1) == "\"" && substr(v, length(v), 1) == "\"") || (substr(v, 1, 1) == "\x27" && substr(v, length(v), 1) == "\x27")) {
+          v = substr(v, 2, length(v) - 2)
+        }
+        print v
+        exit
+      }
+    ' "$sv" 2>/dev/null
+  fi
+}
+
 _piawg_list_clients() {
   local dir="/etc/amnezia/amneziawg"
   local configs_dir="${dir}/configs"
   local export_dir=""
 
-  if [[ -r "${dir}/setupVars.conf" ]]; then
-    export_dir=$(awk -F'=' '/^PIAWG_EXPORT_DIR=/{gsub(/["'\'' \r]/,"",$2); print $2; exit}' "${dir}/setupVars.conf" 2>/dev/null)
-  fi
+  export_dir="$(_piawg_read_setup_var "PIAWG_EXPORT_DIR")"
 
   if [[ -n "$export_dir" && -r "$export_dir" ]]; then
     find "$export_dir" -maxdepth 1 -type f -name '*.conf' -printf '%f\n' 2>/dev/null | sed 's/\.conf$//'
@@ -19,28 +50,46 @@ _piawg_list_clients() {
   fi
 }
 
+_piawg_server_iface() {
+  local iface=""
+  iface="$(_piawg_read_setup_var "PIAWG_IFACE")"
+  printf '%s\n' "${iface:-awg0}"
+}
+
+_piawg_list_backups() {
+  local bdir=""
+  bdir="$(_piawg_read_setup_var "PIAWG_BACKUP_DIR")"
+  if [[ -z "$bdir" ]]; then
+    if [[ -f /etc/piawg-docker ]]; then
+      bdir="/etc/amnezia/amneziawg/backups"
+    else
+      bdir="${HOME}/piawgbackup"
+    fi
+  fi
+  if [[ -r "$bdir" ]]; then
+    find "$bdir" -maxdepth 1 -type f -name '*.tgz' -printf '%f\n' 2>/dev/null
+  elif sudo -n test -d "$bdir" 2>/dev/null; then
+    sudo -n find "$bdir" -maxdepth 1 -type f -name '*.tgz' -printf '%f\n' 2>/dev/null
+  fi
+}
+
 _piawg() {
-  local cur cmd dashopts wordopts
+  local cur cmd dashopts
   COMPREPLY=()
   cur="${COMP_WORDS[COMP_CWORD]}"
   cmd="${COMP_WORDS[1]:-}"
 
-  dashopts="-a -c -d -l -qr -s -r -off -on -bk -rs -sync -obfs -h"
-  wordopts="add clients debug list qrcode show remove off on backup restore sync obfs help"
+  dashopts="-a -c -d -l -qr -s -r -off -on -bk -rs -sync -obfs -stat -h"
 
   if (( COMP_CWORD == 1 )); then
-    if [[ "$cur" == -* ]]; then
-      mapfile -t COMPREPLY < <(compgen -W "$dashopts" -- "$cur")
-    else
-      mapfile -t COMPREPLY < <(compgen -W "$wordopts" -- "$cur")
-    fi
+    mapfile -t COMPREPLY < <(compgen -W "$dashopts" -- "$cur")
     return 0
   fi
 
   case "$cmd" in
-    -qr|--qrcode|qrcode)
+    -qr)
       if [[ "$cur" == -* ]]; then
-        mapfile -t COMPREPLY < <(compgen -W "-a256 --ansi256 -h --help" -- "$cur")
+        mapfile -t COMPREPLY < <(compgen -W "-a256 -h" -- "$cur")
       else
         local clients
         clients=$(_piawg_list_clients)
@@ -48,9 +97,9 @@ _piawg() {
       fi
       return 0
       ;;
-    -s|--show|show)
+    -s)
       if [[ "$cur" == -* ]]; then
-        mapfile -t COMPREPLY < <(compgen -W "-h --help" -- "$cur")
+        mapfile -t COMPREPLY < <(compgen -W "-h" -- "$cur")
       else
         local clients
         clients=$(_piawg_list_clients)
@@ -58,9 +107,9 @@ _piawg() {
       fi
       return 0
       ;;
-    -r|--remove|remove)
+    -r)
       if [[ "$cur" == -* ]]; then
-        mapfile -t COMPREPLY < <(compgen -W "-y --yes -h --help" -- "$cur")
+        mapfile -t COMPREPLY < <(compgen -W "-y -h" -- "$cur")
       else
         local clients
         clients=$(_piawg_list_clients)
@@ -68,9 +117,9 @@ _piawg() {
       fi
       return 0
       ;;
-    -off|--off|off|-on|--on|on)
+    -off|-on)
       if [[ "$cur" == -* ]]; then
-        mapfile -t COMPREPLY < <(compgen -W "-y --yes -v -h --help" -- "$cur")
+        mapfile -t COMPREPLY < <(compgen -W "-y -v -h" -- "$cur")
       else
         local clients
         clients=$(_piawg_list_clients)
@@ -78,32 +127,47 @@ _piawg() {
       fi
       return 0
       ;;
-    -c|--clients|clients)
-      mapfile -t COMPREPLY < <(compgen -W "-b bytes -h help" -- "$cur")
+    -c)
+      mapfile -t COMPREPLY < <(compgen -W "-b -h" -- "$cur")
       return 0
       ;;
-    -a|--add|add)
-      mapfile -t COMPREPLY < <(compgen -W "-n --name --psk --no-psk -ipv4 -y --yes -h --help" -- "$cur")
+    -a)
+      mapfile -t COMPREPLY < <(compgen -W "-n -psk -no-psk -ipv4 -y -h" -- "$cur")
       return 0
       ;;
-    -sync|--sync|sync)
-      mapfile -t COMPREPLY < <(compgen -W "--dry-run -h --help" -- "$cur")
+    -sync)
+      mapfile -t COMPREPLY < <(compgen -W "-dry-run -h" -- "$cur")
       return 0
       ;;
-    -obfs|--obfs|obfs)
+    -obfs)
       if [[ "$cur" == -* ]]; then
-        mapfile -t COMPREPLY < <(compgen -W "-y --yes -h --help" -- "$cur")
+        mapfile -t COMPREPLY < <(compgen -W "-y -h" -- "$cur")
       else
         mapfile -t COMPREPLY < <(compgen -W "2.0 3.1 utr 1.5 rotate" -- "$cur")
       fi
       return 0
       ;;
-    -rs|--restore|restore)
+    -stat)
       if [[ "$cur" == -* ]]; then
-        mapfile -t COMPREPLY < <(compgen -W "-y --yes --force -h --help" -- "$cur")
+        mapfile -t COMPREPLY < <(compgen -W "-live -h" -- "$cur")
+      else
+        local clients iface
+        clients=$(_piawg_list_clients)
+        iface=$(_piawg_server_iface)
+        mapfile -t COMPREPLY < <(compgen -W "$iface $clients" -- "$cur")
+      fi
+      return 0
+      ;;
+    -d|-l|-bk)
+      mapfile -t COMPREPLY < <(compgen -W "-h" -- "$cur")
+      return 0
+      ;;
+    -rs)
+      if [[ "$cur" == -* ]]; then
+        mapfile -t COMPREPLY < <(compgen -W "-y -force -h" -- "$cur")
       else
         local bfiles
-        bfiles=$(find /etc/amnezia/amneziawg/backups -maxdepth 1 -type f -name '*.tgz' -printf '%f\n' 2>/dev/null)
+        bfiles=$(_piawg_list_backups)
         mapfile -t COMPREPLY < <(compgen -W "$bfiles" -- "$cur")
       fi
       return 0

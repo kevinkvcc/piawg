@@ -24,7 +24,7 @@ load_setup_vars() {
   while IFS= read -r _line || [[ -n "$_line" ]]; do
     _line="${_line%$'\r'}"
     [[ "$_line" =~ ^[[:space:]]*($|#) ]] && continue
-    if [[ "$_line" =~ ^[[:space:]]*(PIAWG_(IFACE|DIR|HOST|PORT|ENDPOINT_PORT|DNS1|DNS2|SUBNET|MTU|ALLOWED_IPS|KEEPALIVE|USE_PSK|IPV6_BLOCK|BACKUP_DIR|EXPORT_DIR|EXPORT_USER|NET_MODE))=(.*)$ ]]; then
+    if [[ "$_line" =~ ^[[:space:]]*(PIAWG_(IFACE|DIR|HOST|PORT|ENDPOINT_PORT|DNS1|DNS2|SUBNET|MTU|ALLOWED_IPS|KEEPALIVE|USE_PSK|IPV6_BLOCK|LAN_BYPASS|BACKUP_DIR|EXPORT_DIR|EXPORT_USER|NET_MODE))=(.*)$ ]]; then
       _key="${BASH_REMATCH[1]}"
       _val="${BASH_REMATCH[3]}"
       _val="${_val#"${_val%%[![:space:]]*}"}"
@@ -50,9 +50,15 @@ if [[ $EUID -eq 0 ]]; then
   unset _v
   REAL_AWG="/usr/bin/awg"
   AWG_QUICK="/usr/bin/awg-quick"
+  PIAWG_STAT_BIN="/usr/local/bin/piawg-stat"
+  [[ ! -x "$PIAWG_STAT_BIN" ]] && PIAWG_STAT_BIN="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/piawg-stat"
   PIAWG_DIR="/etc/amnezia/amneziawg"
   PIAWG_SETUP_VARS="$PIAWG_DIR/setupVars.conf"
-  RELOAD_LOCK="/tmp/piawg.reloading"
+  if [[ -d /run && -w /run ]]; then
+    RELOAD_LOCK="/run/piawg.reloading"
+  else
+    RELOAD_LOCK="${PIAWG_DIR}/.piawg.reloading"
+  fi
   if [[ -L "$PIAWG_DIR" ]]; then
     echo "::: Error: '$PIAWG_DIR' must not be a symlink." >&2
     exit 1
@@ -89,9 +95,10 @@ else
   [[ "${PIAWG_TEST_DOCKER:-0}" == "1" ]] && _IS_DOCKER=1
   REAL_AWG="${REAL_AWG:-/usr/bin/awg}"
   AWG_QUICK="${AWG_QUICK:-/usr/bin/awg-quick}"
+  PIAWG_STAT_BIN="${PIAWG_STAT_BIN:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/piawg-stat}"
   PIAWG_DIR="${PIAWG_DIR:-/etc/amnezia/amneziawg}"
   PIAWG_SETUP_VARS="${PIAWG_SETUP_VARS:-$PIAWG_DIR/setupVars.conf}"
-  RELOAD_LOCK="${PIAWG_RELOAD_LOCK:-/tmp/piawg.reloading}"
+  RELOAD_LOCK="${PIAWG_RELOAD_LOCK:-}"
   if [[ -f "$PIAWG_SETUP_VARS" ]]; then
     load_setup_vars "$PIAWG_SETUP_VARS"
   fi
@@ -131,8 +138,14 @@ normalize_bool() {
   esac
 }
 
-# Effective configuration (env > setupVars.conf > safe defaults)
-IFACE="${PIAWG_IFACE:-awg0}"
+# Effective configuration (env > setupVars.conf > conf filename > safe default)
+if [[ -z "${PIAWG_IFACE:-}" && -n "${PIAWG_CONF:-}" ]]; then
+  _conf_base="$(basename "$PIAWG_CONF")"
+  IFACE="${_conf_base%.conf}"
+  unset _conf_base
+else
+  IFACE="${PIAWG_IFACE:-awg0}"
+fi
 if [[ ! "$IFACE" =~ ^[a-zA-Z0-9_]{1,15}$ ]]; then
   echo "::: Error: Invalid PIAWG_IFACE '${IFACE}'. Use 1-15 alphanumeric or '_' characters." >&2
   exit 1
@@ -142,6 +155,13 @@ CONF="${PIAWG_CONF:-$DIR/${IFACE}.conf}"
 KEYS_DIR="${PIAWG_KEYS_DIR:-$DIR/keys}"
 CONFIGS_DIR="${PIAWG_CONFIGS_DIR:-$DIR/configs}"
 OBFS_INIT_MARKER="${DIR}/.obfs_initialized"
+if [[ -z "${RELOAD_LOCK:-}" ]]; then
+  if [[ -d /run && -w /run ]]; then
+    RELOAD_LOCK="/run/piawg.reloading"
+  else
+    RELOAD_LOCK="${DIR}/.piawg.reloading"
+  fi
+fi
 
 HOST="$(normalize_host "${PIAWG_HOST:-}")"
 PORT="${PIAWG_PORT:-}"
@@ -163,6 +183,56 @@ BACKUP_DIR="${PIAWG_BACKUP_DIR:-}"
 
 err() {
   echo "::: Error: $*" >&2
+}
+
+_CLEANUP_PATHS=()
+
+_register_cleanup() {
+  _CLEANUP_PATHS+=("$1")
+}
+
+_unregister_cleanup() {
+  local target="$1" _p
+  local -a kept=()
+  for _p in "${_CLEANUP_PATHS[@]}"; do
+    [[ -n "$_p" && "$_p" != "$target" ]] && kept+=("$_p")
+  done
+  _CLEANUP_PATHS=("${kept[@]}")
+}
+
+_cleanup_on_exit() {
+  local _p
+  for _p in "${_CLEANUP_PATHS[@]}"; do
+    [[ -n "$_p" ]] && rm -rf -- "$_p" 2>/dev/null || true
+  done
+}
+trap _cleanup_on_exit EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
+acquire_reload_lock() {
+  if [[ -L "$RELOAD_LOCK" ]]; then
+    err "Refusing to use symlinked reload lock '$RELOAD_LOCK'."
+    return 1
+  fi
+  local rl_dir rl_tmp
+  rl_dir="$(dirname "$RELOAD_LOCK")"
+  mkdir -p "$rl_dir" 2>/dev/null || true
+  rl_tmp=$(mktemp "${rl_dir}/.piawg.reloading.XXXXXX") || return 1
+  chmod 600 "$rl_tmp" 2>/dev/null || true
+  printf '%s\n' "$$" > "$rl_tmp"
+  if [[ -L "$RELOAD_LOCK" ]] || ! mv -fT "$rl_tmp" "$RELOAD_LOCK" 2>/dev/null; then
+    rm -f "$rl_tmp" 2>/dev/null || true
+    err "Refusing to write reload lock '$RELOAD_LOCK'."
+    return 1
+  fi
+  _register_cleanup "$RELOAD_LOCK"
+}
+
+release_reload_lock() {
+  rm -f "$RELOAD_LOCK" 2>/dev/null || true
+  _unregister_cleanup "$RELOAD_LOCK"
 }
 
 require_conf() {
@@ -218,11 +288,12 @@ require_setup_vars() {
 
 validate_client_name() {
   local name="$1"
+  local name_lc="${name,,}"
   if [[ -z "$name" ]]; then
     err "Client name cannot be blank."
     return 1
-  elif [[ "$name" == "server" ]]; then
-    err "Name 'server' is reserved and cannot be used for clients."
+  elif [[ "$name_lc" == "server" || "$name_lc" == "setupvars" ]]; then
+    err "Name '${name}' is reserved and cannot be used for clients."
     return 1
   elif [[ "$name" == -* ]]; then
     err "Client name cannot start with '-'."
@@ -234,6 +305,28 @@ validate_client_name() {
     err "Invalid client name '${name}'. Use letters, numbers, '-' or '_' only."
     return 1
   fi
+}
+
+validate_client_not_interface() {
+  local name="$1"
+  local name_lc="${name,,}"
+  if [[ "$name_lc" == "${IFACE,,}" ]]; then
+    err "Name '${name}' is reserved for the server network interface '${IFACE}' and cannot be used for a client."
+    return 1
+  fi
+  local sys_net="${PIAWG_SYS_CLASS_NET:-/sys/class/net}"
+  if [[ -d "$sys_net" ]]; then
+    local entry base
+    for entry in "$sys_net"/*; do
+      [[ -e "$entry" || -L "$entry" ]] || continue
+      base="${entry##*/}"
+      if [[ "${base,,}" == "$name_lc" ]]; then
+        err "Name '${name}' is reserved for an existing network interface ('${base}') and cannot be used for a client."
+        return 1
+      fi
+    done
+  fi
+  return 0
 }
 
 ensure_dirs() {
@@ -255,9 +348,14 @@ acquire_lock() {
 
 resolve_client_conf() {
   local dev="$1"
+  local dev_lc="${dev,,}"
+  if [[ "$dev_lc" == "setupvars" || "$dev_lc" == "server" || "$dev_lc" == "${IFACE,,}" ]]; then
+    echo ""
+    return 0
+  fi
   if [[ -f "$CONFIGS_DIR/${dev}.conf" ]]; then
     echo "$CONFIGS_DIR/${dev}.conf"
-  elif [[ -f "$DIR/${dev}.conf" ]]; then
+  elif [[ -f "$DIR/${dev}.conf" && "$DIR/${dev}.conf" != "$PIAWG_SETUP_VARS" && "$DIR/${dev}.conf" != "$CONF" ]]; then
     echo "$DIR/${dev}.conf"
   else
     echo ""
@@ -686,7 +784,7 @@ modify_peer_block() {
   local target="$2"
   local tmp_file
   tmp_file=$(mktemp "${DIR}/.${IFACE}.conf.XXXXXX")
-  trap 'rm -f "${tmp_file:-}"' RETURN
+  _register_cleanup "$tmp_file"
 
   awk -v action="$action" -v target="$target" '
     function emit_block(   i, line) {
@@ -783,7 +881,7 @@ modify_peer_block() {
   ' "$CONF" > "$tmp_file"
 
   atomic_replace_conf "$tmp_file"
-  trap - RETURN
+  _unregister_cleanup "$tmp_file"
 }
 
 cmd_help() {
@@ -793,24 +891,40 @@ cmd_help() {
 ::: Usage: piawg <command> [option]  (run 'piawg <command> -h' for details)
 :::
 ::: Commands:
-:::    -a, add              Create a client conf profile (-ipv4 for IPv4-only)
-:::    -c, clients          List connected clients and transfer stats (-b for bytes)
-:::    -d, debug            Run server, network, NAT & profile diagnostics
-:::    -l, list             List all clients and disabled clients
-:::   -qr, qrcode           Show client QR code (-a256 supported)
-:::    -s, show             Print the conf profile of one or more clients
-:::    -r, remove           Remove one or more clients and revoke access
-:::  -off, off              Disable one or more clients (-v to list disabled)
-:::   -on, on               Re-enable one or more disabled clients (-v to list)
-:::   -bk, backup           Backup server config, keys & client profiles
-:::   -rs, restore          Restore server config, keys & client profiles
-::: -sync, sync             Sync Endpoint, MTU & obfuscation to client confs
-::: -obfs, obfs             Switch obfuscation profile (2.0 / 3.1) or rotate
-:::    -h, help             Show this help dialog
+:::    -a           Create a client conf profile (-ipv4 for IPv4-only)
+:::    -c           List connected clients and transfer stats (-b for bytes)
+:::    -d           Run server, network, NAT & profile diagnostics
+:::    -l           List all clients and disabled clients
+:::   -qr           Show client QR code (-a256 supported)
+:::    -s           Print the conf profile of one or more clients
+:::    -r           Remove one or more clients and revoke access
+:::  -off           Disable one or more clients (-v to list disabled)
+:::   -on           Re-enable one or more disabled clients (-v to list)
+:::   -bk           Backup server config, keys & client profiles
+:::   -rs           Restore server config, keys & client profiles
+::: -sync           Sync Endpoint, MTU & obfuscation to client confs
+::: -obfs           Switch obfuscation profile (2.0 / 3.1) or rotate
+::: -stat           Show client traffic stats & graphs (-live for monitor)
+:::    -h           Show this help dialog
 HELP
 }
 
 cmd_debug() {
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -h)
+        echo "::: Usage: piawg -d"
+        echo "::: Run server, network, NAT & obfuscation profile diagnostics."
+        exit 0
+        ;;
+      *)
+        err "Unknown option '$1' for debug."
+        echo "" >&2
+        ( cmd_debug -h ) >&2 || true
+        exit 1
+        ;;
+    esac
+  done
   require_conf
   echo "::: PiAWG (AmneziaWG) Diagnostics :::"
   local has_error=0
@@ -988,8 +1102,19 @@ cmd_debug() {
     /^[ \t]*\[Interface\][ \t]*(#.*)?$/ { in_iface=1; next }
     /^[ \t]*\[/ { in_iface=0 }
     in_iface && /^[ \t]*(Jc|Jmin|Jmax|S[1-4]|H[1-4]|I[1-5]|HeaderProtectionKey|RandomTrailers|ContentPaddingAddition|DisableCookies|RekeyAfterTime|RekeyTimeout|RejectAfterTime|KeepaliveTimeout|MaxHandshakeAttempts)[ \t]*=/ {
-      sub(/^[ \t]+/, "")
-      print "  " $0
+      line = $0
+      sub(/^[ \t]+/, "", line)
+      if (line ~ /^HeaderProtectionKey[ \t]*=/) {
+        val = line
+        sub(/^HeaderProtectionKey[ \t]*=[ \t]*/, "", val)
+        sub(/[ \t]*#.*$/, "", val)
+        gsub(/[ \t\r]+$/, "", val)
+        if (val != "") {
+          print "  HeaderProtectionKey = (hidden)"
+          next
+        }
+      }
+      print "  " line
     }
   ' "$CONF"
 
@@ -1034,32 +1159,35 @@ cmd_debug() {
 }
 
 cmd_connected() {
-  require_conf
   local hr=1
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      -b|--bytes|bytes)
+      -b)
         hr=0
         shift
         ;;
-      -h|--help|help)
+      -h)
         cat << 'CONN_HELP'
 ::: List any connected clients to the server
 :::
-::: Usage: piawg <-c|clients> [-b|bytes]
+::: Usage: piawg -c [-b]
 :::
 ::: Commands:
 :::  [none]              List clients with human readable format
-:::  -b, bytes           List clients with raw bytes
-:::  -h, help            Show this usage dialog
+:::  -b                  List clients with raw bytes
+:::  -h                  Show this usage dialog
 CONN_HELP
         exit 0
         ;;
       *)
-        shift
+        err "Unknown option '$1' for clients."
+        echo "" >&2
+        ( cmd_connected -h ) >&2 || true
+        exit 1
         ;;
     esac
   done
+  require_conf
 
   local peer_count=0
   declare -A NAMES=()
@@ -1215,10 +1343,11 @@ resolve_index_or_name() {
   local token="$1"
   local filter="$2"
   if [[ "$token" =~ ^[0-9]+$ ]]; then
+    local idx=$((10#$token))
     local -a list=()
     mapfile -t list < <(get_client_list "$filter")
-    if (( token >= 1 && token <= ${#list[@]} )); then
-      echo "${list[$((token-1))]}"
+    if (( idx >= 1 && idx <= ${#list[@]} )); then
+      echo "${list[$((idx-1))]}"
       return 0
     else
       err "Index '${token}' out of range (1-${#list[@]})."
@@ -1246,19 +1375,74 @@ prompt_select_clients() {
   done
 
   local line
-  read -rp "$prompt_text" line || true
-  if [[ -z "$line" ]]; then
+  read -erp "$prompt_text" line || true
+  local -a tokens=()
+  read -ra tokens <<< "$line"
+  if (( ${#tokens[@]} == 0 )); then
     return 2
   fi
-  local token
-  for token in $line; do
-    if [[ "$token" =~ ^[0-9]+$ ]] && (( token >= 1 && token <= ${#candidates[@]} )); then
-      _out_targets+=("${candidates[$((token-1))]}")
+  local token idx
+  for token in "${tokens[@]}"; do
+    if [[ "$token" =~ ^[0-9]+$ ]]; then
+      idx=$((10#$token))
+      if (( idx >= 1 && idx <= ${#candidates[@]} )); then
+        _out_targets+=("${candidates[$((idx-1))]}")
+      else
+        _out_targets+=("$token")
+      fi
     else
       _out_targets+=("$token")
     fi
   done
   return 0
+}
+
+validate_export_dir() {
+  local d="$1"
+  [[ -n "$d" ]] || return 0
+  if [[ "$d" != /* ]]; then
+    err "Refusing to export: PIAWG_EXPORT_DIR '$d' must be an absolute path."
+    return 1
+  fi
+  local check_p="$d"
+  while [[ -n "$check_p" && "$check_p" != "/" ]]; do
+    if [[ -L "$check_p" ]]; then
+      err "Refusing to export: '$check_p' is a symlink."
+      return 1
+    fi
+    check_p="$(dirname "$check_p")"
+  done
+  local real_dir="" real_exp=""
+  real_dir="$(cd "$DIR" 2>/dev/null && pwd -P || printf '%s' "$DIR")"
+  if [[ -d "$d" ]]; then
+    real_exp="$(cd "$d" 2>/dev/null && pwd -P || printf '%s' "$d")"
+  else
+    local parent_d
+    parent_d="$(dirname "$d")"
+    if [[ -d "$parent_d" ]]; then
+      real_exp="$(cd "$parent_d" 2>/dev/null && pwd -P)/$(basename "$d")"
+    else
+      real_exp="$d"
+    fi
+  fi
+  if [[ "$real_exp" == "$real_dir" || "$real_exp" == "${real_dir}/keys" || "$real_exp" == "${real_dir}/configs" || "$real_exp" == "${real_dir}/backups" ]]; then
+    err "Refusing to export: PIAWG_EXPORT_DIR '$d' points to internal PiAWG directory."
+    return 1
+  fi
+  return 0
+}
+
+run_as_export_user() {
+  local target_user="$1"
+  shift
+  if command -v sudo &>/dev/null; then
+    sudo -u "$target_user" -- "$@"
+  elif command -v runuser &>/dev/null; then
+    runuser -u "$target_user" -- "$@"
+  else
+    err "Cannot drop privileges to '${target_user}' (neither sudo nor runuser is installed)."
+    return 1
+  fi
 }
 
 export_client_conf() {
@@ -1267,14 +1451,11 @@ export_client_conf() {
   if [[ -z "$EXPORT_DIR" ]]; then
     return 0
   fi
-  if [[ -L "$EXPORT_DIR" ]]; then
-    err "Refusing to export: '$EXPORT_DIR' is a symlink."
-    return 1
-  fi
+  validate_export_dir "$EXPORT_DIR" || return 1
 
   if [[ -n "$EXPORT_USER" && $EUID -eq 0 ]] && id "$EXPORT_USER" &>/dev/null; then
     # Drop privileges to EXPORT_USER before touching their directory (prevents symlink/TOCTOU attacks)
-    sudo -u "$EXPORT_USER" -- bash -c '
+    run_as_export_user "$EXPORT_USER" bash -c '
       set -euo pipefail
       umask 027
       mkdir -p "$1"
@@ -1300,11 +1481,12 @@ export_client_conf() {
 
 remove_exported_conf() {
   local dev="$1"
-  if [[ -z "$EXPORT_DIR" || -L "$EXPORT_DIR" ]]; then
+  if [[ -z "$EXPORT_DIR" ]]; then
     return 0
   fi
+  validate_export_dir "$EXPORT_DIR" 2>/dev/null || return 0
   if [[ -n "$EXPORT_USER" && $EUID -eq 0 ]] && id "$EXPORT_USER" &>/dev/null; then
-    sudo -u "$EXPORT_USER" -- rm -f "$EXPORT_DIR/${dev}.conf"
+    run_as_export_user "$EXPORT_USER" rm -f "$EXPORT_DIR/${dev}.conf"
   else
     rm -f "$EXPORT_DIR/${dev}.conf"
   fi
@@ -1320,7 +1502,7 @@ cmd_add() {
 
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      -n|--name)
+      -n)
         if [[ $# -lt 2 || -z "${2:-}" ]]; then
           err "Missing value for '$1'."
           exit 1
@@ -1328,19 +1510,11 @@ cmd_add() {
         dev="$2"
         shift 2
         ;;
-      --name=*)
-        dev="${1#--name=}"
-        if [[ -z "$dev" ]]; then
-          err "Missing value for '--name='."
-          exit 1
-        fi
-        shift
-        ;;
-      --no-psk)
+      -no-psk)
         use_psk=0
         shift
         ;;
-      --psk)
+      -psk)
         use_psk=1
         shift
         ;;
@@ -1348,28 +1522,30 @@ cmd_add() {
         ipv4_only=1
         shift
         ;;
-      -y|--yes)
+      -y)
         auto_qr="n"
         shift
         ;;
-      -h|--help)
+      -h)
         cat << 'ADD_HELP'
 ::: Create a client conf profile
 :::
 ::: Usage: piawg -a [client_name] [options]
 :::
 ::: Options:
-:::  -n, --name <name>     Client name
-:::      --psk             Generate a PresharedKey (default from setupVars.conf)
-:::      --no-psk          Skip PresharedKey generation for this client
-:::  -ipv4                 Generate an IPv4-only client profile (omit IPv6 ULA & ::/0, e.g. for strict routers)
-:::  -y, --yes             Non-interactive (skip first-time profile and QR prompts)
-:::  -h, --help            Show this help dialog
+:::  -n <name>            Client name
+:::  -psk                 Generate a PresharedKey (default from setupVars.conf)
+:::  -no-psk              Skip PresharedKey generation for this client
+:::  -ipv4                Generate an IPv4-only client profile (omit IPv6 ULA & ::/0, e.g. for strict routers)
+:::  -y                   Non-interactive (skip first-time profile and QR prompts)
+:::  -h                   Show this help dialog
 ADD_HELP
         exit 0
         ;;
       -*)
         err "Unexpected option '$1'."
+        echo "" >&2
+        ( cmd_add -h ) >&2 || true
         exit 1
         ;;
       *)
@@ -1377,6 +1553,8 @@ ADD_HELP
           dev="$1"
         else
           err "Unexpected argument '$1'."
+          echo "" >&2
+          ( cmd_add -h ) >&2 || true
           exit 1
         fi
         shift
@@ -1389,14 +1567,36 @@ ADD_HELP
       err "Client name is required in non-interactive mode."
       exit 1
     fi
-    read -rp "Enter a Name for the Client: " dev || true
+    read -erp "Enter a Name for the Client: " dev || true
   fi
   validate_client_name "$dev" || exit 1
+  validate_client_not_interface "$dev" || exit 1
 
   acquire_lock
 
+  local dev_lc="${dev,,}" existing_ci="" _st _nm _pub _ip _cf _base
   if [[ -n "$(resolve_client_conf "$dev")" ]] || [[ -n "$(client_status "$dev")" ]]; then
     err "A client with the name '${dev}' already exists."
+    exit 1
+  fi
+  while IFS=$'\t' read -r _st _nm _pub _ip; do
+    if [[ -n "$_nm" && "${_nm,,}" == "$dev_lc" ]]; then
+      existing_ci="$_nm"
+      break
+    fi
+  done < <(parse_peers)
+  if [[ -z "$existing_ci" && -d "$CONFIGS_DIR" ]]; then
+    for _cf in "$CONFIGS_DIR"/*.conf; do
+      [[ -e "$_cf" ]] || continue
+      _base="$(basename "$_cf" .conf)"
+      if [[ "${_base,,}" == "$dev_lc" ]]; then
+        existing_ci="$_base"
+        break
+      fi
+    done
+  fi
+  if [[ -n "$existing_ci" ]]; then
+    err "A client with the name '${dev}' already exists (case-insensitive collision with '${existing_ci}')."
     exit 1
   fi
 
@@ -1516,7 +1716,7 @@ ADD_HELP
 
   local tmp_file
   tmp_file=$(mktemp "${DIR}/.${IFACE}.conf.XXXXXX")
-  trap 'rm -f "${tmp_file:-}"' RETURN
+  _register_cleanup "$tmp_file"
   cat "$CONF" > "$tmp_file"
   {
     echo ""
@@ -1530,7 +1730,7 @@ ADD_HELP
     echo "### end ${dev} ###"
   } >> "$tmp_file"
   atomic_replace_conf "$tmp_file"
-  trap - RETURN
+  _unregister_cleanup "$tmp_file"
 
   echo "::: Updated server config"
   sync_awg
@@ -1547,7 +1747,7 @@ ADD_HELP
 
   if [[ "$auto_qr" != "n" && -t 0 ]]; then
     local show_qr=""
-    read -rp "Display QR code now? [Y/n]: " show_qr || show_qr="n"
+    read -erp "Display QR code now? [Y/n]: " show_qr || show_qr="n"
     if [[ ! "$show_qr" =~ ^[Nn]$ ]]; then
       print_qr "$client_conf"
     fi
@@ -1560,16 +1760,18 @@ cmd_qr() {
   local encoding="ansiutf8"
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      -a256|--ansi256)
+      -a256)
         encoding="ansi256"
         shift
         ;;
-      -h|--help)
-        echo "::: Usage: piawg -qr [-a256|--ansi256] [client_or_index ...]"
+      -h)
+        echo "::: Usage: piawg -qr [-a256] [client_or_index ...]"
         exit 0
         ;;
       -*)
         err "Unexpected option '$1'."
+        echo "" >&2
+        ( cmd_qr -h ) >&2 || true
         exit 1
         ;;
       *)
@@ -1611,12 +1813,14 @@ cmd_show() {
   local -a targets=()
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      -h|--help)
+      -h)
         echo "::: Usage: piawg -s [client_or_index ...]"
         exit 0
         ;;
       -*)
         err "Unexpected option '$1'."
+        echo "" >&2
+        ( cmd_show -h ) >&2 || true
         exit 1
         ;;
       *)
@@ -1682,10 +1886,17 @@ _run_backup() {
   local -a tar_excludes=(
     "--exclude=${base_dir_name}/backups"
     "--exclude=${base_dir_name}/.piawg.lock"
+    "--exclude=${base_dir_name}/.piawg.reloading*"
+    "--exclude=${base_dir_name}/.piawg-stat-*"
+    "--exclude=${base_dir_name}/.piawg-stat.*"
     "--exclude=${base_dir_name}/.${IFACE}.conf.*"
     "--exclude=${base_dir_name}/.setupVars.*"
     "--exclude=${base_dir_name}/.restore.*"
     "--exclude=${base_dir_name}/.obfs_init.*"
+    "--exclude=${base_dir_name}/traffic.db"
+    "--exclude=${base_dir_name}/traffic.db-wal"
+    "--exclude=${base_dir_name}/traffic.db-shm"
+    "--exclude=${base_dir_name}/.traffic.db.*"
     "--exclude=.DS_Store"
     "--exclude=Thumbs.db"
     "--exclude=desktop.ini"
@@ -1712,9 +1923,42 @@ _run_backup() {
     fi
   fi
 
+  # Safely snapshot traffic.db (WAL-safe SQLite backup) if present
+  local tmp_db_snap="" tmp_tar=""
+  if [[ -x "$PIAWG_STAT_BIN" ]] && [[ -f "${DIR}/traffic.db" || -e "${DIR}/traffic.db-wal" ]]; then
+    "$PIAWG_STAT_BIN" --flush-daemon --db "${DIR}/traffic.db" --dir "$DIR" --iface "$IFACE" --conf "$CONF" --awg "$REAL_AWG" 2>/dev/null || true
+  fi
+  if [[ -f "${DIR}/traffic.db" && ! -L "${DIR}/traffic.db" ]]; then
+    tmp_db_snap=$(mktemp -d "${TMPDIR:-/tmp}/piawg-dbbk.XXXXXX")
+    _register_cleanup "$tmp_db_snap"
+    chmod 700 "$tmp_db_snap"
+    mkdir -p "${tmp_db_snap}/${base_dir_name}"
+    chmod 700 "${tmp_db_snap}/${base_dir_name}"
+    if [[ -x "$PIAWG_STAT_BIN" ]] && "$PIAWG_STAT_BIN" --backup-to "${tmp_db_snap}/${base_dir_name}/traffic.db" --db "${DIR}/traffic.db" 2>/dev/null; then
+      :
+    elif [[ ! -e "${DIR}/traffic.db-wal" ]] && cp -f "${DIR}/traffic.db" "${tmp_db_snap}/${base_dir_name}/traffic.db" 2>/dev/null; then
+      chmod 600 "${tmp_db_snap}/${base_dir_name}/traffic.db" 2>/dev/null || true
+    else
+      rm -rf "$tmp_db_snap"
+      _unregister_cleanup "$tmp_db_snap"
+      tmp_db_snap=""
+    fi
+  fi
+
+  tmp_tar=$(mktemp "${TMPDIR:-/tmp}/piawg-bk.XXXXXX.tar")
+  _register_cleanup "$tmp_tar"
+  chmod 600 "$tmp_tar"
+  (
+    umask 077
+    tar "${tar_excludes[@]}" -cf "$tmp_tar" -C "$(dirname "$DIR")" "$base_dir_name"
+    if [[ -n "$tmp_db_snap" && -f "${tmp_db_snap}/${base_dir_name}/traffic.db" ]]; then
+      tar -rf "$tmp_tar" -C "$tmp_db_snap" "${base_dir_name}/traffic.db"
+    fi
+  )
+
   if [[ $EUID -eq 0 && -n "$sudo_home" && "$target_dir" == "${sudo_home}/"* ]]; then
-    # Stream tar archive as root, write destination file under SUDO_USER's own privileges
-    tar "${tar_excludes[@]}" -czf - -C "$(dirname "$DIR")" "$base_dir_name" | \
+    # Stream gzipped tar archive as root, write destination file under SUDO_USER's own privileges
+    gzip -c "$tmp_tar" | \
       sudo -u "$SUDO_USER" -- bash -c '
         set -euo pipefail
         umask 077
@@ -1729,23 +1973,35 @@ _run_backup() {
     rm -f "$archive"
     (
       umask 077
-      tar "${tar_excludes[@]}" -czf "$archive" -C "$(dirname "$DIR")" "$base_dir_name"
+      gzip -c "$tmp_tar" > "$archive"
     )
     chmod 600 "$archive"
+  fi
+  rm -f "$tmp_tar"
+  _unregister_cleanup "$tmp_tar"
+  if [[ -n "$tmp_db_snap" ]]; then
+    rm -rf "$tmp_db_snap"
+    _unregister_cleanup "$tmp_db_snap"
   fi
   LAST_BACKUP_ARCHIVE="$archive"
   echo "::: Backup created: $archive"
 }
 
 cmd_backup() {
-  if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
+  if [[ "${1:-}" == "-h" ]]; then
     echo "::: Usage: piawg -bk"
     echo "::: Backup dir: $(resolve_backup_dir)"
     exit 0
   fi
   require_conf
-  if [[ $# -gt 0 && -n "${1:-}" ]]; then
-    err "Custom backup path on CLI is disabled for safety. Configure PIAWG_BACKUP_DIR in $PIAWG_SETUP_VARS instead."
+  if (( $# > 0 )); then
+    if [[ "$1" == -* ]]; then
+      err "Unknown option '$1' for -bk."
+    else
+      err "Custom backup path on CLI is disabled for safety. Configure PIAWG_BACKUP_DIR in $PIAWG_SETUP_VARS instead."
+    fi
+    echo "" >&2
+    ( cmd_backup -h ) >&2 || true
     exit 1
   fi
 
@@ -1803,6 +2059,7 @@ upsert_setup_var_file() {
   esc_val="${raw_val//\\/\\\\}"
   esc_val="${esc_val//\"/\\\"}"
   tmp_sv=$(mktemp "${DIR}/.setupVars.XXXXXX")
+  _register_cleanup "$tmp_sv"
   KEY="$key" VAL="$esc_val" awk '
     BEGIN { k = ENVIRON["KEY"]; v = ENVIRON["VAL"]; found = 0 }
     index($0, k "=") == 1 { print k "=\"" v "\""; found = 1; next }
@@ -1812,6 +2069,7 @@ upsert_setup_var_file() {
   chmod 600 "$tmp_sv" 2>/dev/null || true
   [[ $EUID -eq 0 ]] && chown 0:0 "$tmp_sv" 2>/dev/null || true
   mv -f "$tmp_sv" "$file"
+  _unregister_cleanup "$tmp_sv"
 }
 
 sanitize_tty() {
@@ -1891,6 +2149,31 @@ extract_postup_egress_dev() {
   ' "$file"
 }
 
+extract_postup_lan_bypass() {
+  local file="$1"
+  [[ -f "$file" ]] || return 0
+  awk '
+    /^[ \t]*\[Interface\][ \t]*(#.*)?$/ { in_i=1; next }
+    /^[ \t]*\[/ { in_i=0; next }
+    in_i && /^[ \t]*PostUp[ \t]*=.*-j[ \t]+RETURN/ {
+      n = split($0, cmds, ";")
+      out = ""
+      for (c = 1; c <= n; c++) {
+        if (cmds[c] ~ /-j[ \t]+RETURN/) {
+          m = split(cmds[c], tok, /[ \t]+/)
+          for (j = 1; j < m; j++) {
+            if (tok[j] == "-d") {
+              out = (out == "" ? tok[j+1] : out "," tok[j+1])
+              break
+            }
+          }
+        }
+      }
+      if (out != "") { print out; exit }
+    }
+  ' "$file"
+}
+
 cmd_restore() {
   local auto_yes=0
   local force_restore=0
@@ -1898,31 +2181,33 @@ cmd_restore() {
 
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      -h|--help|help)
+      -h)
         cat << 'RS_HELP'
 ::: Restore AmneziaWG server config, keys, and client profiles from a backup
 :::
-::: Usage: piawg <-rs|restore> [backup_number|filename.tgz] [-y|--yes] [--force]
+::: Usage: piawg -rs [backup_number|filename.tgz] [-y] [-force]
 :::
 ::: Options:
 :::  [number|filename]   Backup index from the list or .tgz filename inside backups dir
-:::  -y, --yes           Skip confirmation prompt
-:::  --force             Allow restoring even if Network Type differs (host / bridge / br0/macvlan)
-:::  -h, --help          Show this usage dialog
+:::  -y                  Skip confirmation prompt
+:::  -force              Allow restoring even if Network Type differs (host / bridge / br0/macvlan)
+:::  -h                  Show this usage dialog
 RS_HELP
         echo "::: Backup dir: $(resolve_backup_dir)"
         exit 0
         ;;
-      -y|--yes)
+      -y)
         auto_yes=1
         shift
         ;;
-      --force)
+      -force)
         force_restore=1
         shift
         ;;
       -*)
         err "Unknown option '$1' for restore."
+        echo "" >&2
+        ( cmd_restore -h ) >&2 || true
         exit 1
         ;;
       *)
@@ -1930,6 +2215,8 @@ RS_HELP
           selection="$1"
         else
           err "Too many arguments for restore."
+          echo "" >&2
+          ( cmd_restore -h ) >&2 || true
           exit 1
         fi
         shift
@@ -2008,7 +2295,7 @@ PY
       exit 1
     fi
     echo ""
-    if ! read -r -p "Select backup number to restore (1-${#backup_files[@]}, or q to cancel): " selection; then
+    if ! read -e -r -p "Select backup number to restore (1-${#backup_files[@]}, or q to cancel): " selection; then
       echo ""
       echo "::: Restore cancelled."
       exit 0
@@ -2060,12 +2347,12 @@ PY
 
   local stage_dir=""
   stage_dir=$(mktemp -d "${DIR}/.restore.XXXXXX")
+  _register_cleanup "$stage_dir"
   chmod 700 "$stage_dir"
-  trap 'rm -rf "${stage_dir:-}"' RETURN
 
   # Validate archive security (compressed/uncompressed size caps, bounded header scan,
   # no path traversal, no symlinks/hardlinks/devices, no duplicate paths, whitelisted files only,
-  # and PreUp/PostUp hook RCE guard) and extract safely into staging dir using O_NOFOLLOW BEFORE prompting.
+  # and PreUp/PostUp hook RCE guard) BEFORE writing extracted files into staging dir or prompting.
   if ! python3 - "$archive_path" "$stage_dir" "$IFACE" "$force_restore" << 'PY'
 import os, re, sys, tarfile
 
@@ -2075,7 +2362,7 @@ MAX_MEMBERS = 2000
 MAX_BYTES = 50 * 1024 * 1024          # 50 MiB uncompressed cap
 SAFE_FILE_RE = re.compile(r'^[A-Za-z0-9._-]{1,128}$')
 SAFE_IPTABLES_CMD_RE = re.compile(r'^ip6?tables[ \t]+[A-Za-z0-9_./:%@ ,=-]+(?:[ \t]+2>/dev/null[ \t]+\|\|[ \t]+true)?$')
-ALLOWED_ROOTS = {f"{iface}.conf", "setupVars.conf", ".obfs_initialized", "keys", "configs"}
+ALLOWED_ROOTS = {f"{iface}.conf", "setupVars.conf", ".obfs_initialized", "traffic.db", "keys", "configs"}
 IGNORED_OS_JUNK = {".DS_Store", "Thumbs.db", "desktop.ini"}
 
 def clean_tty(s):
@@ -2162,7 +2449,7 @@ with tf:
                 fail(f"duplicate file entry in archive: '{rel_key}'")
             seen_files.add(rel_key)
 
-        if top in (f"{iface}.conf", "setupVars.conf", ".obfs_initialized"):
+        if top in (f"{iface}.conf", "setupVars.conf", ".obfs_initialized", "traffic.db"):
             if len(rel_parts) != 1 or not m.isfile():
                 fail(f"invalid entry for '{top}'")
             if top == f"{iface}.conf":
@@ -2185,6 +2472,44 @@ with tf:
 
     if not has_iface_conf:
         fail(f"archive does not contain '{iface}.conf'")
+
+    # Inspect server config in memory for null bytes and unsafe PreUp/PostUp/PreDown/PostDown hooks BEFORE extracting files
+    iface_member = next(m for m, rel_parts in validated if rel_parts == [f"{iface}.conf"])
+    conf_src = tf.extractfile(iface_member)
+    if conf_src is None:
+        fail(f"failed to read '{iface}.conf' from archive")
+    raw_conf = conf_src.read(MAX_BYTES + 1)
+    if len(raw_conf) > MAX_BYTES:
+        fail(f"extracted data exceeds safety limit ({MAX_BYTES // (1024*1024)} MiB)")
+    if b"\x00" in raw_conf:
+        fail(f"'{iface}.conf' contains null bytes")
+
+    if force_flag != "1":
+        conf_text = raw_conf.decode("utf-8", errors="replace")
+        in_iface = False
+        for raw_line in conf_text.splitlines():
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            if re.match(r'^\[Interface\](\s*#.*)?$', stripped, re.IGNORECASE):
+                in_iface = True
+                continue
+            if stripped.startswith("["):
+                in_iface = False
+                continue
+            if in_iface and "=" in stripped:
+                k, v = stripped.split("=", 1)
+                k_low = k.strip().lower()
+                v_clean = v.strip()
+                if k_low in ("preup", "predown"):
+                    fail(f"unsafe '{k.strip()}' hook in {iface}.conf (re-run with -force only if trusted)")
+                if k_low in ("postup", "postdown"):
+                    for seg in v_clean.split(";"):
+                        seg = seg.strip()
+                        if not seg:
+                            continue
+                        if not SAFE_IPTABLES_CMD_RE.match(seg):
+                            fail(f"non-standard command in '{k.strip()}' hook of {iface}.conf (re-run with -force only if trusted)")
 
     # Safe byte-copy extraction into staging directory (no tar.extractall, O_NOFOLLOW + actual byte cap)
     os.makedirs(os.path.join(stage_dir, "keys"), mode=0o700, exist_ok=True)
@@ -2214,40 +2539,6 @@ with tf:
                     if written_bytes > MAX_BYTES:
                         fail(f"extracted data exceeds safety limit ({MAX_BYTES // (1024*1024)} MiB)")
                     out.write(chunk)
-
-    # Inspect extracted server config for null bytes and unsafe PreUp/PostUp/PreDown/PostDown shell hooks
-    conf_path = os.path.join(stage_dir, f"{iface}.conf")
-    with open(conf_path, "rb") as cf:
-        raw_conf = cf.read()
-    if b"\x00" in raw_conf:
-        fail(f"'{iface}.conf' contains null bytes")
-
-    if force_flag != "1":
-        conf_text = raw_conf.decode("utf-8", errors="replace")
-        in_iface = False
-        for raw_line in conf_text.splitlines():
-            stripped = raw_line.strip()
-            if not stripped or stripped.startswith("#"):
-                continue
-            if re.match(r'^\[Interface\](\s*#.*)?$', stripped, re.IGNORECASE):
-                in_iface = True
-                continue
-            if stripped.startswith("["):
-                in_iface = False
-                continue
-            if in_iface and "=" in stripped:
-                k, v = stripped.split("=", 1)
-                k_low = k.strip().lower()
-                v_clean = v.strip()
-                if k_low in ("preup", "predown"):
-                    fail(f"unsafe '{k.strip()}' hook in {iface}.conf (re-run with --force only if trusted)")
-                if k_low in ("postup", "postdown"):
-                    for seg in v_clean.split(";"):
-                        seg = seg.strip()
-                        if not seg:
-                            continue
-                        if not SAFE_IPTABLES_CMD_RE.match(seg):
-                            fail(f"non-standard command in '{k.strip()}' hook of {iface}.conf (re-run with --force only if trusted)")
 PY
   then
     exit 1
@@ -2276,7 +2567,7 @@ PY
 
   if [[ -n "$bk_net_mode" && "$bk_net_mode" != "unknown" && "$cur_net_mode" != "unknown" && "$bk_net_mode" != "$cur_net_mode" && "$force_restore" -eq 0 ]]; then
     rm -rf "$stage_dir"
-    trap - RETURN
+    _unregister_cleanup "$stage_dir"
     err "Network Type mismatch — restore aborted before modifying any files!"
     echo "    Backup Network Type  : ${bk_net_mode}"
     echo "    Current Network Type : ${cur_net_mode}"
@@ -2289,8 +2580,8 @@ PY
     echo "    PIAWG_SUBNET        : ${bk_subnet}"
     echo ""
     echo "::: Please update your container Network Type / Port / Router settings to match first, then re-run 'piawg -rs'."
-    echo "::: Or to intentionally migrate across Network Types, re-run with '--force':"
-    echo "    piawg -rs ${safe_chosen} --force"
+    echo "::: Or to intentionally migrate across Network Types, re-run with '-force':"
+    echo "    piawg -rs ${safe_chosen} -force"
     exit 1
   fi
 
@@ -2306,7 +2597,7 @@ PY
 
   if (( auto_yes == 0 )); then
     local confirm=""
-    if ! read -r -p "Restore '${safe_chosen}' into '${DIR}'? This overwrites current configs and keys. [y/N]: " confirm; then
+    if ! read -e -r -p "Restore '${safe_chosen}' into '${DIR}'? This overwrites current configs and keys. [y/N]: " confirm; then
       echo ""
       confirm=""
     fi
@@ -2317,6 +2608,19 @@ PY
   fi
 
   # Compare current vs backup container environment variables before overwriting setupVars.conf
+  local pre_export_dir="$EXPORT_DIR"
+  local pre_export_user="$EXPORT_USER"
+  local bk_lan_bypass="" cur_lan_bypass=""
+  bk_lan_bypass="$(read_setup_var_from_file "${stage_dir}/setupVars.conf" "PIAWG_LAN_BYPASS")"
+  if [[ -z "$bk_lan_bypass" ]]; then
+    bk_lan_bypass="$(extract_postup_lan_bypass "${stage_dir}/${IFACE}.conf")"
+  fi
+  if [[ -f "$PIAWG_SETUP_VARS" ]]; then
+    cur_lan_bypass="$(read_setup_var_from_file "$PIAWG_SETUP_VARS" "PIAWG_LAN_BYPASS")"
+  fi
+  if [[ -z "$cur_lan_bypass" && -f "$CONF" ]]; then
+    cur_lan_bypass="$(extract_postup_lan_bypass "$CONF")"
+  fi
   local -a env_diffs=()
   if [[ -f "$PIAWG_SETUP_VARS" && -f "${stage_dir}/setupVars.conf" ]]; then
     local ek ev_cur ev_bk
@@ -2328,8 +2632,21 @@ PY
       fi
     done
   fi
+  if [[ -f "$PIAWG_SETUP_VARS" || -f "$CONF" ]]; then
+    local safe_cur_lb safe_bk_lb
+    safe_cur_lb="$(sanitize_tty "$cur_lan_bypass")"
+    safe_bk_lb="$(sanitize_tty "$bk_lan_bypass")"
+    if [[ "$safe_cur_lb" != "$safe_bk_lb" ]]; then
+      env_diffs+=("$(printf '%-20s: %s -> %s' "PIAWG_LAN_BYPASS" "${safe_cur_lb:-(empty)}" "${safe_bk_lb:-(empty)}")")
+    fi
+  fi
 
-  # Apply staged files atomically/cleanly
+  # Apply staged files atomically/cleanly under reload lock so watchdog does not respawn collector mid-restore
+  acquire_reload_lock || exit 1
+  if [[ -x "$PIAWG_STAT_BIN" ]]; then
+    "$PIAWG_STAT_BIN" --stop-daemon --db "${DIR}/traffic.db" --dir "$DIR" 2>/dev/null || true
+  fi
+
   mkdir -p "$DIR" "$KEYS_DIR" "$CONFIGS_DIR"
   chmod 600 "${stage_dir}/${IFACE}.conf"
   mv -f "${stage_dir}/${IFACE}.conf" "$CONF"
@@ -2338,14 +2655,25 @@ PY
     chmod 600 "${stage_dir}/.obfs_initialized"
     [[ $EUID -eq 0 ]] && chown 0:0 "${stage_dir}/.obfs_initialized" 2>/dev/null || true
     mv -f "${stage_dir}/.obfs_initialized" "$OBFS_INIT_MARKER"
+  else
+    rm -f "$OBFS_INIT_MARKER"
   fi
 
   if [[ -f "${stage_dir}/setupVars.conf" ]]; then
     chmod 600 "${stage_dir}/setupVars.conf"
     mv -f "${stage_dir}/setupVars.conf" "$PIAWG_SETUP_VARS"
+    if ! grep -q '^PIAWG_LAN_BYPASS=' "$PIAWG_SETUP_VARS" 2>/dev/null; then
+      upsert_setup_var_file "$PIAWG_SETUP_VARS" "PIAWG_LAN_BYPASS" "$bk_lan_bypass"
+    fi
     if (( _IS_DOCKER == 1 )); then
       upsert_setup_var_file "$PIAWG_SETUP_VARS" "PIAWG_DIR" "$DIR"
       upsert_setup_var_file "$PIAWG_SETUP_VARS" "PIAWG_BACKUP_DIR" "${DIR}/backups"
+      upsert_setup_var_file "$PIAWG_SETUP_VARS" "PIAWG_EXPORT_USER" ""
+      upsert_setup_var_file "$PIAWG_SETUP_VARS" "PIAWG_EXPORT_DIR" ""
+    elif (( force_restore == 0 )); then
+      upsert_setup_var_file "$PIAWG_SETUP_VARS" "PIAWG_EXPORT_USER" "$pre_export_user"
+      upsert_setup_var_file "$PIAWG_SETUP_VARS" "PIAWG_EXPORT_DIR" "$pre_export_dir"
+    else
       local restored_exp_user
       restored_exp_user="$(read_setup_var_from_file "$PIAWG_SETUP_VARS" "PIAWG_EXPORT_USER")"
       if [[ -n "$restored_exp_user" ]] && ! id "$restored_exp_user" &>/dev/null; then
@@ -2362,6 +2690,7 @@ PY
     r_mtu="$(read_iface_key_from_file "$CONF" "MTU")"
     [[ "$r_port" =~ ^[0-9]+$ ]] && upsert_setup_var_file "$PIAWG_SETUP_VARS" "PIAWG_PORT" "$((10#$r_port))"
     [[ "$r_mtu" =~ ^[0-9]+$ ]] && upsert_setup_var_file "$PIAWG_SETUP_VARS" "PIAWG_MTU" "$((10#$r_mtu))"
+    upsert_setup_var_file "$PIAWG_SETUP_VARS" "PIAWG_LAN_BYPASS" "$bk_lan_bypass"
     if [[ -n "$cur_net_mode" && "$cur_net_mode" != "unknown" ]]; then
       upsert_setup_var_file "$PIAWG_SETUP_VARS" "PIAWG_NET_MODE" "$cur_net_mode"
     fi
@@ -2376,6 +2705,23 @@ PY
       chmod 600 "$kf"
       mv -f "$kf" "${KEYS_DIR}/$(basename "$kf")"
     done
+  fi
+  if [[ ! -f "$KEYS_DIR/server_priv" || ! -f "$KEYS_DIR/server_pub" ]]; then
+    local restored_srv_priv=""
+    restored_srv_priv="$(read_iface_key_from_file "$CONF" "PrivateKey")"
+    if [[ -z "$restored_srv_priv" && -f "$KEYS_DIR/server_priv" ]]; then
+      restored_srv_priv="$(tr -d '[:space:]' < "$KEYS_DIR/server_priv")"
+    fi
+    if [[ -n "$restored_srv_priv" ]]; then
+      (
+        umask 077
+        local restored_srv_pub
+        restored_srv_pub=$(printf '%s\n' "$restored_srv_priv" | "$REAL_AWG" pubkey)
+        printf '%s\n' "$restored_srv_priv" > "$KEYS_DIR/server_priv"
+        printf '%s\n' "$restored_srv_pub" > "$KEYS_DIR/server_pub"
+      )
+      chmod 600 "$KEYS_DIR/server_priv" "$KEYS_DIR/server_pub" 2>/dev/null || true
+    fi
   fi
 
   find "$CONFIGS_DIR" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
@@ -2397,9 +2743,6 @@ PY
     [[ -f "$PIAWG_SETUP_VARS" ]] && chown 0:0 "$PIAWG_SETUP_VARS" 2>/dev/null || true
     find "$KEYS_DIR" "$CONFIGS_DIR" -maxdepth 1 -type f -exec chown 0:0 {} + -exec chmod 600 {} + 2>/dev/null || true
   fi
-
-  rm -rf "$stage_dir"
-  trap - RETURN
 
   echo "::: Restored backup: ${chosen_name}"
 
@@ -2423,6 +2766,31 @@ PY
 
   if (( need_restart == 0 )); then
     sync_awg
+  fi
+
+  if [[ -f "${stage_dir}/traffic.db" ]]; then
+    if [[ -x "$PIAWG_STAT_BIN" ]]; then
+      "$PIAWG_STAT_BIN" --restore-from "${stage_dir}/traffic.db" --db "${DIR}/traffic.db" --dir "$DIR" --iface "$IFACE" --conf "$CONF" --awg "$REAL_AWG"
+    else
+      rm -f "${DIR}/traffic.db-wal" "${DIR}/traffic.db-shm"
+      mv -f "${stage_dir}/traffic.db" "${DIR}/traffic.db"
+    fi
+    chmod 600 "${DIR}/traffic.db" 2>/dev/null || true
+    if [[ $EUID -eq 0 ]]; then
+      chown 0:0 "${DIR}/traffic.db" 2>/dev/null || true
+    fi
+  else
+    if [[ -x "$PIAWG_STAT_BIN" ]]; then
+      "$PIAWG_STAT_BIN" --clear-db --db "${DIR}/traffic.db" --dir "$DIR" 2>/dev/null || true
+    fi
+    rm -f "${DIR}/traffic.db" "${DIR}/traffic.db-wal" "${DIR}/traffic.db-shm"
+  fi
+
+  rm -rf "$stage_dir"
+  _unregister_cleanup "$stage_dir"
+  release_reload_lock
+
+  if (( need_restart == 0 )); then
     echo "::: Restore complete (live reload applied)."
   else
     echo ""
@@ -2515,6 +2883,7 @@ sync_client_confs() {
     fi
 
     tmp_file=$(mktemp "$(dirname "$conf_file")/.${name}.conf.XXXXXX")
+    _register_cleanup "$tmp_file"
     MTU_VAL="$server_mtu" OBFS_PARAMS="$obfs_params" NEW_EP="$new_endpoint" awk '
       BEGIN {
         in_iface=0; in_peer=0; inserted=0; ep_written=0
@@ -2569,6 +2938,7 @@ sync_client_confs() {
     chmod 600 "$tmp_file"
     touch -r "$conf_file" "$tmp_file"
     mv "$tmp_file" "$conf_file"
+    _unregister_cleanup "$tmp_file"
     export_client_conf "$conf_file" "$name" >/dev/null
     echo "::: Synced ${name} (${conf_file})"
     updated=$((updated + 1))
@@ -2584,14 +2954,16 @@ cmd_sync() {
   local dry_run=0
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      --dry-run) dry_run=1; shift ;;
-      -h|--help)
-        echo "::: Usage: piawg -sync [--dry-run]"
+      -dry-run) dry_run=1; shift ;;
+      -h)
+        echo "::: Usage: piawg -sync [-dry-run]"
         echo "::: Syncs active Endpoint, MTU, and obfuscation params (AWG 1.5/2.0/3.1) from server config to all client .conf files."
         exit 0
         ;;
       *)
         err "Unknown option '$1' for -sync."
+        echo "" >&2
+        ( cmd_sync -h ) >&2 || true
         exit 1
         ;;
     esac
@@ -2615,10 +2987,12 @@ mark_obfs_initialized() {
   fi
   local tmp_m
   tmp_m=$(mktemp "${DIR}/.obfs_init.XXXXXX")
+  _register_cleanup "$tmp_m"
   printf 'initialized=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$tmp_m"
   chmod 600 "$tmp_m" 2>/dev/null || true
   [[ $EUID -eq 0 ]] && chown 0:0 "$tmp_m" 2>/dev/null || true
   mv -f "$tmp_m" "$OBFS_INIT_MARKER"
+  _unregister_cleanup "$tmp_m"
 }
 
 detect_obfs_profile() {
@@ -2671,11 +3045,11 @@ generate_profile_obfs_params() {
     fi
   fi
 
-  python3 - "$profile" "$hpk" << 'PY'
-import secrets, sys
+  PIAWG_GEN_HPK="$hpk" python3 - "$profile" << 'PY'
+import os, secrets, sys
 
 profile = sys.argv[1]
-hpk = sys.argv[2]
+hpk = os.environ.get("PIAWG_GEN_HPK", "")
 
 def gen_stun_i1() -> str:
     # RFC 5780 Section 7.6 PADDING (0x0026) with 4-byte aligned random length:
@@ -2799,7 +3173,7 @@ rewrite_server_obfs_params() {
   local new_obfs="$1"
   local tmp_file
   tmp_file=$(mktemp "${DIR}/.${IFACE}.conf.XXXXXX")
-  trap 'rm -f "${tmp_file:-}"' RETURN
+  _register_cleanup "$tmp_file"
 
   OBFS_BLOCK="$new_obfs" awk '
     BEGIN {
@@ -2846,7 +3220,7 @@ rewrite_server_obfs_params() {
   ' "$CONF" > "$tmp_file"
 
   atomic_replace_conf "$tmp_file"
-  trap - RETURN
+  _unregister_cleanup "$tmp_file"
 }
 
 verify_awg_reload() {
@@ -2933,6 +3307,7 @@ run_awg_quick_filtered() {
 
   local quick_log rc=0
   quick_log=$(mktemp "${TMPDIR:-/tmp}/piawg-quick.XXXXXX")
+  _register_cleanup "$quick_log"
   if (( has_setsid == 1 )); then
     (trap '' HUP; exec setsid -w "$AWG_QUICK" "$action" "$target") </dev/null 9>&- >"$quick_log" 2>&1 || rc=$?
   else
@@ -2951,6 +3326,7 @@ run_awg_quick_filtered() {
     { print }
   ' "$quick_log"
   rm -f "$quick_log"
+  _unregister_cleanup "$quick_log"
   return "$rc"
 }
 
@@ -2969,13 +3345,15 @@ rebuild_awg_iface() {
     quick_target="$CONF"
   fi
 
-  printf '%s\n' "$$" > "$RELOAD_LOCK"
-  trap 'rm -f "$RELOAD_LOCK"' RETURN
+  acquire_reload_lock || return 1
+
+  if [[ -x "$PIAWG_STAT_BIN" ]] && [[ -f "${DIR}/traffic.db" || -e "${DIR}/traffic.db-wal" ]]; then
+    "$PIAWG_STAT_BIN" --flush-daemon --db "${DIR}/traffic.db" --dir "$DIR" --iface "$IFACE" --conf "$CONF" --awg "$REAL_AWG" 2>/dev/null || true
+  fi
 
   run_awg_quick_filtered down "$quick_target" || true
   if ! run_awg_quick_filtered up "$quick_target"; then
-    rm -f "$RELOAD_LOCK"
-    trap - RETURN
+    release_reload_lock
     err "Failed to bring up interface '${IFACE}' after updating obfuscation parameters."
     if [[ -n "$LAST_BACKUP_ARCHIVE" ]]; then
       echo "::: To restore the previous working config, run: piawg -rs $(basename "$LAST_BACKUP_ARCHIVE")" >&2
@@ -2985,8 +3363,7 @@ rebuild_awg_iface() {
     return 1
   fi
 
-  rm -f "$RELOAD_LOCK"
-  trap - RETURN
+  release_reload_lock
 
   sync_ipvlan_lan_bypass_peers || true
 
@@ -3058,7 +3435,7 @@ prompt_first_obfs_setup() {
   echo "::: Tip: You can change the protocol mode anytime later with 'piawg -obfs';"
   echo "::: existing client identities and configs will be preserved with automatic backup and sync."
   echo ""
-  if ! read -r -p "Select protocol profile [1-2, Enter to keep ${cur_prof}]: " choice; then
+  if ! read -e -r -p "Select protocol profile [1-2, Enter to keep ${cur_prof}]: " choice; then
     echo ""
     choice=""
   fi
@@ -3095,15 +3472,15 @@ cmd_obfs() {
         mode="$1"
         shift
         ;;
-      -y|--yes)
+      -y)
         assume_yes=1
         shift
         ;;
-      -h|--help|help)
+      -h)
         cat << 'OBFS_HELP'
 ::: Switch AmneziaWG obfuscation profile or rotate obfuscation parameters
 :::
-::: Usage: piawg <-obfs|obfs> [2.0|3.1|utr|1.5|rotate] [-y|--yes]
+::: Usage: piawg -obfs [2.0|3.1|utr|1.5|rotate] [-y]
 :::
 ::: Profiles:
 :::   2.0     AmneziaWG 2.0 (default; official apps & UniFi Travel Router 6.6.123+, H1-H4 ranges + S1-S4)
@@ -3113,13 +3490,15 @@ cmd_obfs() {
 :::   rotate  Keep current profile and regenerate all obfuscation parameters
 :::
 ::: Options:
-:::   -y, --yes   Skip confirmation prompt (required in non-interactive mode when clients exist)
-:::   -h, --help  Show this usage dialog
+:::   -y          Skip confirmation prompt (required in non-interactive mode when clients exist)
+:::   -h          Show this usage dialog
 OBFS_HELP
         exit 0
         ;;
       *)
         err "Unknown argument '$1' for -obfs. Expected one of: 2.0, 3.1, utr, 1.5, rotate."
+        echo "" >&2
+        ( cmd_obfs -h ) >&2 || true
         exit 1
         ;;
     esac
@@ -3133,7 +3512,7 @@ OBFS_HELP
 
   if [[ -z "$mode" ]]; then
     if [[ ! -t 0 ]]; then
-      err "No profile specified in non-interactive mode. Usage: piawg -obfs <2.0|3.1|utr|1.5|rotate> [-y|--yes]"
+      err "No profile specified in non-interactive mode. Usage: piawg -obfs <2.0|3.1|utr|1.5|rotate> [-y]"
       exit 1
     fi
     echo "::: AmneziaWG Obfuscation Profile Manager :::"
@@ -3144,7 +3523,7 @@ OBFS_HELP
     echo "  3) rotate  — Keep current profile (${current_profile}), regenerate all obfuscation parameters"
     echo ""
     local choice=""
-    if ! read -r -p "Select option [1-3, or q to cancel]: " choice; then
+    if ! read -e -r -p "Select option [1-3, or q to cancel]: " choice; then
       echo ""
       echo "::: Operation cancelled."
       exit 0
@@ -3180,14 +3559,14 @@ OBFS_HELP
 
   if (( client_count > 0 && assume_yes == 0 )); then
     if [[ ! -t 0 ]]; then
-      err "Switching/rotating obfuscation will disconnect ${client_count} existing client(s). Pass '-y' or '--yes' to confirm in non-interactive mode."
+      err "Switching/rotating obfuscation will disconnect ${client_count} existing client(s). Pass '-y' to confirm in non-interactive mode."
       exit 1
     fi
     echo ""
     echo "::: WARNING: Switching or rotating obfuscation parameters will IMMEDIATELY disconnect all ${client_count} existing client(s)!"
     echo "::: Every client must re-import its .conf file or rescan its QR code. Do NOT run this over an active VPN session."
     local confirm=""
-    if ! read -r -p "Proceed with backup, config update, and interface rebuild? [y/N]: " confirm; then
+    if ! read -e -r -p "Proceed with backup, config update, and interface rebuild? [y/N]: " confirm; then
       echo ""
       echo "::: Operation cancelled."
       exit 0
@@ -3198,7 +3577,7 @@ OBFS_HELP
     fi
   elif (( client_count == 0 && assume_yes == 0 )) && [[ -t 0 ]]; then
     local confirm=""
-    if ! read -r -p "No existing clients found. Proceed to apply '${target_profile}'? [Y/n]: " confirm; then
+    if ! read -e -r -p "No existing clients found. Proceed to apply '${target_profile}'? [Y/n]: " confirm; then
       echo ""
       echo "::: Operation cancelled."
       exit 0
@@ -3214,6 +3593,21 @@ OBFS_HELP
 }
 
 cmd_list() {
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -h)
+        echo "::: Usage: piawg -l"
+        echo "::: List all enabled and disabled client profiles."
+        exit 0
+        ;;
+      *)
+        err "Unknown option '$1' for list."
+        echo "" >&2
+        ( cmd_list -h ) >&2 || true
+        exit 1
+        ;;
+    esac
+  done
   require_conf
   if [[ -z "$(parse_peers)" ]]; then
     echo "::: There are no clients to list"
@@ -3250,14 +3644,16 @@ cmd_off() {
 
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      -y|--yes) assume_yes=1; shift ;;
+      -y) assume_yes=1; shift ;;
       -v) show_disabled_only=1; shift ;;
-      -h|--help)
-        echo "::: Usage: piawg -off [-y|--yes] [-v] [client_or_index ...]"
+      -h)
+        echo "::: Usage: piawg -off [-y] [-v] [client_or_index ...]"
         exit 0
         ;;
       -*)
         err "Unexpected option '$1'."
+        echo "" >&2
+        ( cmd_off -h ) >&2 || true
         exit 1
         ;;
       *)
@@ -3307,7 +3703,7 @@ cmd_off() {
     fi
 
     if (( assume_yes == 0 )); then
-      read -rp "Confirm you want to disable ${dev}? [Y/n] " confirm
+      read -erp "Confirm you want to disable ${dev}? [Y/n] " confirm
       if [[ "$confirm" =~ ^[Nn]$ ]]; then
         echo "::: Skipped ${dev}."
         continue
@@ -3321,6 +3717,9 @@ cmd_off() {
   done
 
   if (( changed > 0 )); then
+    if [[ -x "$PIAWG_STAT_BIN" ]] && [[ -f "${DIR}/traffic.db" || -e "${DIR}/traffic.db-wal" ]]; then
+      "$PIAWG_STAT_BIN" --flush-daemon --db "${DIR}/traffic.db" --dir "$DIR" --iface "$IFACE" --conf "$CONF" --awg "$REAL_AWG" 2>/dev/null || true
+    fi
     sync_awg
   fi
 }
@@ -3333,14 +3732,16 @@ cmd_on() {
 
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      -y|--yes) assume_yes=1; shift ;;
+      -y) assume_yes=1; shift ;;
       -v) show_disabled_only=1; shift ;;
-      -h|--help)
-        echo "::: Usage: piawg -on [-y|--yes] [-v] [client_or_index ...]"
+      -h)
+        echo "::: Usage: piawg -on [-y] [-v] [client_or_index ...]"
         exit 0
         ;;
       -*)
         err "Unexpected option '$1'."
+        echo "" >&2
+        ( cmd_on -h ) >&2 || true
         exit 1
         ;;
       *)
@@ -3390,7 +3791,7 @@ cmd_on() {
     fi
 
     if (( assume_yes == 0 )); then
-      read -rp "Confirm you want to enable ${dev}? [Y/n] " confirm
+      read -erp "Confirm you want to enable ${dev}? [Y/n] " confirm
       if [[ "$confirm" =~ ^[Nn]$ ]]; then
         echo "::: Skipped ${dev}."
         continue
@@ -3404,8 +3805,28 @@ cmd_on() {
   done
 
   if (( changed > 0 )); then
+    if [[ -x "$PIAWG_STAT_BIN" ]] && [[ -f "${DIR}/traffic.db" || -e "${DIR}/traffic.db-wal" ]]; then
+      "$PIAWG_STAT_BIN" --flush-daemon --db "${DIR}/traffic.db" --dir "$DIR" --iface "$IFACE" --conf "$CONF" --awg "$REAL_AWG" 2>/dev/null || true
+    fi
     sync_awg
   fi
+}
+
+cmd_stat() {
+  if [[ "${1:-}" == "-h" ]]; then
+    if [[ -x "$PIAWG_STAT_BIN" ]]; then
+      "$PIAWG_STAT_BIN" --dir "$DIR" --iface "$IFACE" --conf "$CONF" -h
+      exit 0
+    fi
+    echo "::: Usage: piawg -stat [option | <client> | ${IFACE}]"
+    exit 0
+  fi
+  require_conf
+  if [[ ! -x "$PIAWG_STAT_BIN" ]]; then
+    err "Traffic statistics module not found at '${PIAWG_STAT_BIN}'."
+    exit 1
+  fi
+  "$PIAWG_STAT_BIN" --dir "$DIR" --iface "$IFACE" --conf "$CONF" --awg "$REAL_AWG" "$@"
 }
 
 cmd_remove() {
@@ -3415,13 +3836,15 @@ cmd_remove() {
 
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      -y|--yes) assume_yes=1; shift ;;
-      -h|--help)
-        echo "::: Usage: piawg -r [-y|--yes] [client_or_index ...]"
+      -y) assume_yes=1; shift ;;
+      -h)
+        echo "::: Usage: piawg -r [-y] [client_or_index ...]"
         exit 0
         ;;
       -*)
         err "Unexpected option '$1'."
+        echo "" >&2
+        ( cmd_remove -h ) >&2 || true
         exit 1
         ;;
       *)
@@ -3454,6 +3877,10 @@ cmd_remove() {
     resolved_devs+=("$dev")
   done
 
+  if [[ -x "$PIAWG_STAT_BIN" ]] && [[ -f "${DIR}/traffic.db" || -e "${DIR}/traffic.db-wal" ]]; then
+    "$PIAWG_STAT_BIN" --flush-daemon --db "${DIR}/traffic.db" --dir "$DIR" --iface "$IFACE" --conf "$CONF" --awg "$REAL_AWG" 2>/dev/null || true
+  fi
+
   local deleted=0 st confirm
   for dev in "${resolved_devs[@]}"; do
     st=$(client_status "$dev")
@@ -3463,7 +3890,7 @@ cmd_remove() {
     fi
 
     if (( assume_yes == 0 )); then
-      read -rp "Do you really want to delete ${dev}? [y/N] " confirm
+      read -erp "Do you really want to delete ${dev}? [y/N] " confirm
       if [[ ! "$confirm" =~ ^[Yy]$ ]]; then
         echo "::: Skipped ${dev}."
         continue
@@ -3473,12 +3900,14 @@ cmd_remove() {
     modify_peer_block "remove" "$dev"
     rm -f \
       "$CONFIGS_DIR/${dev}.conf" \
-      "$DIR/${dev}.conf" \
       "$KEYS_DIR/${dev}_priv" \
       "$KEYS_DIR/${dev}_pub" \
       "$KEYS_DIR/${dev}_psk" \
       "$DIR/${dev}_private.key" \
       "$DIR/${dev}_public.key"
+    if [[ "$DIR/${dev}.conf" != "$PIAWG_SETUP_VARS" && "$DIR/${dev}.conf" != "$CONF" ]]; then
+      rm -f "$DIR/${dev}.conf"
+    fi
     remove_exported_conf "$dev"
     echo "::: Updated server config"
     echo "::: Client config and keys for ${dev} removed"
@@ -3495,74 +3924,83 @@ cmd_remove() {
 }
 
 case "${1:-}" in
-  -c|--clients|clients)
+  -c)
     [[ $EUID -ne 0 && "${PIAWG_NO_SUDO:-0}" != "1" ]] && exec sudo "$0" "$@"
     shift
     cmd_connected "$@"
     ;;
-  -a|--add|add)
+  -a)
     [[ $EUID -ne 0 && "${PIAWG_NO_SUDO:-0}" != "1" ]] && exec sudo "$0" "$@"
     shift
     cmd_add "$@"
     ;;
-  -d|--debug|debug)
+  -d)
     [[ $EUID -ne 0 && "${PIAWG_NO_SUDO:-0}" != "1" ]] && exec sudo "$0" "$@"
-    cmd_debug
+    shift
+    cmd_debug "$@"
     ;;
-  -qr|--qrcode|qrcode)
+  -qr)
     [[ $EUID -ne 0 && "${PIAWG_NO_SUDO:-0}" != "1" ]] && exec sudo "$0" "$@"
     shift
     cmd_qr "$@"
     ;;
-  -s|--show|show)
+  -s)
     [[ $EUID -ne 0 && "${PIAWG_NO_SUDO:-0}" != "1" ]] && exec sudo "$0" "$@"
     shift
     cmd_show "$@"
     ;;
-  -l|--list|list)
+  -l)
     [[ $EUID -ne 0 && "${PIAWG_NO_SUDO:-0}" != "1" ]] && exec sudo "$0" "$@"
-    cmd_list
+    shift
+    cmd_list "$@"
     ;;
-  -off|--off|off)
+  -off)
     [[ $EUID -ne 0 && "${PIAWG_NO_SUDO:-0}" != "1" ]] && exec sudo "$0" "$@"
     shift
     cmd_off "$@"
     ;;
-  -on|--on|on)
+  -on)
     [[ $EUID -ne 0 && "${PIAWG_NO_SUDO:-0}" != "1" ]] && exec sudo "$0" "$@"
     shift
     cmd_on "$@"
     ;;
-  -r|--remove|remove)
+  -r)
     [[ $EUID -ne 0 && "${PIAWG_NO_SUDO:-0}" != "1" ]] && exec sudo "$0" "$@"
     shift
     cmd_remove "$@"
     ;;
-  -bk|--backup|backup)
+  -bk)
     [[ $EUID -ne 0 && "${PIAWG_NO_SUDO:-0}" != "1" ]] && exec sudo "$0" "$@"
     shift
-    cmd_backup "${1:-}"
+    cmd_backup "$@"
     ;;
-  -rs|--restore|restore)
+  -rs)
     [[ $EUID -ne 0 && "${PIAWG_NO_SUDO:-0}" != "1" ]] && exec sudo "$0" "$@"
     shift
     cmd_restore "$@"
     ;;
-  -sync|--sync|sync)
+  -sync)
     [[ $EUID -ne 0 && "${PIAWG_NO_SUDO:-0}" != "1" ]] && exec sudo "$0" "$@"
     shift
     cmd_sync "$@"
     ;;
-  -obfs|--obfs|obfs)
+  -obfs)
     [[ $EUID -ne 0 && "${PIAWG_NO_SUDO:-0}" != "1" ]] && exec sudo "$0" "$@"
     shift
     cmd_obfs "$@"
     ;;
-  -h|-help|--help|help|"")
+  -stat)
+    [[ $EUID -ne 0 && "${PIAWG_NO_SUDO:-0}" != "1" ]] && exec sudo "$0" "$@"
+    shift
+    cmd_stat "$@"
+    ;;
+  -h|"")
     cmd_help
     ;;
   *)
-    cmd_help
+    err "Unknown command '$1'."
+    echo "" >&2
+    cmd_help >&2
     exit 1
     ;;
 esac

@@ -1,0 +1,2458 @@
+#!/usr/bin/env python3
+"""PiAWG Traffic Statistics Collector & Terminal UI (piawg -stat).
+
+Provides:
+  - Background 5-minute SQLite (WAL) traffic collector (--daemon / --poll-once)
+  - All-clients rolling summary table (split Down / Up, 76 cols)
+  - Per-client 4 uniform 56-col MikroTik-inspired mirrored ANSI bar graphs (76 cols)
+  - Real-time 1-second bandwidth monitor (-live, 76 cols)
+
+Direction mapping (client-centric):
+  awg show <iface> transfer outputs: <pubkey> <rx_bytes> <tx_bytes> (server view)
+    - Server tx_bytes (server -> client) = Client Down (Download, Green)
+    - Server rx_bytes (client -> server) = Client Up   (Upload, Blue/Cyan)
+"""
+
+import argparse
+import datetime
+import errno
+import hashlib
+import json
+import math
+import os
+import re
+import signal
+import sqlite3
+import subprocess
+import sys
+import tempfile
+try:
+    import termios
+except ImportError:
+    termios = None
+import threading
+import time
+
+# Retention windows (seconds) — include pre-period tail left of red boundary
+RETENTION_5M = 48 * 3600       # 48 hours (Daily: 34h total span)
+RETENTION_30M = 14 * 86400     # 14 days  (Weekly: 8.5d total span)
+RETENTION_2H = 45 * 86400      # 45 days  (Monthly: 34d total span)
+RETENTION_1D = 500 * 86400     # 500 days (Yearly: 68w = 476d total span)
+
+PLOT_WIDTH = 68
+DOWN_BLOCKS = " ▁▂▃▄▅▆▇█"
+DEFAULT_LIVE_INTERVAL = 1.0
+
+
+class Palette:
+    """16-color ANSI palette with automatic NO_COLOR / non-TTY stripping."""
+
+    def __init__(self, enabled: bool):
+        self.enabled = enabled
+        if enabled:
+            self.RESET = "\033[0m"
+            self.TITLE = "\033[1;36m"
+            self.HEAD = "\033[1;97m"
+            self.DIM = "\033[90m"
+            self.DOWN = "\033[92m"
+            self.DOWN_BOLD = "\033[1;92m"
+            self.DOWN_AXIS = "\033[32m"
+            self.UP = "\033[96m"
+            self.UP_BOLD = "\033[1;96m"
+            self.UP_AXIS = "\033[36m"
+            self.RED = "\033[91m"
+        else:
+            self.RESET = ""
+            self.TITLE = ""
+            self.HEAD = ""
+            self.DIM = ""
+            self.DOWN = ""
+            self.DOWN_BOLD = ""
+            self.DOWN_AXIS = ""
+            self.UP = ""
+            self.UP_BOLD = ""
+            self.UP_AXIS = ""
+            self.RED = ""
+
+    def wrap(self, color: str, text: str) -> str:
+        if not self.enabled or not color:
+            return text
+        return f"{color}{text}{self.RESET}"
+
+
+def use_color() -> bool:
+    if os.environ.get("NO_COLOR"):
+        return False
+    return sys.stdout.isatty()
+
+
+# ---------------------------------------------------------------------------
+# Formatting helpers
+# ---------------------------------------------------------------------------
+
+def fmt_bytes(n: float) -> str:
+    n = max(0.0, float(n))
+    if n < 1:
+        return "0 B"
+    if n < 1024:
+        return f"{int(round(n))} B"
+    units = ("KiB", "MiB", "GiB", "TiB", "PiB")
+    val = n / 1024.0
+    for u in units:
+        if val < 1024.0 or u == units[-1]:
+            if u == "KiB":
+                return f"{val:.1f} {u}"
+            return f"{val:.2f} {u}"
+        val /= 1024.0
+    return f"{val:.2f} PiB"
+
+
+def fmt_rate(bps: float) -> str:
+    bps = max(0.0, float(bps))
+    if bps < 1.0:
+        return "0 bps"
+    if bps < 1000.0:
+        return f"{int(round(bps))} bps"
+    if bps < 1_000_000.0:
+        kbps = bps / 1000.0
+        if kbps >= 100.0:
+            return f"{int(round(kbps))} kbps"
+        return f"{kbps:.1f} kbps"
+    if bps < 1_000_000_000.0:
+        mbps = bps / 1_000_000.0
+        return f"{mbps:.1f} Mbps"
+    gbps = bps / 1_000_000_000.0
+    return f"{gbps:.2f} Gbps"
+
+
+def choose_volume_axis(peak_bytes: float, steps: int):
+    """Return (axis_max_bytes, step_val, unit_mult, unit_suffix) using a uniform unit and clean 0/5 step ladder."""
+    if peak_bytes <= 0.0:
+        return float(steps * 5 * 1024 * 1024), 5.0, float(1024 * 1024), "MiB"
+
+    if steps == 4:
+        base_steps = [5, 10, 15, 20, 25, 50, 75, 100, 150, 200]
+        big_steps = [0.5, 1.0, 1.5, 2.5, 5, 10, 15, 20, 25, 50, 75, 100, 150, 200]
+    else:
+        base_steps = [5, 10, 15, 20, 25, 30, 40, 50, 60, 100, 150, 200, 250]
+        big_steps = [0.5, 1.0, 1.5, 2.5, 5, 10, 15, 20, 25, 30, 40, 50, 60, 100, 150, 200, 250]
+
+    for mult, suffix, ladder in (
+        (1.0, "B", base_steps),
+        (1024.0, "KiB", base_steps),
+        (1024.0 ** 2, "MiB", base_steps),
+        (1024.0 ** 3, "GiB", big_steps),
+        (1024.0 ** 4, "TiB", big_steps),
+    ):
+        for s in ladder:
+            cand_max = float(steps * s) * mult
+            if cand_max >= peak_bytes * 1.02:
+                return cand_max, float(s), mult, suffix
+
+    ti = 1024.0 ** 4
+    s = math.ceil((peak_bytes * 1.02) / (steps * ti * 50.0)) * 50.0
+    return float(steps * s) * ti, float(s), ti, "TiB"
+
+
+def fmt_uniform_tick(step_val: float, row_mult: int, suffix: str) -> str:
+    """Format tick `row_mult * step_val` in the axis's uniform `suffix` (<= 6 chars)."""
+    val = step_val * row_mult
+    if step_val < 5.0:
+        if val >= 10.0:
+            return f"{int(round(val))}{suffix}"
+        return f"{val:.1f}{suffix}"
+    return f"{int(round(val))}{suffix}"
+
+
+# ---------------------------------------------------------------------------
+# Config & AWG interface parsing
+# ---------------------------------------------------------------------------
+
+def parse_peers(conf_path: str):
+    """Parse server awg0.conf peers (enabled and disabled) matching bin/piawg."""
+    peers = []
+    if not conf_path or not os.path.isfile(conf_path):
+        return peers
+
+    in_peer = False
+    mode = ""
+    status = ""
+    name = ""
+    pub = ""
+    ip = ""
+    pending_name = ""
+    pending_status = ""
+
+    def flush_peer():
+        nonlocal in_peer, mode, status, name, pub, ip, pending_name, pending_status
+        if in_peer and name:
+            peers.append({
+                "status": status,
+                "name": name,
+                "pubkey": pub,
+                "ip": ip,
+            })
+        in_peer = False
+        mode = ""
+        status = ""
+        name = ""
+        pub = ""
+        ip = ""
+        pending_name = ""
+        pending_status = ""
+
+    re_pivpn_begin = re.compile(r"^### begin ([A-Za-z0-9_-]+) ###[ \t]*$")
+    re_pivpn_end = re.compile(r"^### end [A-Za-z0-9_-]+ ###[ \t]*$")
+    re_pivpn_dis_begin = re.compile(r"^#\[disabled\] ### begin ([A-Za-z0-9_-]+) ###[ \t]*$")
+    re_pivpn_dis_end = re.compile(r"^#\[disabled\] ### end [A-Za-z0-9_-]+ ###[ \t]*$")
+    re_legacy_name = re.compile(r"^# ([A-Za-z0-9_-]+)[ \t]*$")
+    re_legacy_dis_name = re.compile(r"^# \[DISABLED\] ([A-Za-z0-9_-]+)[ \t]*$")
+
+    with open(conf_path, "r", encoding="utf-8", errors="replace") as fh:
+        for raw_line in fh:
+            line = raw_line.rstrip("\r\n")
+
+            m = re_pivpn_begin.match(line)
+            if m:
+                flush_peer()
+                in_peer, mode, status, name = True, "pivpn", "enabled", m.group(1)
+                continue
+            if re_pivpn_end.match(line):
+                if mode == "pivpn":
+                    flush_peer()
+                continue
+            m = re_pivpn_dis_begin.match(line)
+            if m:
+                flush_peer()
+                in_peer, mode, status, name = True, "pivpn_disabled", "disabled", m.group(1)
+                continue
+            if re_pivpn_dis_end.match(line):
+                if mode == "pivpn_disabled":
+                    flush_peer()
+                continue
+            if not line.startswith("# [DISABLED] "):
+                m = re_legacy_name.match(line)
+                if m:
+                    if mode in ("legacy", "legacy_disabled"):
+                        flush_peer()
+                    if not in_peer:
+                        pending_name = m.group(1)
+                        pending_status = "enabled"
+                    continue
+            m = re_legacy_dis_name.match(line)
+            if m:
+                if mode in ("legacy", "legacy_disabled"):
+                    flush_peer()
+                if not in_peer:
+                    pending_name = m.group(1)
+                    pending_status = "disabled"
+                continue
+            if re.match(r"^\[Peer\][ \t]*$", line):
+                if not in_peer and pending_name and pending_status == "enabled":
+                    in_peer, mode, status, name = True, "legacy", "enabled", pending_name
+                    pending_name, pending_status = "", ""
+                continue
+            if re.match(r"^#DISABLED# \[Peer\][ \t]*$", line):
+                if not in_peer and pending_name and pending_status == "disabled":
+                    in_peer, mode, status, name = True, "legacy_disabled", "disabled", pending_name
+                    pending_name, pending_status = "", ""
+                continue
+
+            pending_name, pending_status = "", ""
+
+            if not line.strip() or line.startswith("["):
+                if mode in ("legacy", "legacy_disabled"):
+                    flush_peer()
+                continue
+
+            if in_peer:
+                pl = line
+                if mode == "pivpn_disabled":
+                    if not pl.startswith("#[disabled] "):
+                        continue
+                    pl = pl[len("#[disabled] "):]
+                elif mode == "legacy_disabled":
+                    if not pl.startswith("#DISABLED# "):
+                        flush_peer()
+                        continue
+                    pl = pl[len("#DISABLED# "):]
+                if re.match(r"^PublicKey[ \t]*=", pl):
+                    pub = re.sub(r"^PublicKey[ \t]*=[ \t]*", "", pl).strip()
+                elif re.match(r"^AllowedIPs[ \t]*=", pl):
+                    val = re.sub(r"^AllowedIPs[ \t]*=[ \t]*", "", pl).strip()
+                    val = val.split(",")[0].strip().split("/")[0].strip()
+                    ip = val
+
+    flush_peer()
+    return peers
+
+
+def read_awg_transfer(awg_bin: str, iface: str):
+    """Return dict: pubkey -> (server_rx_bytes, server_tx_bytes).
+
+    Note:
+      server_tx_bytes -> Client Down
+      server_rx_bytes -> Client Up
+    """
+    result = {}
+    try:
+        proc = subprocess.run(
+            [awg_bin, "show", iface, "transfer"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return result
+    if proc.returncode != 0:
+        return result
+    for line in proc.stdout.splitlines():
+        parts = line.strip().split("\t")
+        if len(parts) < 3:
+            parts = line.strip().split()
+        if len(parts) >= 3:
+            pub = parts[0]
+            try:
+                rx = int(parts[1])
+                tx = int(parts[2])
+            except ValueError:
+                continue
+            result[pub] = (rx, tx)
+    return result
+
+
+def read_awg_handshakes(awg_bin: str, iface: str):
+    """Return dict: pubkey -> latest_handshake_epoch (int)."""
+    result = {}
+    try:
+        proc = subprocess.run(
+            [awg_bin, "show", iface, "latest-handshakes"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return result
+    if proc.returncode != 0:
+        return result
+    for line in proc.stdout.splitlines():
+        parts = line.strip().split("\t")
+        if len(parts) < 2:
+            parts = line.strip().split()
+        if len(parts) >= 2:
+            try:
+                result[parts[0]] = int(parts[1])
+            except ValueError:
+                continue
+    return result
+
+
+# ---------------------------------------------------------------------------
+# SQLite storage & collector
+# ---------------------------------------------------------------------------
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS peer_state (
+    pubkey TEXT PRIMARY KEY,
+    client TEXT NOT NULL,
+    last_raw_rx INTEGER NOT NULL DEFAULT 0,
+    last_raw_tx INTEGER NOT NULL DEFAULT 0,
+    last_ts INTEGER NOT NULL DEFAULT 0,
+    all_time_down_bytes INTEGER NOT NULL DEFAULT 0,
+    all_time_up_bytes INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS samples_5m (
+    ts INTEGER NOT NULL,
+    client TEXT NOT NULL,
+    down_bytes INTEGER NOT NULL DEFAULT 0,
+    up_bytes INTEGER NOT NULL DEFAULT 0,
+    duration_sec INTEGER NOT NULL DEFAULT 300,
+    max_down_bps REAL NOT NULL DEFAULT 0,
+    max_up_bps REAL NOT NULL DEFAULT 0,
+    active_down_sec INTEGER NOT NULL DEFAULT 0,
+    active_up_sec INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (ts, client)
+);
+
+CREATE TABLE IF NOT EXISTS samples_30m (
+    ts INTEGER NOT NULL,
+    client TEXT NOT NULL,
+    down_bytes INTEGER NOT NULL DEFAULT 0,
+    up_bytes INTEGER NOT NULL DEFAULT 0,
+    duration_sec INTEGER NOT NULL DEFAULT 1800,
+    max_down_bps REAL NOT NULL DEFAULT 0,
+    max_up_bps REAL NOT NULL DEFAULT 0,
+    active_down_sec INTEGER NOT NULL DEFAULT 0,
+    active_up_sec INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (ts, client)
+);
+
+CREATE TABLE IF NOT EXISTS samples_2h (
+    ts INTEGER NOT NULL,
+    client TEXT NOT NULL,
+    down_bytes INTEGER NOT NULL DEFAULT 0,
+    up_bytes INTEGER NOT NULL DEFAULT 0,
+    duration_sec INTEGER NOT NULL DEFAULT 7200,
+    max_down_bps REAL NOT NULL DEFAULT 0,
+    max_up_bps REAL NOT NULL DEFAULT 0,
+    active_down_sec INTEGER NOT NULL DEFAULT 0,
+    active_up_sec INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (ts, client)
+);
+
+CREATE TABLE IF NOT EXISTS samples_1d (
+    ts INTEGER NOT NULL,
+    client TEXT NOT NULL,
+    down_bytes INTEGER NOT NULL DEFAULT 0,
+    up_bytes INTEGER NOT NULL DEFAULT 0,
+    duration_sec INTEGER NOT NULL DEFAULT 86400,
+    max_down_bps REAL NOT NULL DEFAULT 0,
+    max_up_bps REAL NOT NULL DEFAULT 0,
+    active_down_sec INTEGER NOT NULL DEFAULT 0,
+    active_up_sec INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (ts, client)
+);
+"""
+
+SAMPLE_TABLES = ("samples_5m", "samples_30m", "samples_2h", "samples_1d")
+MIGRATION_COLUMNS = (
+    ("max_down_bps", "REAL NOT NULL DEFAULT 0"),
+    ("max_up_bps", "REAL NOT NULL DEFAULT 0"),
+    ("active_down_sec", "INTEGER NOT NULL DEFAULT 0"),
+    ("active_up_sec", "INTEGER NOT NULL DEFAULT 0"),
+)
+
+
+def migrate_db(conn: sqlite3.Connection):
+    """Idempotently add speed/active-time columns to existing traffic.db tables."""
+    altered = False
+    for table in SAMPLE_TABLES:
+        existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+        for col, col_def in MIGRATION_COLUMNS:
+            if col not in existing:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {col_def}")
+                altered = True
+    if altered:
+        conn.commit()
+
+
+def open_db_rw(db_path: str) -> sqlite3.Connection:
+    parent = os.path.dirname(db_path)
+    if parent:
+        os.makedirs(parent, mode=0o700, exist_ok=True)
+    conn = sqlite3.connect(db_path, timeout=5.0)
+    conn.execute("PRAGMA journal_mode = WAL;")
+    conn.execute("PRAGMA synchronous = NORMAL;")
+    conn.execute("PRAGMA busy_timeout = 5000;")
+    conn.executescript(SCHEMA_SQL)
+    conn.commit()
+    migrate_db(conn)
+    try:
+        os.chmod(db_path, 0o600)
+    except OSError:
+        pass
+    return conn
+
+
+def open_db_ro(db_path: str):
+    """Open existing SQLite DB in read-only mode (returns None if missing)."""
+    if not db_path or not os.path.isfile(db_path):
+        return None
+    try:
+        uri = f"file:{db_path}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+        conn.execute("PRAGMA busy_timeout = 5000;")
+        return conn
+    except sqlite3.Error:
+        return None
+
+
+def compute_delta(curr_rx: int, curr_tx: int, last_rx: int, last_tx: int):
+    """Compute client-centric (delta_down, delta_up) safely across counter resets.
+
+    Server tx_bytes -> Client Down
+    Server rx_bytes -> Client Up
+    """
+    delta_down = (curr_tx - last_tx) if curr_tx >= last_tx else curr_tx
+    delta_up = (curr_rx - last_rx) if curr_rx >= last_rx else curr_rx
+    return max(0, delta_down), max(0, delta_up)
+
+
+def _runtime_state_dir(db_path: str) -> str:
+    if os.path.isdir("/run") and os.access("/run", os.W_OK):
+        return "/run"
+    parent = os.path.dirname(os.path.abspath(db_path))
+    if parent and os.path.isdir(parent) and os.access(parent, os.W_OK):
+        return parent
+    return "/tmp"
+
+
+def live_state_path(db_path: str) -> str:
+    """Path in tmpfs (/run) or protected DB dir for 10-second daemon telemetry."""
+    base = _runtime_state_dir(db_path)
+    key = hashlib.sha256(os.path.abspath(db_path).encode("utf-8")).hexdigest()[:12]
+    prefix = "." if base != "/run" else ""
+    return os.path.join(base, f"{prefix}piawg-stat-live-{key}.json")
+
+
+def daemon_pid_path(db_path: str) -> str:
+    base = _runtime_state_dir(db_path)
+    key = hashlib.sha256(os.path.abspath(db_path).encode("utf-8")).hexdigest()[:12]
+    prefix = "." if base != "/run" else ""
+    return os.path.join(base, f"{prefix}piawg-stat-daemon-{key}.pid")
+
+
+def _atomic_write_private(path: str, text: str):
+    base = os.path.dirname(path) or "."
+    fd, tmp = tempfile.mkstemp(prefix=".piawg-stat.", suffix=".tmp", dir=base)
+    try:
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError:
+            pass
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+def write_live_state(db_path: str, ts: int, clients_state: dict, peers_acc: dict = None, flush_seq: int = 0):
+    path = live_state_path(db_path)
+    payload = {
+        "ts": ts,
+        "flush_seq": int(flush_seq),
+        "clients": clients_state,
+        "peers_acc": peers_acc or {},
+    }
+    _atomic_write_private(path, json.dumps(payload))
+
+
+def read_live_state(db_path: str):
+    path = live_state_path(db_path)
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    if os.path.islink(path) or not os.path.isfile(path):
+        return None
+    if os.geteuid() == 0 and st.st_uid != 0:
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return None
+
+
+def _read_live_daemon_pid(db_path: str):
+    pfile = daemon_pid_path(db_path)
+    try:
+        if os.path.islink(pfile) or not os.path.isfile(pfile):
+            return None
+        with open(pfile, "r", encoding="utf-8") as fh:
+            pid = int(fh.read().strip())
+    except (OSError, ValueError):
+        return None
+    if pid <= 1:
+        return None
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return None
+    cmdline_path = f"/proc/{pid}/cmdline"
+    if os.path.isfile(cmdline_path):
+        try:
+            with open(cmdline_path, "rb") as fh:
+                raw = fh.read(4096)
+            if b"piawg-stat" not in raw:
+                return None
+        except OSError:
+            pass
+    return pid
+
+
+def flush_daemon(db_path: str, conf_path: str, awg_bin: str, iface: str, timeout: float = 2.0):
+    """Ask a running piawg-stat --daemon via SIGUSR1 to sample & flush immediately (or poll once if offline)."""
+    pid = _read_live_daemon_pid(db_path)
+    if pid is not None:
+        before = read_live_state(db_path) or {}
+        old_seq = int(before.get("flush_seq", 0))
+        try:
+            os.kill(pid, signal.SIGUSR1)
+        except OSError:
+            pid = None
+        if pid is not None:
+            deadline = time.monotonic() + max(0.1, timeout)
+            while time.monotonic() < deadline:
+                cur = read_live_state(db_path)
+                if cur and int(cur.get("flush_seq", 0)) > old_seq:
+                    return
+                if _read_live_daemon_pid(db_path) is None:
+                    return
+                time.sleep(0.025)
+            return
+    if os.path.isfile(db_path) and os.path.isfile(conf_path):
+        try:
+            poll_once(db_path, conf_path, awg_bin, iface, prune=False)
+        except Exception:
+            pass
+
+
+def stop_daemon(db_path: str, timeout: float = 3.0):
+    """Cleanly stop any running piawg-stat --daemon managing db_path and remove transient live state."""
+    pid = _read_live_daemon_pid(db_path)
+    if pid is not None:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pid = None
+    if pid is not None:
+        deadline = time.monotonic() + max(0.1, timeout)
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except OSError:
+                break
+            time.sleep(0.03)
+    for p in (daemon_pid_path(db_path), live_state_path(db_path)):
+        try:
+            if os.path.lexists(p):
+                os.unlink(p)
+        except OSError:
+            pass
+
+
+def floor_local_bucket_ts(epoch_ts: int, unit: str) -> int:
+    """Floor epoch_ts to a local wall-clock bucket start for ('30m', '2h', '1d')."""
+    local_dt = datetime.datetime.fromtimestamp(epoch_ts)
+    if unit == "30m":
+        dt = local_dt.replace(minute=(local_dt.minute // 30) * 30, second=0, microsecond=0)
+    elif unit == "2h":
+        dt = local_dt.replace(hour=(local_dt.hour // 2) * 2, minute=0, second=0, microsecond=0)
+    elif unit == "1d":
+        dt = local_dt.replace(hour=0, minute=0, second=0, microsecond=0)
+    else:
+        raise ValueError(f"Unknown local bucket unit: {unit}")
+    return int(dt.timestamp())
+
+
+def upsert_sample_rows(
+    cur,
+    now_ts: int,
+    client: str,
+    down_bytes: int,
+    up_bytes: int,
+    elapsed: int,
+    max_down_bps: float,
+    max_up_bps: float,
+    active_down_sec: int,
+    active_up_sec: int,
+):
+    if down_bytes <= 0 and up_bytes <= 0:
+        return
+    b5m = (now_ts // 300) * 300
+    b30m = floor_local_bucket_ts(now_ts, "30m")
+    b2h = floor_local_bucket_ts(now_ts, "2h")
+    b1d = floor_local_bucket_ts(now_ts, "1d")
+    for table, bts, max_dur in (
+        ("samples_5m", b5m, 300),
+        ("samples_30m", b30m, 1800),
+        ("samples_2h", b2h, 7200),
+        ("samples_1d", b1d, 86400),
+    ):
+        cur.execute(
+            f"""
+            INSERT INTO {table}
+                (ts, client, down_bytes, up_bytes, duration_sec, max_down_bps, max_up_bps, active_down_sec, active_up_sec)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(ts, client) DO UPDATE SET
+                down_bytes = down_bytes + excluded.down_bytes,
+                up_bytes = up_bytes + excluded.up_bytes,
+                duration_sec = MIN(?, duration_sec + excluded.duration_sec),
+                max_down_bps = MAX(max_down_bps, excluded.max_down_bps),
+                max_up_bps = MAX(max_up_bps, excluded.max_up_bps),
+                active_down_sec = MIN(?, active_down_sec + excluded.active_down_sec),
+                active_up_sec = MIN(?, active_up_sec + excluded.active_up_sec)
+            """,
+            (
+                bts,
+                client,
+                down_bytes,
+                up_bytes,
+                min(max_dur, max(1, elapsed)),
+                float(max_down_bps),
+                float(max_up_bps),
+                min(max_dur, max(0, active_down_sec)),
+                min(max_dur, max(0, active_up_sec)),
+                max_dur,
+                max_dur,
+                max_dur,
+            ),
+        )
+
+
+def poll_once(db_path: str, conf_path: str, awg_bin: str, iface: str, now_ts: int = None, prune: bool = False):
+    """Poll live awg transfer counters and flush deltas into traffic.db."""
+    if now_ts is None:
+        now_ts = int(time.time())
+    peers = parse_peers(conf_path)
+    pub_to_client = {p["pubkey"]: p["name"] for p in peers if p["pubkey"]}
+    transfer = read_awg_transfer(awg_bin, iface)
+
+    conn = open_db_rw(db_path)
+    try:
+        cur = conn.cursor()
+        existing = {}
+        for row in cur.execute(
+            "SELECT pubkey, client, last_raw_rx, last_raw_tx, last_ts, all_time_down_bytes, all_time_up_bytes FROM peer_state"
+        ):
+            existing[row[0]] = {
+                "client": row[1],
+                "last_raw_rx": row[2],
+                "last_raw_tx": row[3],
+                "last_ts": row[4],
+                "all_time_down": row[5],
+                "all_time_up": row[6],
+            }
+
+        wrote = False
+        for pub, (curr_rx, curr_tx) in transfer.items():
+            client = pub_to_client.get(pub)
+            if not client:
+                if pub in existing:
+                    client = existing[pub]["client"]
+                else:
+                    continue
+
+            prev = existing.get(pub)
+            if prev is None:
+                delta_down = max(0, curr_tx)
+                delta_up = max(0, curr_rx)
+                elapsed = 300
+                new_all_down = delta_down
+                new_all_up = delta_up
+                changed = True
+            else:
+                delta_down, delta_up = compute_delta(
+                    curr_rx, curr_tx, prev["last_raw_rx"], prev["last_raw_tx"]
+                )
+                elapsed = max(1, min(300, now_ts - prev["last_ts"])) if prev["last_ts"] > 0 else 300
+                new_all_down = prev["all_time_down"] + delta_down
+                new_all_up = prev["all_time_up"] + delta_up
+                changed = (
+                    delta_down > 0
+                    or delta_up > 0
+                    or curr_rx != prev["last_raw_rx"]
+                    or curr_tx != prev["last_raw_tx"]
+                    or client != prev["client"]
+                )
+
+            if not changed:
+                continue
+
+            wrote = True
+            cur.execute(
+                """
+                INSERT INTO peer_state
+                    (pubkey, client, last_raw_rx, last_raw_tx, last_ts, all_time_down_bytes, all_time_up_bytes)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(pubkey) DO UPDATE SET
+                    client = excluded.client,
+                    last_raw_rx = excluded.last_raw_rx,
+                    last_raw_tx = excluded.last_raw_tx,
+                    last_ts = excluded.last_ts,
+                    all_time_down_bytes = excluded.all_time_down_bytes,
+                    all_time_up_bytes = excluded.all_time_up_bytes
+                """,
+                (pub, client, curr_rx, curr_tx, now_ts, new_all_down, new_all_up),
+            )
+
+            if delta_down > 0 or delta_up > 0:
+                max_dn = (delta_down * 8.0 / elapsed) if delta_down > 0 else 0.0
+                max_up = (delta_up * 8.0 / elapsed) if delta_up > 0 else 0.0
+                act_dn = elapsed if delta_down > 0 else 0
+                act_up = elapsed if delta_up > 0 else 0
+                upsert_sample_rows(
+                    cur, now_ts, client, delta_down, delta_up, elapsed, max_dn, max_up, act_dn, act_up
+                )
+
+        if prune:
+            cur.execute("DELETE FROM samples_5m WHERE ts < ?", (now_ts - RETENTION_5M,))
+            cur.execute("DELETE FROM samples_30m WHERE ts < ?", (now_ts - RETENTION_30M,))
+            cur.execute("DELETE FROM samples_2h WHERE ts < ?", (now_ts - RETENTION_2H,))
+            cur.execute("DELETE FROM samples_1d WHERE ts < ?", (now_ts - RETENTION_1D,))
+            wrote = True
+
+        if wrote:
+            conn.commit()
+    finally:
+        conn.close()
+    return transfer
+
+
+def flush_accumulator(db_path: str, acc: dict, now_ts: int, prune: bool = False, sample_ts: int = None):
+    """Flush accumulated 10-second in-memory stats into traffic.db on 5-minute boundaries."""
+    if not acc and not prune:
+        return
+    eff_sample_ts = now_ts if sample_ts is None else sample_ts
+    conn = open_db_rw(db_path)
+    try:
+        cur = conn.cursor()
+        existing = {}
+        for row in cur.execute(
+            "SELECT pubkey, client, last_raw_rx, last_raw_tx, last_ts, all_time_down_bytes, all_time_up_bytes FROM peer_state"
+        ):
+            existing[row[0]] = {
+                "client": row[1],
+                "last_raw_rx": row[2],
+                "last_raw_tx": row[3],
+                "last_ts": row[4],
+                "all_time_down": row[5],
+                "all_time_up": row[6],
+            }
+
+        wrote = False
+        for pub, item in acc.items():
+            client = item["client"]
+            d_dn = item["down_bytes"]
+            d_up = item["up_bytes"]
+            curr_rx = item["last_raw_rx"]
+            curr_tx = item["last_raw_tx"]
+            prev = existing.get(pub)
+            if prev is None:
+                new_all_down = d_dn
+                new_all_up = d_up
+                changed = True
+            else:
+                new_all_down = prev["all_time_down"] + d_dn
+                new_all_up = prev["all_time_up"] + d_up
+                changed = (
+                    d_dn > 0
+                    or d_up > 0
+                    or curr_rx != prev["last_raw_rx"]
+                    or curr_tx != prev["last_raw_tx"]
+                    or client != prev["client"]
+                )
+
+            if not changed:
+                continue
+
+            wrote = True
+            cur.execute(
+                """
+                INSERT INTO peer_state
+                    (pubkey, client, last_raw_rx, last_raw_tx, last_ts, all_time_down_bytes, all_time_up_bytes)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(pubkey) DO UPDATE SET
+                    client = excluded.client,
+                    last_raw_rx = excluded.last_raw_rx,
+                    last_raw_tx = excluded.last_raw_tx,
+                    last_ts = excluded.last_ts,
+                    all_time_down_bytes = excluded.all_time_down_bytes,
+                    all_time_up_bytes = excluded.all_time_up_bytes
+                """,
+                (pub, client, curr_rx, curr_tx, now_ts, new_all_down, new_all_up),
+            )
+            if d_dn > 0 or d_up > 0:
+                upsert_sample_rows(
+                    cur,
+                    eff_sample_ts,
+                    client,
+                    d_dn,
+                    d_up,
+                    min(300, max(1, item["elapsed"])),
+                    item["max_down_bps"],
+                    item["max_up_bps"],
+                    item["active_down_sec"],
+                    item["active_up_sec"],
+                )
+
+        if prune:
+            cur.execute("DELETE FROM samples_5m WHERE ts < ?", (now_ts - RETENTION_5M,))
+            cur.execute("DELETE FROM samples_30m WHERE ts < ?", (now_ts - RETENTION_30M,))
+            cur.execute("DELETE FROM samples_2h WHERE ts < ?", (now_ts - RETENTION_2H,))
+            cur.execute("DELETE FROM samples_1d WHERE ts < ?", (now_ts - RETENTION_1D,))
+            wrote = True
+
+        if wrote:
+            conn.commit()
+    finally:
+        conn.close()
+
+
+def _seed_transfer_from_db(db_path: str):
+    conn = open_db_ro(db_path)
+    if conn is None:
+        return {}
+    try:
+        return {
+            r[0]: (int(r[1]), int(r[2]))
+            for r in conn.execute("SELECT pubkey, last_raw_rx, last_raw_tx FROM peer_state")
+        }
+    except sqlite3.Error:
+        return {}
+    finally:
+        conn.close()
+
+
+def run_daemon(db_path: str, conf_path: str, awg_bin: str, iface: str):
+    """Sample awg transfer every 10s in memory; flush to traffic.db every 5 minutes."""
+    stop_event = threading.Event()
+    wake_event = threading.Event()
+    flush_requested = False
+
+    def _handle_stop(_signum, _frame):
+        stop_event.set()
+        wake_event.set()
+
+    def _handle_flush(_signum, _frame):
+        nonlocal flush_requested
+        flush_requested = True
+        wake_event.set()
+
+    signal.signal(signal.SIGTERM, _handle_stop)
+    signal.signal(signal.SIGINT, _handle_stop)
+    if hasattr(signal, "SIGHUP"):
+        signal.signal(signal.SIGHUP, _handle_stop)
+    if hasattr(signal, "SIGUSR1"):
+        signal.signal(signal.SIGUSR1, _handle_flush)
+
+    pid_file = daemon_pid_path(db_path)
+    _atomic_write_private(pid_file, f"{os.getpid()}\n")
+
+    # Ensure DB exists, migrated, and perform initial poll immediately (single transfer read)
+    boot_ts = int(time.time())
+    try:
+        prev_transfer = poll_once(db_path, conf_path, awg_bin, iface, now_ts=boot_ts, prune=True)
+        base_flush_ts = boot_ts
+    except Exception as exc:
+        sys.stderr.write(f"[piawg-stat] initial poll warning: {exc}\n")
+        prev_transfer = _seed_transfer_from_db(db_path)
+        base_flush_ts = boot_ts
+
+    prev_mono = time.monotonic()
+    last_prune = boot_ts
+    acc_bucket_ts = (boot_ts // 300) * 300
+    next_flush_ts = acc_bucket_ts + 300
+    flush_seq = 0
+    acc = {}  # pubkey -> accumulated 5-min bucket stats
+    last_clients_live = {}
+
+    def _export_peers_acc():
+        return {
+            pub: {
+                "client": item["client"],
+                "down_bytes": item["down_bytes"],
+                "up_bytes": item["up_bytes"],
+                "last_raw_rx": item["last_raw_rx"],
+                "last_raw_tx": item["last_raw_tx"],
+                "elapsed": item["elapsed"],
+                "base_ts": base_flush_ts,
+            }
+            for pub, item in acc.items()
+        }
+
+    def sample_tick():
+        nonlocal prev_transfer, prev_mono, last_clients_live
+        now_mono = time.monotonic()
+        now_int = int(time.time())
+        dt = max(0.5, now_mono - prev_mono)
+        prev_mono = now_mono
+
+        peers = parse_peers(conf_path)
+        pub_to_client = {p["pubkey"]: p["name"] for p in peers if p["pubkey"]}
+        transfer = read_awg_transfer(awg_bin, iface)
+        clients_live = {}
+
+        for pub, (curr_rx, curr_tx) in transfer.items():
+            client = pub_to_client.get(pub)
+            if not client:
+                if pub in acc:
+                    client = acc[pub]["client"]
+                else:
+                    continue
+
+            if pub in prev_transfer:
+                p_rx, p_tx = prev_transfer[pub]
+                d_dn, d_up = compute_delta(curr_rx, curr_tx, p_rx, p_tx)
+            else:
+                d_dn, d_up = max(0, curr_tx), max(0, curr_rx)
+
+            inst_dn = (d_dn * 8.0) / dt
+            inst_up = (d_up * 8.0) / dt
+            dt_sec = max(1, int(round(dt)))
+
+            entry = acc.get(pub)
+            if entry is None:
+                entry = {
+                    "client": client,
+                    "down_bytes": 0,
+                    "up_bytes": 0,
+                    "max_down_bps": 0.0,
+                    "max_up_bps": 0.0,
+                    "active_down_sec": 0,
+                    "active_up_sec": 0,
+                    "last_raw_rx": curr_rx,
+                    "last_raw_tx": curr_tx,
+                    "elapsed": 0,
+                }
+                acc[pub] = entry
+
+            entry["client"] = client
+            entry["down_bytes"] += d_dn
+            entry["up_bytes"] += d_up
+            if inst_dn > entry["max_down_bps"]:
+                entry["max_down_bps"] = inst_dn
+            if inst_up > entry["max_up_bps"]:
+                entry["max_up_bps"] = inst_up
+            if d_dn > 0:
+                entry["active_down_sec"] += dt_sec
+            if d_up > 0:
+                entry["active_up_sec"] += dt_sec
+            entry["last_raw_rx"] = curr_rx
+            entry["last_raw_tx"] = curr_tx
+            entry["elapsed"] += dt_sec
+
+            cl = clients_live.setdefault(
+                client,
+                {
+                    "cur_down_bps": 0.0,
+                    "cur_up_bps": 0.0,
+                    "max_down_bps": 0.0,
+                    "max_up_bps": 0.0,
+                    "active_down_sec": 0,
+                    "active_up_sec": 0,
+                },
+            )
+            cl["cur_down_bps"] += inst_dn
+            cl["cur_up_bps"] += inst_up
+            cl["max_down_bps"] = max(cl["max_down_bps"], entry["max_down_bps"])
+            cl["max_up_bps"] = max(cl["max_up_bps"], entry["max_up_bps"])
+            cl["active_down_sec"] += entry["active_down_sec"]
+            cl["active_up_sec"] += entry["active_up_sec"]
+
+        prev_transfer = transfer
+        last_clients_live = clients_live
+        write_live_state(db_path, now_int, clients_live, _export_peers_acc(), flush_seq)
+        return now_int
+
+    try:
+        write_live_state(db_path, boot_ts, {}, {}, flush_seq)
+        while not stop_event.is_set():
+            now = time.time()
+            wait_sec = min(10.0, max(0.5, next_flush_ts - now))
+            wake_event.wait(timeout=wait_sec)
+            wake_event.clear()
+
+            try:
+                now_int = sample_tick()
+            except Exception as exc:
+                sys.stderr.write(f"[piawg-stat] sample warning: {exc}\n")
+                now_int = int(time.time())
+
+            if stop_event.is_set():
+                try:
+                    flush_accumulator(db_path, acc, now_int, prune=False, sample_ts=acc_bucket_ts)
+                except Exception:
+                    pass
+                break
+
+            if flush_requested or time.time() >= next_flush_ts:
+                was_Boundary = time.time() >= next_flush_ts
+                flush_requested = False
+                do_prune = (now_int - last_prune) >= 3600
+                try:
+                    flush_accumulator(db_path, acc, now_int, prune=do_prune, sample_ts=acc_bucket_ts)
+                    acc.clear()
+                    base_flush_ts = now_int
+                    flush_seq += 1
+                    if do_prune:
+                        last_prune = now_int
+                except Exception as exc:
+                    sys.stderr.write(f"[piawg-stat] flush warning: {exc}\n")
+                cur_now = int(time.time())
+                acc_bucket_ts = (cur_now // 300) * 300
+                if was_Boundary or cur_now >= next_flush_ts:
+                    next_flush_ts = acc_bucket_ts + 300
+                write_live_state(db_path, cur_now, last_clients_live, _export_peers_acc(), flush_seq)
+    finally:
+        try:
+            if os.path.lexists(pid_file):
+                os.unlink(pid_file)
+        except OSError:
+            pass
+
+
+def backup_db(src_db: str, dst_db: str):
+    """Create a consistent SQLite backup snapshot using sqlite3.Connection.backup()."""
+    if not os.path.isfile(src_db):
+        return
+    src = sqlite3.connect(src_db, timeout=5.0)
+    try:
+        dst = sqlite3.connect(dst_db)
+        try:
+            src.backup(dst)
+        finally:
+            dst.close()
+    finally:
+        src.close()
+    try:
+        os.chmod(dst_db, 0o600)
+    except OSError:
+        pass
+
+
+def restore_db(src_db: str, dst_db: str, conf_path: str = None, awg_bin: str = None, iface: str = None):
+    """Atomically restore staged traffic.db into live WAL DB via SQLite online backup API."""
+    if not os.path.isfile(src_db):
+        return
+    stop_daemon(dst_db)
+    dst = open_db_rw(dst_db)
+    try:
+        src = sqlite3.connect(f"file:{src_db}?mode=ro", uri=True, timeout=5.0)
+        try:
+            src.backup(dst)
+        finally:
+            src.close()
+        migrate_db(dst)
+        if awg_bin and iface and os.environ.get("PIAWG_SKIP_SYNC", "0") != "1":
+            iface_up = False
+            proc = None
+            try:
+                proc = subprocess.run(
+                    [awg_bin, "show", iface, "transfer"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    timeout=5,
+                    check=False,
+                )
+                iface_up = proc.returncode == 0
+            except (OSError, subprocess.SubprocessError):
+                iface_up = False
+            if iface_up and proc is not None:
+                transfer = {}
+                for line in proc.stdout.splitlines():
+                    parts = line.strip().split("\t")
+                    if len(parts) < 3:
+                        parts = line.strip().split()
+                    if len(parts) >= 3:
+                        try:
+                            transfer[parts[0]] = (int(parts[1]), int(parts[2]))
+                        except ValueError:
+                            continue
+                now_ts = int(time.time())
+                cur = dst.cursor()
+                pubs = [r[0] for r in cur.execute("SELECT pubkey FROM peer_state")]
+                for pub in pubs:
+                    curr_rx, curr_tx = transfer.get(pub, (0, 0))
+                    cur.execute(
+                        "UPDATE peer_state SET last_raw_rx = ?, last_raw_tx = ?, last_ts = ? WHERE pubkey = ?",
+                        (curr_rx, curr_tx, now_ts, pub),
+                    )
+                dst.commit()
+        try:
+            dst.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+        except sqlite3.Error:
+            pass
+    finally:
+        dst.close()
+    try:
+        os.chmod(dst_db, 0o600)
+    except OSError:
+        pass
+
+
+def clear_db(dst_db: str):
+    """Stop collector daemon and cleanly clear/remove live traffic.db when restoring a pre-v1.7 backup."""
+    stop_daemon(dst_db)
+    if os.path.isfile(dst_db):
+        try:
+            conn = open_db_rw(dst_db)
+            try:
+                conn.execute("DELETE FROM peer_state;")
+                for tbl in SAMPLE_TABLES:
+                    conn.execute(f"DELETE FROM {tbl};")
+                conn.commit()
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            finally:
+                conn.close()
+        except sqlite3.Error:
+            pass
+    for suffix in ("", "-wal", "-shm"):
+        p = f"{dst_db}{suffix}"
+        try:
+            if os.path.lexists(p):
+                os.unlink(p)
+        except OSError:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# Read-only query helpers with in-memory live delta merging
+# ---------------------------------------------------------------------------
+
+def load_peer_states_ro(conn):
+    states = {}
+    if conn is None:
+        return states
+    try:
+        for row in conn.execute(
+            "SELECT pubkey, client, last_raw_rx, last_raw_tx, last_ts, all_time_down_bytes, all_time_up_bytes FROM peer_state"
+        ):
+            states[row[0]] = {
+                "client": row[1],
+                "last_raw_rx": row[2],
+                "last_raw_tx": row[3],
+                "last_ts": row[4],
+                "all_time_down": row[5],
+                "all_time_up": row[6],
+            }
+    except sqlite3.Error:
+        pass
+    return states
+
+
+def compute_live_deltas(peers, transfer, peer_states, now_ts: int, live_state=None):
+    """Compute unflushed (delta_down, delta_up, elapsed) per client in memory."""
+    pub_to_client = {p["pubkey"]: p["name"] for p in peers if p["pubkey"]}
+    deltas = {}  # client -> {"down": int, "up": int, "elapsed": int}
+
+    peers_acc = {}
+    if live_state and (now_ts - int(live_state.get("ts", 0))) <= 30:
+        peers_acc = live_state.get("peers_acc") or {}
+
+    seen_pubs = set(transfer.keys()) | set(peers_acc.keys())
+    for pub in seen_pubs:
+        st = peer_states.get(pub)
+        pa = peers_acc.get(pub)
+        client = pub_to_client.get(pub)
+        if not client:
+            if pa and pa.get("client"):
+                client = pa["client"]
+            elif st:
+                client = st["client"]
+            else:
+                continue
+
+        use_pa = False
+        if pa is not None:
+            base_ts = int(pa.get("base_ts", 0))
+            if st is None or st["last_ts"] <= base_ts:
+                use_pa = True
+
+        if use_pa:
+            acc_dn = max(0, int(pa.get("down_bytes", 0)))
+            acc_up = max(0, int(pa.get("up_bytes", 0)))
+            pa_rx = int(pa.get("last_raw_rx", 0))
+            pa_tx = int(pa.get("last_raw_tx", 0))
+            if pub in transfer:
+                curr_rx, curr_tx = transfer[pub]
+                extra_dn, extra_up = compute_delta(curr_rx, curr_tx, pa_rx, pa_tx)
+            else:
+                extra_dn, extra_up = 0, 0
+            d_down = acc_dn + extra_dn
+            d_up = acc_up + extra_up
+            base_elapsed = (now_ts - st["last_ts"]) if (st and st["last_ts"] > 0) else 300
+            elapsed = max(1, int(pa.get("elapsed", 0)) or base_elapsed)
+        elif pub in transfer:
+            curr_rx, curr_tx = transfer[pub]
+            if st is None:
+                d_down = max(0, curr_tx)
+                d_up = max(0, curr_rx)
+                elapsed = 300
+            else:
+                d_down, d_up = compute_delta(curr_rx, curr_tx, st["last_raw_rx"], st["last_raw_tx"])
+                elapsed = max(1, now_ts - st["last_ts"]) if st["last_ts"] > 0 else 300
+        else:
+            continue
+
+        entry = deltas.setdefault(client, {"down": 0, "up": 0, "elapsed": elapsed})
+        entry["down"] += d_down
+        entry["up"] += d_up
+        entry["elapsed"] = max(entry["elapsed"], elapsed)
+    return deltas
+
+
+def query_window_sums_by_client(conn, table: str, since_ts: int):
+    """Return dict: client -> (down_bytes, up_bytes) for ts >= since_ts."""
+    out = {}
+    if conn is None:
+        return out
+    try:
+        for client, d_b, u_b in conn.execute(
+            f"SELECT client, COALESCE(SUM(down_bytes), 0), COALESCE(SUM(up_bytes), 0) "
+            f"FROM {table} WHERE ts >= ? GROUP BY client",
+            (since_ts,),
+        ):
+            out[client] = (int(d_b), int(u_b))
+    except sqlite3.Error:
+        pass
+    return out
+
+
+def query_all_time_by_client(peer_states):
+    out = {}
+    for st in peer_states.values():
+        c = st["client"]
+        d, u = out.get(c, (0, 0))
+        out[c] = (d + st["all_time_down"], u + st["all_time_up"])
+    return out
+
+
+def query_client_samples(conn, table: str, client: str, since_ts: int):
+    """Return list of (ts, down_bytes, up_bytes, duration_sec, max_down_bps, max_up_bps, active_down_sec, active_up_sec)."""
+    if conn is None:
+        return []
+    try:
+        cols = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+        if {"max_down_bps", "max_up_bps", "active_down_sec", "active_up_sec"}.issubset(cols):
+            return [
+                (
+                    int(r[0]),
+                    int(r[1]),
+                    int(r[2]),
+                    int(r[3]),
+                    float(r[4] or 0.0),
+                    float(r[5] or 0.0),
+                    int(r[6] or 0),
+                    int(r[7] or 0),
+                )
+                for r in conn.execute(
+                    f"SELECT ts, down_bytes, up_bytes, duration_sec, max_down_bps, max_up_bps, active_down_sec, active_up_sec "
+                    f"FROM {table} WHERE client = ? AND ts >= ? ORDER BY ts ASC",
+                    (client, since_ts),
+                )
+            ]
+        return [
+            (int(r[0]), int(r[1]), int(r[2]), int(r[3]), 0.0, 0.0, 0, 0)
+            for r in conn.execute(
+                f"SELECT ts, down_bytes, up_bytes, duration_sec FROM {table} "
+                f"WHERE client = ? AND ts >= ? ORDER BY ts ASC",
+                (client, since_ts),
+            )
+        ]
+    except sqlite3.Error:
+        return []
+
+
+def query_all_samples(conn, table: str, since_ts: int, max_bucket_sec: int):
+    """Aggregate samples across ALL clients per timestamp bucket for `piawg -stat all`.
+
+    - down_bytes / up_bytes: SUM across clients in each bucket
+    - max_down_bps / max_up_bps: SUM of client peaks in each bucket
+    - active_down_sec / active_up_sec: MAX across clients in each bucket (capped at bucket wall-clock duration)
+    """
+    if conn is None:
+        return []
+    try:
+        cols = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+        if {"max_down_bps", "max_up_bps", "active_down_sec", "active_up_sec"}.issubset(cols):
+            sql = f"""
+                SELECT
+                    ts,
+                    COALESCE(SUM(down_bytes), 0),
+                    COALESCE(SUM(up_bytes), 0),
+                    COALESCE(MAX(duration_sec), 0),
+                    COALESCE(SUM(CASE
+                        WHEN max_down_bps > 0 THEN max_down_bps
+                        WHEN down_bytes > 0 THEN (down_bytes * 8.0) / MAX(1, duration_sec)
+                        ELSE 0.0 END), 0.0),
+                    COALESCE(SUM(CASE
+                        WHEN max_up_bps > 0 THEN max_up_bps
+                        WHEN up_bytes > 0 THEN (up_bytes * 8.0) / MAX(1, duration_sec)
+                        ELSE 0.0 END), 0.0),
+                    MIN(?, COALESCE(MAX(CASE
+                        WHEN active_down_sec > 0 THEN active_down_sec
+                        WHEN down_bytes > 0 THEN duration_sec
+                        ELSE 0 END), 0)),
+                    MIN(?, COALESCE(MAX(CASE
+                        WHEN active_up_sec > 0 THEN active_up_sec
+                        WHEN up_bytes > 0 THEN duration_sec
+                        ELSE 0 END), 0))
+                FROM {table}
+                WHERE ts >= ?
+                GROUP BY ts
+                ORDER BY ts ASC
+            """
+            params = (max_bucket_sec, max_bucket_sec, since_ts)
+        else:
+            sql = f"""
+                SELECT
+                    ts,
+                    COALESCE(SUM(down_bytes), 0),
+                    COALESCE(SUM(up_bytes), 0),
+                    COALESCE(MAX(duration_sec), 0),
+                    COALESCE(SUM(CASE WHEN down_bytes > 0 THEN (down_bytes * 8.0) / MAX(1, duration_sec) ELSE 0.0 END), 0.0),
+                    COALESCE(SUM(CASE WHEN up_bytes > 0 THEN (up_bytes * 8.0) / MAX(1, duration_sec) ELSE 0.0 END), 0.0),
+                    MIN(?, COALESCE(MAX(CASE WHEN down_bytes > 0 THEN duration_sec ELSE 0 END), 0)),
+                    MIN(?, COALESCE(MAX(CASE WHEN up_bytes > 0 THEN duration_sec ELSE 0 END), 0))
+                FROM {table}
+                WHERE ts >= ?
+                GROUP BY ts
+                ORDER BY ts ASC
+            """
+            params = (max_bucket_sec, max_bucket_sec, since_ts)
+        return [
+            (
+                int(r[0]),
+                int(r[1]),
+                int(r[2]),
+                int(r[3]),
+                float(r[4] or 0.0),
+                float(r[5] or 0.0),
+                int(r[6] or 0),
+                int(r[7] or 0),
+            )
+            for r in conn.execute(sql, params)
+        ]
+    except sqlite3.Error:
+        return []
+
+
+# ---------------------------------------------------------------------------
+# View 1: All-clients rolling summary (split Down / Up, 76 cols max)
+# ---------------------------------------------------------------------------
+
+def render_summary(db_path: str, conf_path: str, awg_bin: str, iface: str, now_ts: int = None):
+    if now_ts is None:
+        now_ts = int(time.time())
+    pal = Palette(use_color())
+    peers = parse_peers(conf_path)
+    transfer = read_awg_transfer(awg_bin, iface)
+
+    conn = open_db_ro(db_path)
+    try:
+        peer_states = load_peer_states_ro(conn)
+        live_state = read_live_state(db_path)
+        live_deltas = compute_live_deltas(peers, transfer, peer_states, now_ts, live_state=live_state)
+
+        s_24h = query_window_sums_by_client(conn, "samples_5m", now_ts - 86400)
+        s_7d = query_window_sums_by_client(conn, "samples_30m", now_ts - 7 * 86400)
+        s_30d = query_window_sums_by_client(conn, "samples_2h", now_ts - 30 * 86400)
+        s_1y = query_window_sums_by_client(conn, "samples_1d", now_ts - 365 * 86400)
+        s_all = query_all_time_by_client(peer_states)
+    finally:
+        if conn is not None:
+            conn.close()
+
+    ts_str = datetime.datetime.fromtimestamp(now_ts).strftime("%Y-%m-%d %H:%M:%S")
+    print(pal.wrap(pal.TITLE, f"::: PiAWG Traffic Summary  Updated: {ts_str}"))
+    print()
+
+    if not peers:
+        print("::: There are no clients to display.")
+        return
+
+    name_w = max(10, max(len(p["name"]) for p in peers))
+    sep_w = name_w + 66
+
+    header = (
+        f"{'Client':<{name_w + 6}s}"
+        f"{'24 Hours':>12s}"
+        f"{'7 Days':>12s}"
+        f"{'30 Days':>12s}"
+        f"{'1 Year':>12s}"
+        f"{'All-Time':>12s}"
+    )
+    print(pal.wrap(pal.HEAD, header))
+    print(pal.wrap(pal.DIM, "─" * sep_w))
+
+    tot_down = [0, 0, 0, 0, 0]
+    tot_up = [0, 0, 0, 0, 0]
+    rows = []
+    for p in peers:
+        name = p["name"]
+        ld = live_deltas.get(name, {"down": 0, "up": 0})
+        ld_dn, ld_up = ld["down"], ld["up"]
+
+        d_24h, u_24h = s_24h.get(name, (0, 0))
+        d_7d, u_7d = s_7d.get(name, (0, 0))
+        d_30d, u_30d = s_30d.get(name, (0, 0))
+        d_1y, u_1y = s_1y.get(name, (0, 0))
+        d_all_b, u_all_b = s_all.get(name, (0, 0))
+
+        d_24h += ld_dn
+        d_7d += ld_dn
+        d_30d += ld_dn
+        d_1y += ld_dn
+        d_all = max(d_all_b + ld_dn, d_1y, d_30d, d_7d, d_24h)
+
+        u_24h += ld_up
+        u_7d += ld_up
+        u_30d += ld_up
+        u_1y += ld_up
+        u_all = max(u_all_b + ld_up, u_1y, u_30d, u_7d, u_24h)
+
+        d_vals = [d_24h, d_7d, d_30d, d_1y, d_all]
+        u_vals = [u_24h, u_7d, u_30d, u_1y, u_all]
+        for i in range(5):
+            tot_down[i] += d_vals[i]
+            tot_up[i] += u_vals[i]
+        rows.append((name, p["status"], d_vals, u_vals))
+
+    for name, status, d_vals, u_vals in rows:
+        is_disabled = status == "disabled"
+        disp_name = f"{name:<{name_w}s}"
+        name_col = pal.wrap(pal.DIM, disp_name) if is_disabled else disp_name
+        down_lbl = pal.wrap(pal.DIM if is_disabled else pal.DOWN_BOLD, f"{'Down':>6s}")
+        up_lbl = pal.wrap(pal.DIM if is_disabled else pal.UP_BOLD, f"{'Up':>6s}")
+
+        down_cells = "".join(
+            pal.wrap(pal.DIM if (is_disabled or v <= 0) else pal.DOWN, fmt_bytes(v).rjust(12))
+            for v in d_vals
+        )
+        up_cells = "".join(
+            pal.wrap(pal.DIM if (is_disabled or v <= 0) else pal.UP, fmt_bytes(v).rjust(12))
+            for v in u_vals
+        )
+        print(name_col + down_lbl + down_cells)
+        print((" " * name_w) + up_lbl + up_cells)
+
+    print(pal.wrap(pal.DIM, "─" * sep_w))
+    tot_down_line = (
+        pal.wrap(pal.HEAD, f"{'TOTAL':<{name_w}s}")
+        + pal.wrap(pal.DOWN_BOLD, f"{'Down':>6s}")
+        + "".join(pal.wrap(pal.DOWN_BOLD, fmt_bytes(v).rjust(12)) for v in tot_down)
+    )
+    tot_up_line = (
+        (" " * name_w)
+        + pal.wrap(pal.UP_BOLD, f"{'Up':>6s}")
+        + "".join(pal.wrap(pal.UP_BOLD, fmt_bytes(v).rjust(12)) for v in tot_up)
+    )
+    print(tot_down_line)
+    print(tot_up_line)
+    print()
+    print(pal.wrap(pal.DIM, f"Tip: Run 'piawg -stat <client>' or 'piawg -stat {iface}' for Daily/Weekly/Monthly/Yearly graphs."))
+    print(pal.wrap(pal.DIM, "     Run 'piawg -stat -live' for real-time bandwidth monitor (every 1 second)."))
+
+
+# ---------------------------------------------------------------------------
+# View 2: Per-client 4 uniform 56-col mirrored graphs (76 cols max)
+# ---------------------------------------------------------------------------
+
+def _aggregate_speed_stats(
+    rows,
+    total_down: int,
+    total_up: int,
+    live_down: int,
+    live_up: int,
+    live_elapsed: int,
+    daemon_client_state,
+    cur_down_bps: float,
+    cur_up_bps: float,
+):
+    """Compute (max_down_bps, avg_down_bps, max_up_bps, avg_up_bps) with legacy fallback."""
+    max_dn = 0.0
+    max_up = 0.0
+    act_dn = 0
+    act_up = 0
+
+    for _ts, d_b, u_b, dur, r_max_dn, r_max_up, r_act_dn, r_act_up in rows:
+        dur_eff = max(1, dur)
+        if d_b > 0:
+            eff_a_dn = r_act_dn if r_act_dn > 0 else dur_eff
+            eff_m_dn = r_max_dn if r_max_dn > 0 else (d_b * 8.0 / dur_eff)
+            act_dn += eff_a_dn
+            if eff_m_dn > max_dn:
+                max_dn = eff_m_dn
+        if u_b > 0:
+            eff_a_up = r_act_up if r_act_up > 0 else dur_eff
+            eff_m_up = r_max_up if r_max_up > 0 else (u_b * 8.0 / dur_eff)
+            act_up += eff_a_up
+            if eff_m_up > max_up:
+                max_up = eff_m_up
+
+    # Merge unflushed in-memory daemon telemetry (if fresh) or live delta fallback
+    if daemon_client_state is not None:
+        if live_down > 0:
+            act_dn += max(1, int(daemon_client_state.get("active_down_sec", 0)) or max(1, live_elapsed))
+            max_dn = max(max_dn, float(daemon_client_state.get("max_down_bps", 0.0)))
+        if live_up > 0:
+            act_up += max(1, int(daemon_client_state.get("active_up_sec", 0)) or max(1, live_elapsed))
+            max_up = max(max_up, float(daemon_client_state.get("max_up_bps", 0.0)))
+    else:
+        el = max(1, live_elapsed)
+        if live_down > 0:
+            act_dn += el
+            max_dn = max(max_dn, (live_down * 8.0) / el)
+        if live_up > 0:
+            act_up += el
+            max_up = max(max_up, (live_up * 8.0) / el)
+
+    avg_dn = (total_down * 8.0 / act_dn) if (total_down > 0 and act_dn > 0) else 0.0
+    avg_up = (total_up * 8.0 / act_up) if (total_up > 0 and act_up > 0) else 0.0
+    max_dn = max(max_dn, avg_dn, cur_down_bps)
+    max_up = max(max_up, avg_up, cur_up_bps)
+    return max_dn, avg_dn, max_up, avg_up
+
+
+def bucket_series(
+    samples,
+    start_ts: int,
+    bar_sec: int,
+    num_bars: int,
+    left_tail: int,
+    live_down: int,
+    live_up: int,
+    live_elapsed: int,
+    daemon_client_state,
+    cur_down_bps: float,
+    cur_up_bps: float,
+    now_ts: int,
+    bucket_mode: str = "linear",
+    anchor_date: datetime.date = None,
+):
+    """Aggregate samples into `num_bars` right-anchored volume bars.
+
+    All `num_bars` bars are plotted (left_tail = previous period tail, right = current period).
+    Footer stats (Max, Average, Total) are scoped strictly to `idx >= left_tail` (right of red line).
+    """
+    down_bytes = [0] * num_bars
+    up_bytes = [0] * num_bars
+    end_ts = start_ts + num_bars * bar_sec
+    period_rows = []
+
+    if bucket_mode == "halfday_local":
+        local_end = datetime.datetime.fromtimestamp(now_ts)
+        end_hd = local_end.date().toordinal() * 2 + (1 if local_end.hour >= 12 else 0)
+        start_hd = end_hd - (num_bars - 1)
+    elif bucket_mode == "week_local":
+        if anchor_date is None:
+            local_end = datetime.datetime.fromtimestamp(now_ts)
+            anchor_date = (local_end - datetime.timedelta(days=local_end.weekday())).date()
+        col0_mon = anchor_date - datetime.timedelta(weeks=num_bars - 1)
+
+    for row in samples:
+        ts, d_b, u_b = row[0], row[1], row[2]
+        if bucket_mode == "halfday_local":
+            dt = datetime.datetime.fromtimestamp(ts)
+            idx = (dt.date().toordinal() * 2 + (1 if dt.hour >= 12 else 0)) - start_hd
+        elif bucket_mode == "week_local":
+            dt = datetime.datetime.fromtimestamp(ts)
+            idx = (dt.date() - col0_mon).days // 7
+        else:
+            if ts < start_ts:
+                continue
+            if ts >= end_ts and ts > now_ts:
+                continue
+            idx = (ts - start_ts) // bar_sec
+            if idx >= num_bars and ts <= now_ts:
+                idx = num_bars - 1
+        if 0 <= idx < num_bars:
+            down_bytes[idx] += d_b
+            up_bytes[idx] += u_b
+            if idx >= left_tail:
+                period_rows.append(row)
+
+    # Merge unflushed live delta into the rightmost current bar (num_bars - 1)
+    if live_down > 0 or live_up > 0:
+        if bucket_mode in ("halfday_local", "week_local"):
+            idx = num_bars - 1
+        else:
+            idx = (now_ts - start_ts) // bar_sec
+            if idx >= num_bars or idx < left_tail:
+                idx = num_bars - 1
+        if 0 <= idx < num_bars:
+            down_bytes[idx] += live_down
+            up_bytes[idx] += live_up
+
+    total_down = sum(down_bytes[left_tail:])
+    total_up = sum(up_bytes[left_tail:])
+    max_dn, avg_dn, max_up, avg_up = _aggregate_speed_stats(
+        period_rows,
+        total_down,
+        total_up,
+        live_down,
+        live_up,
+        live_elapsed,
+        daemon_client_state,
+        cur_down_bps,
+        cur_up_bps,
+    )
+    return down_bytes, up_bytes, total_down, total_up, max_dn, avg_dn, max_up, avg_up
+
+
+def render_single_graph(
+    pal: Palette,
+    title: str,
+    down_bars,
+    up_bars,
+    total_down: int,
+    total_up: int,
+    max_down_bps: float,
+    avg_down_bps: float,
+    cur_down_bps: float,
+    max_up_bps: float,
+    avg_up_bps: float,
+    cur_up_bps: float,
+    major_ticks,
+    left_tail: int,
+    unit_hint: str,
+    label_rows,
+):
+    """Render one 68-col right-anchored mirrored volume graph (76 chars total) + non-disruptive red overlay."""
+    print(pal.wrap(pal.TITLE, f"::: {title}"))
+
+    peak_down_vol = float(max(down_bars)) if down_bars else 0.0
+    peak_up_vol = float(max(up_bars)) if up_bars else 0.0
+    y_down_max, dn_step, _dn_mult, dn_suffix = choose_volume_axis(peak_down_vol, 4)
+    y_up_max, up_step, _up_mult, up_suffix = choose_volume_axis(peak_up_vol, 3)
+    red_col = left_tail
+
+    # Top 4 rows: Download volume (Green), 8-level Unicode blocks
+    for r in range(4):
+        row_mult = 4 - r
+        band_hi = y_down_max * row_mult / 4.0
+        band_lo = y_down_max * (row_mult - 1) / 4.0
+        band_span = band_hi - band_lo
+        lbl = f"{fmt_uniform_tick(dn_step, row_mult, dn_suffix):>6s}"
+        prefix = pal.wrap(pal.DOWN_AXIS, lbl) + " " + pal.wrap(pal.DIM, "│")
+
+        cells = []
+        for c in range(PLOT_WIDTH):
+            val = float(down_bars[c])
+            frac = 0.0 if band_span <= 0 else max(0.0, min(1.0, (val - band_lo) / band_span))
+            if frac <= 0.0:
+                ch = " "
+            else:
+                idx = int(round(frac * 8))
+                if idx == 0 and frac >= 0.03:
+                    idx = 1
+                ch = DOWN_BLOCKS[min(8, idx)]
+            if c == red_col and ch == " ":
+                cells.append(pal.wrap(pal.RED, "│"))
+            else:
+                cells.append(pal.wrap(pal.DOWN, ch) if ch != " " else " ")
+        print(prefix + "".join(cells))
+
+    # Center baseline (0B): overlay red on red_col without adding extra columns or extra '┼'
+    axis_prefix = pal.wrap(pal.DIM, f"{'0B':>6s} ├")
+    tick_set = set(major_ticks)
+    axis_cells = []
+    for c in range(PLOT_WIDTH):
+        is_tick = c in tick_set
+        if c == red_col:
+            axis_cells.append(pal.wrap(pal.RED, "┼" if is_tick else "│"))
+        else:
+            axis_cells.append(pal.wrap(pal.DIM, "┼" if is_tick else "─"))
+    print(axis_prefix + "".join(axis_cells))
+
+    # Bottom 3 rows: Upload volume (Blue/Cyan), top-aligned downward blocks
+    for r in range(3):
+        row_mult = r + 1
+        band_lo = y_up_max * r / 3.0
+        band_hi = y_up_max * row_mult / 3.0
+        band_span = band_hi - band_lo
+        lbl = f"{fmt_uniform_tick(up_step, row_mult, up_suffix):>6s}"
+        prefix = pal.wrap(pal.UP_AXIS, lbl) + " " + pal.wrap(pal.DIM, "│")
+
+        cells = []
+        for c in range(PLOT_WIDTH):
+            val = float(up_bars[c])
+            frac = 0.0 if band_span <= 0 else max(0.0, min(1.0, (val - band_lo) / band_span))
+            if frac >= 0.72:
+                ch = "█"
+            elif frac >= 0.32:
+                ch = "▀"
+            elif frac >= 0.10:
+                ch = "▔"
+            else:
+                ch = " "
+            if c == red_col and ch == " ":
+                cells.append(pal.wrap(pal.RED, "│"))
+            else:
+                cells.append(pal.wrap(pal.UP, ch) if ch != " " else " ")
+        print(prefix + "".join(cells))
+
+    # X-axis labels (1 or 2 rows, uniform dim/gray, aligned directly under cols 0..67)
+    for row_idx, row_chars in enumerate(label_rows):
+        left = f"{unit_hint:>6s}  " if row_idx == 0 else "        "
+        text = left + "".join(row_chars).rstrip()
+        print(pal.wrap(pal.DIM, text))
+
+    # Summary footer aligned to Y-axis column 7 ('│')
+    d_max_s, u_max_s = fmt_rate(max_down_bps), fmt_rate(max_up_bps)
+    d_avg_s, u_avg_s = fmt_rate(avg_down_bps), fmt_rate(avg_up_bps)
+    d_tot_s, u_tot_s = fmt_bytes(total_down), fmt_bytes(total_up)
+    w_tot = max(10, len(d_tot_s), len(u_tot_s))
+
+    down_footer = (
+        pal.wrap(pal.DOWN_BOLD, "  Down") + " " + pal.wrap(pal.DIM, "│")
+        + f" Max: {pal.wrap(pal.DOWN, d_max_s.rjust(10))}"
+        + f"  Average: {pal.wrap(pal.DOWN, d_avg_s.rjust(10))}"
+        + f"  Total: {pal.wrap(pal.DOWN, d_tot_s.rjust(w_tot))}"
+    )
+    up_footer = (
+        pal.wrap(pal.UP_BOLD, "    Up") + " " + pal.wrap(pal.DIM, "│")
+        + f" Max: {pal.wrap(pal.UP, u_max_s.rjust(10))}"
+        + f"  Average: {pal.wrap(pal.UP, u_avg_s.rjust(10))}"
+        + f"  Total: {pal.wrap(pal.UP, u_tot_s.rjust(w_tot))}"
+    )
+    print(down_footer)
+    print(up_footer)
+
+
+YEARLY_WEEK_ANCHOR = datetime.date(2025, 12, 22)  # Monday of 2025-W52
+
+
+def floor_local_ts(local_now: datetime.datetime, unit: str) -> int:
+    """Return local epoch timestamp of the current bucket start for unit in ('30m', '3h', '12h', '1w')."""
+    if unit == "30m":
+        dt = local_now.replace(minute=(local_now.minute // 30) * 30, second=0, microsecond=0)
+    elif unit == "3h":
+        dt = local_now.replace(hour=(local_now.hour // 3) * 3, minute=0, second=0, microsecond=0)
+    elif unit == "12h":
+        dt = local_now.replace(hour=(local_now.hour // 12) * 12, minute=0, second=0, microsecond=0)
+    elif unit == "1w":
+        dt = (local_now - datetime.timedelta(days=local_now.weekday())).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+    else:
+        raise ValueError(f"Unknown bucket unit: {unit}")
+    return int(dt.timestamp())
+
+
+def build_daily_axes(start_ts: int, bar_sec: int):
+    """Uniform 4-column intervals (2 hours) aligned to exact even local hour bucket starts (col >= 0)."""
+    anchor = None
+    for c in range(PLOT_WIDTH - 1, -1, -1):
+        dt = datetime.datetime.fromtimestamp(start_ts + c * bar_sec)
+        if dt.minute == 0 and (dt.hour % 2) == 0:
+            anchor = c
+            break
+    if anchor is None:
+        anchor = PLOT_WIDTH - 1
+
+    major_ticks = list(range(anchor % 4, PLOT_WIDTH, 4))
+    row0 = [" "] * PLOT_WIDTH
+    row1 = [" "] * PLOT_WIDTH
+    for c in major_ticks:
+        dt = datetime.datetime.fromtimestamp(start_ts + c * bar_sec)
+        hh = f"{dt.hour:02d}"
+        row0[c] = hh[0]
+        row1[c] = hh[1]
+    return major_ticks, [row0, row1]
+
+
+def build_weekly_axes(start_ts: int, bar_sec: int):
+    """Uniform 8-column intervals (1 day) aligned to local 00:00 bucket starts (col >= 0), ISO weekday under each tick."""
+    anchor = None
+    for c in range(PLOT_WIDTH - 1, -1, -1):
+        dt = datetime.datetime.fromtimestamp(start_ts + c * bar_sec)
+        if dt.hour == 0 and dt.minute == 0:
+            anchor = c
+            break
+    if anchor is None:
+        for c in range(PLOT_WIDTH - 1, -1, -1):
+            dt_adj = datetime.datetime.fromtimestamp(start_ts + c * bar_sec + 3600)
+            if dt_adj.hour <= 2:
+                anchor = c
+                break
+    if anchor is None:
+        anchor = PLOT_WIDTH - 1
+
+    major_ticks = list(range(anchor % 8, PLOT_WIDTH, 8))
+    row0 = [" "] * PLOT_WIDTH
+    for c in major_ticks:
+        dt = datetime.datetime.fromtimestamp(start_ts + c * bar_sec + 3600)
+        row0[c] = str(dt.isoweekday())
+    return major_ticks, [row0]
+
+
+def build_monthly_axes(start_ts: int, bar_sec: int):
+    """Uniform 14-column intervals (1 week) aligned to local Monday 00:00 bucket starts (col >= 0), ISO week under each tick."""
+    anchor = None
+    for c in range(PLOT_WIDTH - 1, -1, -1):
+        dt = datetime.datetime.fromtimestamp(start_ts + c * bar_sec)
+        if dt.isoweekday() == 1 and dt.hour == 0 and dt.minute == 0:
+            anchor = c
+            break
+    if anchor is None:
+        for c in range(PLOT_WIDTH - 1, -1, -1):
+            dt_adj = datetime.datetime.fromtimestamp(start_ts + c * bar_sec + 3600)
+            if dt_adj.isoweekday() == 1 and dt_adj.hour <= 2:
+                anchor = c
+                break
+    if anchor is None:
+        anchor = PLOT_WIDTH - 1
+
+    major_ticks = list(range(anchor % 14, PLOT_WIDTH, 14))
+    row0 = [" "] * PLOT_WIDTH
+    row1 = [" "] * PLOT_WIDTH
+    for c in major_ticks:
+        dt = datetime.datetime.fromtimestamp(start_ts + c * bar_sec + 3600)
+        wk = f"{dt.isocalendar()[1]:02d}"
+        row0[c] = wk[0]
+        row1[c] = wk[1]
+    return major_ticks, [row0, row1]
+
+
+def build_yearly_axes(curr_week_monday: datetime.date):
+    """Uniform 4-column intervals (4 weeks) anchored to 2025-W52 (col >= 0), ISO week under each tick."""
+    major_ticks = []
+    row0 = [" "] * PLOT_WIDTH
+    row1 = [" "] * PLOT_WIDTH
+    for c in range(PLOT_WIDTH):
+        col_monday = curr_week_monday - datetime.timedelta(weeks=(PLOT_WIDTH - 1 - c))
+        week_index = (col_monday - YEARLY_WEEK_ANCHOR).days // 7
+        if week_index % 4 == 0:
+            major_ticks.append(c)
+            wk = f"{col_monday.isocalendar()[1]:02d}"
+            row0[c] = wk[0]
+            row1[c] = wk[1]
+    return major_ticks, [row0, row1]
+
+
+def render_client_graphs(db_path: str, conf_path: str, awg_bin: str, iface: str, client_name: str, now_ts: int = None, aggregate_all: bool = False):
+    if now_ts is None:
+        now_ts = int(time.time())
+    pal = Palette(use_color())
+    peers = parse_peers(conf_path)
+    peer_info = None if aggregate_all else next((p for p in peers if p["name"] == client_name), None)
+
+    conn = open_db_ro(db_path)
+    try:
+        peer_states = load_peer_states_ro(conn)
+        if not aggregate_all:
+            has_db_history = any(st["client"] == client_name for st in peer_states.values())
+            if peer_info is None and not has_db_history:
+                sys.stderr.write(f"::: Error: Client '{client_name}' not found.\n")
+                sys.stderr.write(f"::: Usage: piawg -stat <client|{iface}>\n")
+                return 1
+
+        # Check fresh 10-second daemon telemetry in tmpfs (/run)
+        live_state = read_live_state(db_path)
+        transfer = read_awg_transfer(awg_bin, iface)
+        live_deltas = compute_live_deltas(peers, transfer, peer_states, now_ts, live_state=live_state)
+        if aggregate_all:
+            ld = {
+                "down": sum(d["down"] for d in live_deltas.values()),
+                "up": sum(d["up"] for d in live_deltas.values()),
+                "elapsed": max((d["elapsed"] for d in live_deltas.values()), default=300),
+            }
+        else:
+            ld = live_deltas.get(client_name, {"down": 0, "up": 0, "elapsed": 300})
+
+        daemon_cs = None
+        if live_state and (now_ts - int(live_state.get("ts", 0))) <= 15:
+            clients_map = live_state.get("clients") or {}
+            if aggregate_all:
+                if clients_map:
+                    daemon_cs = {
+                        "cur_down_bps": sum(float(c.get("cur_down_bps", 0.0)) for c in clients_map.values()),
+                        "cur_up_bps": sum(float(c.get("cur_up_bps", 0.0)) for c in clients_map.values()),
+                        "max_down_bps": sum(float(c.get("max_down_bps", 0.0)) for c in clients_map.values()),
+                        "max_up_bps": sum(float(c.get("max_up_bps", 0.0)) for c in clients_map.values()),
+                        "active_down_sec": min(300, max((int(c.get("active_down_sec", 0)) for c in clients_map.values()), default=0)),
+                        "active_up_sec": min(300, max((int(c.get("active_up_sec", 0)) for c in clients_map.values()), default=0)),
+                    }
+            else:
+                daemon_cs = clients_map.get(client_name)
+
+        # Current speed: latest 10s daemon rate when fresh, else live delta fallback, else 0 bps
+        if daemon_cs is not None:
+            cur_down_bps = float(daemon_cs.get("cur_down_bps", 0.0))
+            cur_up_bps = float(daemon_cs.get("cur_up_bps", 0.0))
+        elif ld["down"] > 0 or ld["up"] > 0:
+            eff_el = max(1, ld["elapsed"])
+            cur_down_bps = (ld["down"] * 8.0) / eff_el
+            cur_up_bps = (ld["up"] * 8.0) / eff_el
+        else:
+            cur_down_bps = 0.0
+            cur_up_bps = 0.0
+
+        local_now = datetime.datetime.fromtimestamp(now_ts)
+
+        # Daily: 68 bars x 30m = 34h (left_tail=20 = 10h, right=48 = 24h), col 67 = floor_local(now, 30m)
+        daily_end_bucket = floor_local_ts(local_now, "30m")
+        daily_start = daily_end_bucket - (PLOT_WIDTH - 1) * 1800
+        s_5m = query_all_samples(conn, "samples_5m", daily_start, 300) if aggregate_all else query_client_samples(conn, "samples_5m", client_name, daily_start)
+        daily_data = bucket_series(
+            s_5m, daily_start, 1800, PLOT_WIDTH, 20,
+            ld["down"], ld["up"], ld["elapsed"], daemon_cs, cur_down_bps, cur_up_bps, now_ts,
+        )
+
+        # Weekly: 68 bars x 3h = 8.5d (left_tail=12 = 1.5d, right=56 = 7d), col 67 = floor_local(now, 3h)
+        weekly_end_bucket = floor_local_ts(local_now, "3h")
+        weekly_start = weekly_end_bucket - (PLOT_WIDTH - 1) * 10800
+        s_30m = query_all_samples(conn, "samples_30m", weekly_start, 1800) if aggregate_all else query_client_samples(conn, "samples_30m", client_name, weekly_start)
+        weekly_data = bucket_series(
+            s_30m, weekly_start, 10800, PLOT_WIDTH, 12,
+            ld["down"], ld["up"], ld["elapsed"], daemon_cs, cur_down_bps, cur_up_bps, now_ts,
+        )
+
+        # Monthly: 68 bars x 12h = 34d (left_tail=8 = 4d, right=60 = 30d), col 67 = floor_local(now, 12h)
+        monthly_end_bucket = floor_local_ts(local_now, "12h")
+        monthly_start = monthly_end_bucket - (PLOT_WIDTH - 1) * 43200
+        monthly_query_since = monthly_start - 7200
+        s_2h = query_all_samples(conn, "samples_2h", monthly_query_since, 7200) if aggregate_all else query_client_samples(conn, "samples_2h", client_name, monthly_query_since)
+        monthly_data = bucket_series(
+            s_2h, monthly_start, 43200, PLOT_WIDTH, 8,
+            ld["down"], ld["up"], ld["elapsed"], daemon_cs, cur_down_bps, cur_up_bps, now_ts,
+            bucket_mode="halfday_local",
+        )
+
+        # Yearly: 68 bars x 1w = 68w (left_tail=16 = 16w, right=52 = 52w / 1 year), col 67 = current ISO week
+        curr_week_monday = (local_now - datetime.timedelta(days=local_now.weekday())).date()
+        yearly_end_bucket = floor_local_ts(local_now, "1w")
+        yearly_start = yearly_end_bucket - (PLOT_WIDTH - 1) * 604800
+        yearly_query_since = yearly_start - 86400
+        s_1d = query_all_samples(conn, "samples_1d", yearly_query_since, 86400) if aggregate_all else query_client_samples(conn, "samples_1d", client_name, yearly_query_since)
+        yearly_data = bucket_series(
+            s_1d, yearly_start, 604800, PLOT_WIDTH, 16,
+            ld["down"], ld["up"], ld["elapsed"], daemon_cs, cur_down_bps, cur_up_bps, now_ts,
+            bucket_mode="week_local", anchor_date=curr_week_monday,
+        )
+    finally:
+        if conn is not None:
+            conn.close()
+
+    ts_str = local_now.strftime("%Y-%m-%d %H:%M:%S")
+    if aggregate_all:
+        hdr_line = f"::: Traffic History: {iface} (All Clients)  Updated: {ts_str}"
+        print(pal.wrap(pal.TITLE, hdr_line))
+    else:
+        ip_part = f" ({peer_info['ip']})" if (peer_info and peer_info.get("ip")) else ""
+        hdr_line = f"::: Traffic History: {client_name}{ip_part}  Updated: {ts_str}"
+        if peer_info and peer_info.get("status") == "disabled":
+            cand = f"::: Traffic History: {client_name}{ip_part} [disabled]  Updated: {ts_str}"
+            if len(cand) <= 76:
+                hdr_line = cand
+        print(pal.wrap(pal.TITLE, hdr_line))
+        if peer_info and peer_info.get("status") == "disabled" and "[disabled]" not in hdr_line:
+            print(pal.wrap(pal.DIM, "::: Status: disabled"))
+    print()
+
+    graphs = [
+        ('"Daily" Graph (30 minutes / bar)', daily_data, 20, build_daily_axes(daily_start, 1800), "Hour"),
+        ('"Weekly" Graph (3 hours / bar)', weekly_data, 12, build_weekly_axes(weekly_start, 10800), "Day"),
+        ('"Monthly" Graph (12 hours / bar)', monthly_data, 8, build_monthly_axes(monthly_start, 43200), "Week"),
+        ('"Yearly" Graph (1 week / bar)', yearly_data, 16, build_yearly_axes(curr_week_monday), "Week"),
+    ]
+
+    for idx, (title, gdata, left_tail, axes, unit_hint) in enumerate(graphs):
+        g_dn, g_up, tot_dn, tot_up, max_dn, avg_dn, max_up, avg_up = gdata
+        major_ticks, label_rows = axes
+        render_single_graph(
+            pal=pal,
+            title=title,
+            down_bars=g_dn,
+            up_bars=g_up,
+            total_down=tot_dn,
+            total_up=tot_up,
+            max_down_bps=max_dn,
+            avg_down_bps=avg_dn,
+            cur_down_bps=cur_down_bps,
+            max_up_bps=max_up,
+            avg_up_bps=avg_up,
+            cur_up_bps=cur_up_bps,
+            major_ticks=major_ticks,
+            left_tail=left_tail,
+            unit_hint=unit_hint,
+            label_rows=label_rows,
+        )
+        if idx < len(graphs) - 1:
+            print()
+
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# View 3: Real-time 1-second bandwidth monitor (76 cols max)
+# ---------------------------------------------------------------------------
+
+def render_live(
+    db_path: str,
+    conf_path: str,
+    awg_bin: str,
+    iface: str,
+    max_frames: int = 0,
+    interval: float = DEFAULT_LIVE_INTERVAL,
+):
+    interval = max(0.1, float(interval))
+    pal = Palette(use_color())
+    is_tty = sys.stdout.isatty()
+    stop_event = threading.Event()
+
+    def _handle_sig(_signum, _frame):
+        stop_event.set()
+
+    signal.signal(signal.SIGINT, _handle_sig)
+    signal.signal(signal.SIGTERM, _handle_sig)
+    if hasattr(signal, "SIGHUP"):
+        signal.signal(signal.SIGHUP, _handle_sig)
+
+    orig_attrs = None
+    stdin_fd = None
+    if termios is not None:
+        try:
+            if sys.stdin.isatty():
+                stdin_fd = sys.stdin.fileno()
+                orig_attrs = termios.tcgetattr(stdin_fd)
+                new_attrs = list(orig_attrs)
+                mask = termios.ECHO | termios.ICANON
+                if hasattr(termios, "ECHONL"):
+                    mask |= termios.ECHONL
+                if hasattr(termios, "ECHOCTL"):
+                    mask |= termios.ECHOCTL
+                new_attrs[3] = new_attrs[3] & ~mask
+                termios.tcsetattr(stdin_fd, termios.TCSADRAIN, new_attrs)
+        except Exception:
+            orig_attrs = None
+            stdin_fd = None
+
+    prev_transfer = None
+    prev_mono = None
+    prev_lines = 0
+    frame = 0
+
+    if is_tty:
+        sys.stdout.write("\033[?25l")
+        sys.stdout.flush()
+
+    try:
+        while not stop_event.is_set():
+            now_ts = int(time.time())
+            peers = parse_peers(conf_path)
+            transfer = read_awg_transfer(awg_bin, iface)
+            now_mono = time.monotonic()
+            handshakes = read_awg_handshakes(awg_bin, iface)
+
+            conn = open_db_ro(db_path)
+            try:
+                peer_states = load_peer_states_ro(conn)
+                s_24h = query_window_sums_by_client(conn, "samples_5m", now_ts - 86400)
+                live_state = read_live_state(db_path)
+                live_deltas = compute_live_deltas(peers, transfer, peer_states, now_ts, live_state=live_state)
+            finally:
+                if conn is not None:
+                    conn.close()
+
+            dt = (now_mono - prev_mono) if (prev_mono is not None and now_mono > prev_mono) else interval
+
+            lines = []
+            ts_hms = datetime.datetime.fromtimestamp(now_ts).strftime("%H:%M:%S")
+            if abs(interval - round(interval)) < 1e-6:
+                iv_int = int(round(interval))
+                iv_label = f"every {iv_int} second" if iv_int == 1 else f"every {iv_int} seconds"
+            else:
+                iv_label = f"every {interval:g}s"
+            title_txt = f"::: PiAWG Live Bandwidth Monitor ({iv_label} | Ctrl+C to exit) {ts_hms}"
+            lines.append(pal.wrap(pal.TITLE, title_txt))
+            lines.append("")
+
+            name_w = max(12, max((len(p["name"]) for p in peers), default=12))
+            sep_w = name_w + 64
+            hdr = (
+                f"{'Client':<{name_w}s}"
+                f"{'Down Rate':>15s}"
+                f"{'Up Rate':>15s}"
+                f"{'24-Hour Down':>17s}"
+                f"{'24-Hour Up':>17s}"
+            )
+            lines.append(pal.wrap(pal.HEAD, hdr))
+            lines.append(pal.wrap(pal.DIM, "─" * sep_w))
+
+            tot_dn_rate = 0.0
+            tot_up_rate = 0.0
+            tot_24h_dn = 0
+            tot_24h_up = 0
+            active_peers = 0
+
+            for p in peers:
+                name = p["name"]
+                pub = p["pubkey"]
+                curr_rx, curr_tx = transfer.get(pub, (0, 0))
+                if prev_transfer is not None and pub in prev_transfer:
+                    p_rx, p_tx = prev_transfer[pub]
+                    d_dn, d_up = compute_delta(curr_rx, curr_tx, p_rx, p_tx)
+                    dn_rate = (d_dn * 8.0) / dt
+                    up_rate = (d_up * 8.0) / dt
+                else:
+                    dn_rate = 0.0
+                    up_rate = 0.0
+
+                hs = handshakes.get(pub, 0)
+                is_online = (p["status"] != "disabled") and (
+                    (dn_rate > 0.0 or up_rate > 0.0) or (hs > 0 and (now_ts - hs) <= 180)
+                )
+                if is_online:
+                    active_peers += 1
+
+                ld = live_deltas.get(name, {"down": 0, "up": 0})
+                base_24h_dn, base_24h_up = s_24h.get(name, (0, 0))
+                v_24h_dn = base_24h_dn + ld["down"]
+                v_24h_up = base_24h_up + ld["up"]
+
+                tot_dn_rate += dn_rate
+                tot_up_rate += up_rate
+                tot_24h_dn += v_24h_dn
+                tot_24h_up += v_24h_up
+
+                dn_s = fmt_rate(dn_rate).rjust(15)
+                up_s = fmt_rate(up_rate).rjust(15)
+                d24_s = fmt_bytes(v_24h_dn).rjust(17)
+                u24_s = fmt_bytes(v_24h_up).rjust(17)
+
+                if not is_online:
+                    row_line = pal.wrap(pal.DIM, f"{name:<{name_w}s}{dn_s}{up_s}{d24_s}{u24_s}")
+                else:
+                    row_line = (
+                        f"{name:<{name_w}s}"
+                        f"{pal.wrap(pal.DOWN_BOLD if dn_rate > 0.0 else pal.DIM, dn_s)}"
+                        f"{pal.wrap(pal.UP_BOLD if up_rate > 0.0 else pal.DIM, up_s)}"
+                        f"{pal.wrap(pal.DOWN, d24_s)}"
+                        f"{pal.wrap(pal.UP, u24_s)}"
+                    )
+                lines.append(row_line)
+
+            lines.append(pal.wrap(pal.DIM, "─" * sep_w))
+            tot_line = (
+                pal.wrap(pal.HEAD, f"{'TOTAL':<{name_w}s}")
+                + pal.wrap(pal.DOWN_BOLD, fmt_rate(tot_dn_rate).rjust(15))
+                + pal.wrap(pal.UP_BOLD, fmt_rate(tot_up_rate).rjust(15))
+                + pal.wrap(pal.DOWN_BOLD, fmt_bytes(tot_24h_dn).rjust(17))
+                + pal.wrap(pal.UP_BOLD, fmt_bytes(tot_24h_up).rjust(17))
+            )
+            lines.append(tot_line)
+            lines.append("")
+            status_line = f"Interface: {iface}  |  Peers: {active_peers} active / {len(peers)} total"
+            lines.append(pal.wrap(pal.DIM, status_line))
+
+            output = "\n".join(lines) + "\n"
+            if is_tty and prev_lines > 0:
+                sys.stdout.write(f"\033[{prev_lines}A\r\033[J" + output)
+            else:
+                sys.stdout.write(output)
+            sys.stdout.flush()
+
+            prev_lines = len(lines)
+            prev_transfer = transfer
+            prev_mono = now_mono
+            frame += 1
+            if max_frames > 0 and frame >= max_frames:
+                break
+            if orig_attrs is not None and stdin_fd is not None and termios is not None:
+                try:
+                    termios.tcflush(stdin_fd, termios.TCIFLUSH)
+                except Exception:
+                    pass
+            frame_elapsed = time.monotonic() - now_mono
+            stop_event.wait(timeout=max(0.05, interval - frame_elapsed))
+    except (KeyboardInterrupt, BrokenPipeError):
+        pass
+    except OSError as exc:
+        if exc.errno not in (errno.EPIPE, errno.EIO):
+            raise
+    finally:
+        if orig_attrs is not None and stdin_fd is not None and termios is not None:
+            try:
+                termios.tcsetattr(stdin_fd, termios.TCSAFLUSH, orig_attrs)
+            except Exception:
+                pass
+        if is_tty:
+            try:
+                sys.stdout.write("\033[?25h")
+                sys.stdout.flush()
+            except OSError:
+                pass
+
+
+# ---------------------------------------------------------------------------
+# CLI entrypoint
+# ---------------------------------------------------------------------------
+
+def detect_server_iface(dir_path: str, conf_path: str = None, explicit_iface: str = None) -> str:
+    """Resolve the client-serving server interface from CLI arg, env, setupVars.conf, or conf filename."""
+    if explicit_iface:
+        return explicit_iface
+    env_iface = os.environ.get("PIAWG_IFACE", "").strip()
+    if env_iface:
+        return env_iface
+    setup_vars = os.path.join(dir_path, "setupVars.conf") if dir_path else ""
+    if setup_vars and os.path.isfile(setup_vars):
+        try:
+            with open(setup_vars, "r", encoding="utf-8", errors="replace") as fh:
+                for raw_line in fh:
+                    line = raw_line.strip()
+                    if not line or line.startswith("#"):
+                        continue
+                    m = re.match(r"^PIAWG_IFACE\s*=\s*(.*)$", line)
+                    if m:
+                        val = m.group(1).strip()
+                        if (val.startswith('"') and val.endswith('"')) or (val.startswith("'") and val.endswith("'")):
+                            val = val[1:-1]
+                        if val:
+                            return val
+        except OSError:
+            pass
+    if conf_path:
+        base = os.path.basename(conf_path)
+        if base.endswith(".conf") and len(base) > 5:
+            return base[:-5]
+    return "awg0"
+
+
+def print_help(iface: str, stream=None):
+    out = stream or sys.stdout
+    print(f"::: Usage: piawg -stat [option | <client> | {iface}]", file=out)
+    print(":::", file=out)
+    print("::: Options:", file=out)
+    print(":::   (no args)    All-clients rolling traffic summary (24 Hours to All-Time)", file=out)
+    print(":::   <client>     Daily, Weekly, Monthly & Yearly mirrored traffic graphs", file=out)
+    print(f":::   {iface:<12s} Aggregated server-wide graphs across all clients", file=out)
+    print(":::   -live        Real-time bandwidth monitor (refreshes every 1 second)", file=out)
+    print(":::   -h           Show this help message", file=out)
+
+
+def main():
+    argv = sys.argv[1:]
+    value_opts = {
+        "--dir",
+        "--iface",
+        "--conf",
+        "--awg",
+        "--db",
+        "--backup-to",
+        "--restore-from",
+        "--live-frames",
+        "--interval",
+    }
+    pre_dir = os.environ.get("PIAWG_DIR", "/etc/amnezia/amneziawg")
+    pre_iface = None
+    pre_conf = None
+    bad_opt = None
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok in value_opts:
+            if i + 1 < len(argv):
+                val = argv[i + 1]
+                if tok == "--dir":
+                    pre_dir = val
+                elif tok == "--iface":
+                    pre_iface = val
+                elif tok == "--conf":
+                    pre_conf = val
+            i += 2
+            continue
+        if tok.startswith("--"):
+            if "=" in tok:
+                k, v = tok.split("=", 1)
+                if k == "--dir":
+                    pre_dir = v
+                elif k == "--iface":
+                    pre_iface = v
+                elif k == "--conf":
+                    pre_conf = v
+            i += 1
+            continue
+        if tok.startswith("-") and tok not in ("-live", "-h"):
+            if bad_opt is None:
+                bad_opt = tok
+        i += 1
+
+    if bad_opt is not None:
+        iface = detect_server_iface(pre_dir, pre_conf, pre_iface)
+        sys.stderr.write(f"::: Error: Unknown option '{bad_opt}'.\n\n")
+        print_help(iface, stream=sys.stderr)
+        return 1
+
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    parser.add_argument("--dir", default=os.environ.get("PIAWG_DIR", "/etc/amnezia/amneziawg"))
+    parser.add_argument("--iface", default=None)
+    parser.add_argument("--conf", default=None)
+    parser.add_argument("--awg", default=os.environ.get("REAL_AWG", "/usr/bin/awg"))
+    parser.add_argument("--db", default=None)
+    parser.add_argument("--daemon", action="store_true")
+    parser.add_argument("--poll-once", action="store_true")
+    parser.add_argument("--flush-daemon", action="store_true")
+    parser.add_argument("--stop-daemon", action="store_true")
+    parser.add_argument("--backup-to", default=None)
+    parser.add_argument("--restore-from", default=None)
+    parser.add_argument("--clear-db", action="store_true")
+    parser.add_argument("--live-frames", type=int, default=int(os.environ.get("PIAWG_STAT_LIVE_FRAMES", "0")))
+    parser.add_argument("--interval", type=float, default=float(os.environ.get("PIAWG_STAT_LIVE_INTERVAL", str(DEFAULT_LIVE_INTERVAL))))
+    parser.add_argument("-live", dest="live", action="store_true")
+    parser.add_argument("-h", dest="help_flag", action="store_true")
+    parser.add_argument("target", nargs="?")
+
+    args, extra = parser.parse_known_args()
+    iface = detect_server_iface(args.dir, args.conf, args.iface)
+
+    if args.help_flag:
+        print_help(iface)
+        return 0
+
+    if extra:
+        sys.stderr.write(f"::: Error: Unknown option '{extra[0]}'.\n\n")
+        print_help(iface, stream=sys.stderr)
+        return 1
+
+    conf_path = args.conf or os.path.join(args.dir, f"{iface}.conf")
+    db_path = args.db or os.path.join(args.dir, "traffic.db")
+
+    if args.backup_to:
+        backup_db(db_path, args.backup_to)
+        return 0
+
+    if args.restore_from:
+        restore_db(args.restore_from, db_path, conf_path=conf_path, awg_bin=args.awg, iface=iface)
+        return 0
+
+    if args.clear_db:
+        clear_db(db_path)
+        return 0
+
+    if args.flush_daemon:
+        flush_daemon(db_path, conf_path, args.awg, iface)
+        return 0
+
+    if args.stop_daemon:
+        stop_daemon(db_path)
+        return 0
+
+    if args.daemon:
+        run_daemon(db_path, conf_path, args.awg, iface)
+        return 0
+
+    if args.poll_once:
+        poll_once(db_path, conf_path, args.awg, iface, prune=False)
+        return 0
+
+    if args.live:
+        render_live(db_path, conf_path, args.awg, iface, max_frames=args.live_frames, interval=args.interval)
+        return 0
+
+    if args.target:
+        if args.target == iface:
+            return render_client_graphs(db_path, conf_path, args.awg, iface, iface, aggregate_all=True)
+        return render_client_graphs(db_path, conf_path, args.awg, iface, args.target)
+
+    render_summary(db_path, conf_path, args.awg, iface)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        _rc = main()
+        sys.stdout.flush()
+    except BrokenPipeError:
+        try:
+            _devnull = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(_devnull, sys.stdout.fileno())
+            os.close(_devnull)
+        except OSError:
+            pass
+        sys.exit(0)
+    sys.exit(_rc)
