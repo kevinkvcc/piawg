@@ -1095,17 +1095,34 @@ case "$*" in
 esac
 EOF
 
-cat > "$OBFS_BIN/iptables" << 'EOF'
+cat > "$OBFS_BIN/iptables" << EOF
 #!/bin/bash
-if [[ "$*" == *"-t nat -S"* ]]; then
+if [[ "\$*" == *"-t nat -S"* ]]; then
   echo "-A POSTROUTING -s 10.8.1.0/24 -o eth0 -j MASQUERADE"
   exit 0
 fi
-if [[ "$*" == *"-t filter -S"* || "$*" == *"-S"* ]]; then
+if [[ "\$*" == *"-t filter -S"* || "\$*" == *"-S"* ]]; then
+  echo "-P INPUT ACCEPT"
+  echo "-P FORWARD ACCEPT"
+  echo "-N PIAWG_LAN_awg0"
+  echo "-A INPUT -i awg0 -j PIAWG_LAN_awg0"
+  echo "-A FORWARD -i awg0 -j PIAWG_LAN_awg0"
   echo "-A FORWARD -i awg0 -p tcp -m tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu"
   echo "-A FORWARD -o awg0 -p tcp -m tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu"
   echo "-A FORWARD -i awg0 -j ACCEPT"
   echo "-A FORWARD -o awg0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT"
+  if [[ -n "\${PIAWG_DIR:-}" && -f "\${PIAWG_DIR}/awg0.conf" ]]; then
+    if [[ ! -f "\${PIAWG_DIR}/lan-access.conf" ]] || grep -qx "default=deny" "\${PIAWG_DIR}/lan-access.conf" 2>/dev/null; then
+      if [[ -f "\${PIAWG_DIR}/lan-access.conf" ]]; then
+        echo "-A PIAWG_LAN_awg0 -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN"
+        echo "-A PIAWG_LAN_awg0 -d 192.168.0.0/16 -j REJECT --reject-with icmp-admin-prohibited"
+        echo "-A PIAWG_LAN_awg0 -d 10.0.0.0/8 -j REJECT --reject-with icmp-admin-prohibited"
+        echo "-A PIAWG_LAN_awg0 -d 172.16.0.0/12 -j REJECT --reject-with icmp-admin-prohibited"
+        echo "-A PIAWG_LAN_awg0 -d 169.254.0.0/16 -j REJECT --reject-with icmp-admin-prohibited"
+        echo "-A PIAWG_LAN_awg0 -d 100.64.0.0/10 -j REJECT --reject-with icmp-admin-prohibited"
+      fi
+    fi
+  fi
   exit 0
 fi
 exit 0
@@ -1419,8 +1436,9 @@ pty31_out=$(
   PATH="$OBFS_BIN:$PATH" OBFS_LIVE_CONF="$OBFS_LIVE_CONF" OBFS_RELOAD_LOCK="$OBFS_RELOAD_LOCK" \
   OBFS_LOCK_SEEN="$OBFS_LOCK_SEEN" PIAWG_RELOAD_LOCK="$OBFS_RELOAD_LOCK" PIAWG_TEST_DOCKER=1 \
   PIAWG_SKIP_SYNC=0 PIAWG_DIR="$P2_PTY31_DIR" REAL_AWG="$OBFS_BIN/awg" AWG_QUICK="$OBFS_BIN/awg-quick" \
-  run_pty 10 "2|n" "$PIAWG_BIN" -a pty31
+  run_pty 10 "n|2|n" "$PIAWG_BIN" -a pty31
 )
+echo "$pty31_out" | grep -q "Allow full LAN access?" || fail "PTY piawg -a did not prompt for full LAN access when default=deny"
 echo "$pty31_out" | grep -q "First-Time Obfuscation Profile Setup" || fail "PTY piawg -a did not show first-time setup menu"
 echo "$pty31_out" | grep -q "6.6.123+" || fail "PTY piawg -a menu missing 6.6.123+ UTR note for 2.0"
 echo "$pty31_out" | grep -q "piawg -obfs" || fail "PTY piawg -a menu missing piawg -obfs tip"
@@ -1440,7 +1458,7 @@ pty20_out=$(
   PATH="$OBFS_BIN:$PATH" OBFS_LIVE_CONF="$OBFS_LIVE_CONF" OBFS_RELOAD_LOCK="$OBFS_RELOAD_LOCK" \
   OBFS_LOCK_SEEN="$OBFS_LOCK_SEEN" PIAWG_RELOAD_LOCK="$OBFS_RELOAD_LOCK" PIAWG_TEST_DOCKER=1 \
   PIAWG_SKIP_SYNC=0 PIAWG_DIR="$P2_PTY20_DIR" REAL_AWG="$OBFS_BIN/awg" AWG_QUICK="$OBFS_BIN/awg-quick" \
-  run_pty 10 "|n" "$PIAWG_BIN" -a pty20
+  run_pty 10 "||n" "$PIAWG_BIN" -a pty20
 )
 echo "$pty20_out" | grep -q "First-Time Obfuscation Profile Setup" || fail "PTY piawg -a (Enter) did not show first-time setup menu"
 [[ ! -f "$OBFS_LOCK_SEEN" ]] || fail "PTY piawg -a (Enter keeping 2.0) unexpectedly rebuilt interface"
@@ -1451,7 +1469,7 @@ echo "$pty20_out" | grep -q "First-Time Obfuscation Profile Setup" || fail "PTY 
 PIAWG_DIR="$P2_PTY20_DIR" PIAWG_SKIP_SYNC=1 REAL_AWG="$OBFS_BIN/awg" "$PIAWG_BIN" -r pty20 -y >/dev/null
 pty_repeat_out=$(
   PIAWG_DIR="$P2_PTY20_DIR" PIAWG_SKIP_SYNC=1 REAL_AWG="$OBFS_BIN/awg" \
-  run_pty 10 "n" "$PIAWG_BIN" -a pty_second
+  run_pty 10 "n|n" "$PIAWG_BIN" -a pty_second
 )
 ! echo "$pty_repeat_out" | grep -q "First-Time Obfuscation Profile Setup" || fail "PTY piawg -a re-prompted after deleting all clients despite .obfs_initialized"
 [[ -f "$P2_PTY20_DIR/configs/pty_second.conf" ]] || fail "PTY second client not created"
@@ -1462,7 +1480,7 @@ PIAWG_ENTRYPOINT_INIT_ONLY=1 PIAWG_DIR="$P2_AFTER_OBFS_DIR" PIAWG_HOST="vpn.exam
 PIAWG_TEST_DOCKER=1 PIAWG_DIR="$P2_AFTER_OBFS_DIR" PIAWG_SKIP_SYNC=1 REAL_AWG="$OBFS_BIN/awg" "$PIAWG_BIN" -obfs 3.1 -y >/dev/null
 pty_after_out=$(
   PIAWG_DIR="$P2_AFTER_OBFS_DIR" PIAWG_SKIP_SYNC=1 REAL_AWG="$OBFS_BIN/awg" \
-  run_pty 10 "n" "$PIAWG_BIN" -a after31
+  run_pty 10 "n|n" "$PIAWG_BIN" -a after31
 )
 ! echo "$pty_after_out" | grep -q "First-Time Obfuscation Profile Setup" || fail "PTY piawg -a prompted after piawg -obfs 3.1 -y"
 grep -q "^HeaderProtectionKey = MOCK_HPK_" "$P2_AFTER_OBFS_DIR/configs/after31.conf" || fail "PTY piawg -a after -obfs 3.1 did not inherit 3.1"
@@ -4542,7 +4560,7 @@ proc = subprocess.Popen(
 os.close(s_fd)
 buf = b""
 try:
-    buf = read_until(m_fd, proc, b"Select action (1-17, Enter to exit): ", buf)
+    buf = read_until(m_fd, proc, b"Select action (1-18, Enter to exit): ", buf)
     text = buf.decode("utf-8", errors="replace")
     assert "::: PiAWG Interactive Menu :::" in text, f"Missing menu header:\n{text}"
     expected_items = [
@@ -4553,27 +4571,28 @@ try:
         "5) Disable client                 (-off)",
         "6) Enable client                  (-on)",
         "7) Remove client                  (-r)",
-        "8) List connected clients         (-c)",
-        "9) View traffic summary           (-stat)",
-        "10) View traffic graphs            (-stat awg0|<client>)",
-        "11) Monitor live bandwidth         (-stat -live)",
-        "12) Run diagnostics                (-d)",
-        "13) Sync client configs            (-sync)",
-        "14) Backfill client IPv6           (-sync -ipv6)",
-        "15) Switch protocol / obfuscation  (-obfs)",
-        "16) Backup configs                 (-bk)",
-        "17) Restore backup / import PiVPN  (-rs)",
+        "8) Manage LAN access              (-lan)",
+        "9) List connected clients         (-c)",
+        "10) View traffic summary           (-stat)",
+        "11) View traffic graphs            (-stat awg0|<client>)",
+        "12) Monitor live bandwidth         (-stat -live)",
+        "13) Run diagnostics                (-d)",
+        "14) Sync client configs            (-sync)",
+        "15) Backfill client IPv6           (-sync -ipv6)",
+        "16) Switch protocol / obfuscation  (-obfs)",
+        "17) Backup configs                 (-bk)",
+        "18) Restore backup / import PiVPN  (-rs)",
     ]
     for item in expected_items:
         assert item in text, f"Missing menu item {item!r} in:\n{text}"
 
-    # Invalid inputs ('q', '0', '18') print error and stay in menu
-    for bad in [b"q\n", b"0\n", b"18\n"]:
+    # Invalid inputs ('q', '0', '19') print error and stay in menu
+    for bad in [b"q\n", b"0\n", b"19\n"]:
         buf = b""
         os.write(m_fd, bad)
-        buf = read_until(m_fd, proc, b"Select action (1-17, Enter to exit): ", buf)
+        buf = read_until(m_fd, proc, b"Select action (1-18, Enter to exit): ", buf)
         t = buf.decode("utf-8", errors="replace")
-        assert "Invalid selection. Enter 1-17 (or Enter to exit)." in t, f"Missing invalid error for {bad!r}:\n{t}"
+        assert "Invalid selection. Enter 1-18 (or Enter to exit)." in t, f"Missing invalid error for {bad!r}:\n{t}"
 
     # Run 2 (-l), verify output + pause prompt, press Enter to return to menu
     buf = b""
@@ -4584,7 +4603,7 @@ try:
 
     buf = b""
     os.write(m_fd, b"\n")
-    buf = read_until(m_fd, proc, b"Select action (1-17, Enter to exit): ", buf)
+    buf = read_until(m_fd, proc, b"Select action (1-18, Enter to exit): ", buf)
 
     # Run 4 (-s), press Ctrl+C inside subcommand -> child exits, parent menu stays alive and pauses
     buf = b""
@@ -4595,7 +4614,7 @@ try:
     buf = read_until(m_fd, proc, b"Press Enter to return to menu...", buf)
     buf = b""
     os.write(m_fd, b"\n")
-    buf = read_until(m_fd, proc, b"Select action (1-17, Enter to exit): ", buf)
+    buf = read_until(m_fd, proc, b"Select action (1-18, Enter to exit): ", buf)
 
     # Empty Enter exits cleanly with code 0
     os.write(m_fd, b"\n")
@@ -4616,7 +4635,7 @@ proc = subprocess.Popen(
 )
 os.close(s_fd)
 try:
-    read_until(m_fd, proc, b"Select action (1-17, Enter to exit): ", b"")
+    read_until(m_fd, proc, b"Select action (1-18, Enter to exit): ", b"")
     os.write(m_fd, b"\x04")
     rc = proc.wait(timeout=5)
     assert rc == 0, f"Interactive menu Ctrl+D exited with {rc}"
@@ -4798,14 +4817,14 @@ proc = subprocess.Popen(
 os.close(s_fd)
 buf = b""
 try:
-    buf = read_until(m_fd, proc, b"Select action (1-17, Enter to exit): ", buf)
+    buf = read_until(m_fd, proc, b"Select action (1-18, Enter to exit): ", buf)
     menu_txt = buf.decode("utf-8", errors="replace")
-    assert "10) View traffic graphs            (-stat wg0|<client>)" in menu_txt, f"Dynamic wg0 missing in menu:\n{menu_txt}"
+    assert "11) View traffic graphs            (-stat wg0|<client>)" in menu_txt, f"Dynamic wg0 missing in menu:\n{menu_txt}"
     assert "awg0" not in menu_txt, f"Hardcoded awg0 leaked into wg0 menu:\n{menu_txt}"
 
-    # Enter option 10
+    # Enter option 11
     buf = b""
-    os.write(m_fd, b"10\n")
+    os.write(m_fd, b"11\n")
     buf = read_until(m_fd, proc, b"Select target (0 for wg0, Enter to cancel): ", buf)
     sel_txt = buf.decode("utf-8", errors="replace")
     assert "::: Traffic Graphs Target :::" in sel_txt, f"Missing target header:\n{sel_txt}"
@@ -4830,14 +4849,14 @@ try:
     # Empty Enter cancels cleanly back to main menu (no Press Enter pause)
     buf = b""
     os.write(m_fd, b"\n")
-    buf = read_until(m_fd, proc, b"Select action (1-17, Enter to exit): ", buf)
+    buf = read_until(m_fd, proc, b"Select action (1-18, Enter to exit): ", buf)
     t = buf.decode("utf-8", errors="replace")
     assert "::: Cancelled." in t, f"Missing Cancelled message:\n{t}"
     assert "Press Enter to return to menu..." not in t, f"Cancel should return directly without pause:\n{t}"
 
     # Pick 0 -> aggregated wg0 server graphs
     buf = b""
-    os.write(m_fd, b"10\n")
+    os.write(m_fd, b"11\n")
     buf = read_until(m_fd, proc, b"Select target (0 for wg0, Enter to cancel): ", buf)
     buf = b""
     os.write(m_fd, b"0\n")
@@ -4847,11 +4866,11 @@ try:
 
     buf = b""
     os.write(m_fd, b"\n")
-    buf = read_until(m_fd, proc, b"Select action (1-17, Enter to exit): ", buf)
+    buf = read_until(m_fd, proc, b"Select action (1-18, Enter to exit): ", buf)
 
     # Pick 2 -> disabled client m_three graphs
     buf = b""
-    os.write(m_fd, b"10\n")
+    os.write(m_fd, b"11\n")
     buf = read_until(m_fd, proc, b"Select target (0 for wg0, Enter to cancel): ", buf)
     buf = b""
     os.write(m_fd, b"2\n")
@@ -4861,7 +4880,7 @@ try:
 
     buf = b""
     os.write(m_fd, b"\n")
-    buf = read_until(m_fd, proc, b"Select action (1-17, Enter to exit): ", buf)
+    buf = read_until(m_fd, proc, b"Select action (1-18, Enter to exit): ", buf)
 
     # Exit main menu
     os.write(m_fd, b"\n")
@@ -4890,9 +4909,9 @@ proc = subprocess.Popen(
 os.close(s_fd)
 buf = b""
 try:
-    buf = read_until(m_fd, proc, b"Select action (1-17, Enter to exit): ", buf)
+    buf = read_until(m_fd, proc, b"Select action (1-18, Enter to exit): ", buf)
     buf = b""
-    os.write(m_fd, b"10\n")
+    os.write(m_fd, b"11\n")
     buf = read_until(m_fd, proc, b"Select target (0 for awg0, Enter to cancel): ", buf)
     t = buf.decode("utf-8", errors="replace")
     assert "0) Server total (awg0)" in t, f"Missing awg0 server total:\n{t}"
@@ -4903,7 +4922,7 @@ try:
     assert "::: Traffic History: awg0 (All Clients)" in t, f"Option 0 did not render awg0 aggregate graphs:\n{t}"
     buf = b""
     os.write(m_fd, b"\n")
-    buf = read_until(m_fd, proc, b"Select action (1-17, Enter to exit): ", buf)
+    buf = read_until(m_fd, proc, b"Select action (1-18, Enter to exit): ", buf)
     os.write(m_fd, b"\n")
     assert proc.wait(timeout=5) == 0
 finally:
@@ -5198,11 +5217,10 @@ if os.path.exists(state_file):
     with open(state_file, "r", encoding="utf-8") as f:
         state = json.load(f)
 else:
-    state = {"filter": {"FORWARD": []}, "nat": {"POSTROUTING": []}}
+    state = {"filter": {"INPUT": [], "FORWARD": []}, "nat": {"POSTROUTING": []}}
 
 args = sys.argv[1:]
 table = "filter"
-i = 0
 if len(args) >= 2 and args[0] == "-t":
     table = args[1]
     args = args[2:]
@@ -5211,13 +5229,62 @@ if not args:
     sys.exit(1)
 
 op = args[0]
+tbl = state.setdefault(table, {})
+builtins = {"INPUT", "FORWARD", "OUTPUT", "PREROUTING", "POSTROUTING"}
+
+if op == "-L":
+    chain = args[1] if len(args) > 1 and not args[1].startswith("-") else None
+    if chain and chain not in tbl:
+        sys.exit(1)
+    sys.exit(0)
+
 if op == "-S":
     chain = args[1] if len(args) > 1 else None
-    tbl = state.get(table, {})
+    if chain and chain not in tbl:
+        sys.exit(1)
     chains = [chain] if chain else list(tbl.keys())
+    for ch in chains:
+        if ch in builtins:
+            print(f"-P {ch} ACCEPT")
+        else:
+            print(f"-N {ch}")
     for ch in chains:
         for r in tbl.get(ch, []):
             print(f"-A {ch} {r}")
+    sys.exit(0)
+
+if op == "-N" and len(args) >= 2:
+    if args[1] in tbl:
+        sys.exit(1)
+    tbl[args[1]] = []
+    with open(state_file, "w", encoding="utf-8") as f:
+        json.dump(state, f)
+    sys.exit(0)
+
+if op == "-F":
+    chain = args[1] if len(args) > 1 else None
+    if chain:
+        if chain not in tbl:
+            sys.exit(1)
+        tbl[chain] = []
+    else:
+        for ch in list(tbl.keys()):
+            tbl[ch] = []
+    with open(state_file, "w", encoding="utf-8") as f:
+        json.dump(state, f)
+    sys.exit(0)
+
+if op == "-X":
+    chain = args[1] if len(args) > 1 else None
+    if chain:
+        if chain in builtins or chain not in tbl or tbl[chain]:
+            sys.exit(1)
+        del tbl[chain]
+    else:
+        for ch in [c for c in list(tbl.keys()) if c not in builtins and not tbl[c]]:
+            del tbl[ch]
+    with open(state_file, "w", encoding="utf-8") as f:
+        json.dump(state, f)
     sys.exit(0)
 
 if op not in ("-C", "-I", "-A", "-D") or len(args) < 2:
@@ -5225,27 +5292,38 @@ if op not in ("-C", "-I", "-A", "-D") or len(args) < 2:
 
 chain = args[1]
 rest = args[2:]
+
+if op == "-D" and len(rest) == 1 and rest[0].isdigit():
+    idx = int(rest[0]) - 1
+    lst = tbl.setdefault(chain, [])
+    if 0 <= idx < len(lst):
+        lst.pop(idx)
+        with open(state_file, "w", encoding="utf-8") as f:
+            json.dump(state, f)
+        sys.exit(0)
+    sys.exit(1)
+
 pos = None
 if op == "-I" and rest and rest[0].isdigit():
     pos = int(rest[0])
     rest = rest[1:]
 
-# Normalize rule representation (-p tcp -> -p tcp -m tcp, just like real iptables -S)
+# Normalize rule representation (-p tcp -> -p tcp -m tcp, -p udp -> -p udp -m udp)
 norm_tokens = []
 k = 0
 while k < len(rest):
     tok = rest[k]
     norm_tokens.append(tok)
-    if tok == "-p" and k + 1 < len(rest) and rest[k + 1] == "tcp":
-        norm_tokens.append("tcp")
-        if not (k + 3 < len(rest) and rest[k + 2] == "-m" and rest[k + 3] == "tcp"):
-            norm_tokens.extend(["-m", "tcp"])
+    if tok == "-p" and k + 1 < len(rest) and rest[k + 1] in ("tcp", "udp"):
+        pr = rest[k + 1]
+        norm_tokens.append(pr)
+        if not (k + 3 < len(rest) and rest[k + 2] == "-m" and rest[k + 3] == pr):
+            norm_tokens.extend(["-m", pr])
         k += 2
         continue
     k += 1
 rule = " ".join(norm_tokens)
 
-tbl = state.setdefault(table, {})
 lst = tbl.setdefault(chain, [])
 
 if op == "-C":
@@ -5266,6 +5344,52 @@ with open(state_file, "w", encoding="utf-8") as f:
 sys.exit(0)
 PYEOF
 chmod +x "$SCOPE_BIN/iptables"
+
+cat > "$SCOPE_BIN/iptables-restore" << 'PYEOF'
+#!/usr/bin/env python3
+import json, os, sys
+
+state_file = os.environ["SCOPE_IPT_STATE"]
+noflush = "--noflush" in sys.argv[1:] or "-n" in sys.argv[1:]
+log_file = os.environ.get("SCOPE_RESTORE_LOG", "")
+if log_file:
+    with open(log_file, "a", encoding="utf-8") as lf:
+        lf.write(f"restore noflush={int(noflush)}\n")
+
+if os.path.exists(state_file):
+    with open(state_file, "r", encoding="utf-8") as f:
+        state = json.load(f)
+else:
+    state = {"filter": {"INPUT": [], "FORWARD": []}, "nat": {"POSTROUTING": []}}
+
+cur_table = None
+pending = {}
+for raw in sys.stdin:
+    s = raw.strip()
+    if not s or s.startswith("#"):
+        continue
+    if s.startswith("*"):
+        cur_table = s[1:]
+        if not noflush:
+            pending[cur_table] = {"INPUT": [], "FORWARD": []} if cur_table == "filter" else {}
+        else:
+            pending[cur_table] = {k: list(v) for k, v in state.get(cur_table, {}).items()}
+    elif s.startswith(":") and cur_table:
+        ch = s[1:].split()[0]
+        pending[cur_table][ch] = []
+    elif s.startswith("-A ") and cur_table:
+        parts = s.split(None, 2)
+        ch = parts[1]
+        body = parts[2] if len(parts) == 3 else ""
+        pending[cur_table].setdefault(ch, []).append(body)
+    elif s == "COMMIT" and cur_table:
+        state[cur_table] = pending.pop(cur_table)
+        cur_table = None
+
+with open(state_file, "w", encoding="utf-8") as f:
+    json.dump(state, f)
+PYEOF
+chmod +x "$SCOPE_BIN/iptables-restore"
 
 # Copy auxiliary mocks for piawg -d
 cp "$OBFS_BIN/awg" "$OBFS_BIN/ip" "$OBFS_BIN/ss" "$OBFS_BIN/sysctl" "$OBFS_BIN/pgrep" "$OBFS_BIN/systemctl" "$SCOPE_BIN/"
@@ -5314,9 +5438,11 @@ run_conf_hook() {
   done < <(grep -E "^${hook}[[:space:]]*=" "$conf")
 }
 
-# Run awg0 PostUp TWICE (simulating repeated startup / idempotency check)
+# Run awg0 PostUp TWICE (simulating repeated startup / idempotency check) + LAN firewall apply
+SCOPE_IPT_STATE="$SCOPE_STATE" PATH="$SCOPE_BIN:$PATH" PIAWG_SKIP_SYNC=0 PIAWG_TEST_LAN_FIREWALL=1 PIAWG_DIR="$SCOPE_DIR" "$PIAWG_BIN" --internal-lan-apply
 run_conf_hook "$SCOPE_DIR/awg0.conf" "PostUp" "awg0"
 run_conf_hook "$SCOPE_DIR/awg0.conf" "PostUp" "awg0"
+SCOPE_IPT_STATE="$SCOPE_STATE" PATH="$SCOPE_BIN:$PATH" PIAWG_SKIP_SYNC=0 PIAWG_TEST_LAN_FIREWALL=1 PIAWG_DIR="$SCOPE_DIR" "$PIAWG_BIN" --internal-lan-apply
 
 # Verify exact 1x counts, ordering (TCPMSS before ACCEPT, RETURN before MASQUERADE), and coexistence
 python3 - "$SCOPE_STATE" << 'PY' || fail "scoped_fw: ordering/idempotency check failed"
@@ -5354,8 +5480,9 @@ echo "$scope_dbg_out" | grep -q "NAT Masquerade/SNAT rule detected (scoped: 10.1
 echo "$scope_dbg_out" | grep -q "Scoped FORWARD & bidirectional TCPMSS rules active (awg0)" || fail "scoped_fw: piawg -d missing scoped FORWARD/TCPMSS OK (got: $scope_dbg_out)"
 echo "$scope_dbg_out" | grep -q "All core checks passed!" || fail "scoped_fw: piawg -d did not pass all core checks (got: $scope_dbg_out)"
 
-# Run awg0 PostDown -> awg0 rules must be completely gone, pre-existing unscoped + awg99 rules 100% intact
+# Run awg0 PostDown + LAN firewall teardown -> awg0 rules must be completely gone, pre-existing unscoped + awg99 rules 100% intact
 run_conf_hook "$SCOPE_DIR/awg0.conf" "PostDown" "awg0"
+SCOPE_IPT_STATE="$SCOPE_STATE" PATH="$SCOPE_BIN:$PATH" PIAWG_SKIP_SYNC=0 PIAWG_TEST_LAN_FIREWALL=1 PIAWG_DIR="$SCOPE_DIR" "$PIAWG_BIN" --internal-lan-teardown
 
 python3 - "$SCOPE_STATE" << 'PY' || fail "scoped_fw: PostDown coexistence check failed"
 import json, sys
@@ -5421,6 +5548,532 @@ PIAWG_DIR="$SCOPE_DIR" PIAWG_BACKUP_DIR="$SCOPE_DIR/backups" "$PIAWG_BIN" -bk >/
 scope_bk=$(ls -1 "$SCOPE_DIR/backups"/*.tgz | head -n1)
 PIAWG_DIR="$SCOPE_DIR" PIAWG_BACKUP_DIR="$SCOPE_DIR/backups" "$PIAWG_BIN" -rs "$(basename "$scope_bk")" -y >/dev/null
 pass "scoped firewall rules: canonical CIDR, ordering, coexistence PostDown safety, idempotency, legacy upgrade, piawg -d & backup/restore"
+
+# 44. v2.0.0 Zero Trust LAN Isolation (init/upgrade/restore matrix, CLI, target normalization, mutual exclusion, atomic iptables/ip6tables, DOCKER-USER, -d drift, PTY & completions)
+
+# 44a. Init & Upgrade Matrix
+LAN_FRESH_DIR="$TMP_ROOT/lan_v2_fresh"
+LAN_UPG_DIR="$TMP_ROOT/lan_v2_upg"
+mkdir -p "$LAN_UPG_DIR/keys" "$LAN_UPG_DIR/configs"
+echo "sPRIVATEKEY0000000000000000000000000000000=" > "$LAN_UPG_DIR/keys/server_priv"
+echo "sPUBLICKEY00000000000000000000000000000000=" > "$LAN_UPG_DIR/keys/server_pub"
+cat > "$LAN_UPG_DIR/awg0.conf" << 'EOF'
+[Interface]
+Address = 10.8.1.1/24
+ListenPort = 443
+MTU = 1280
+PrivateKey = sPRIVATEKEY0000000000000000000000000000000=
+EOF
+chmod 600 "$LAN_UPG_DIR/awg0.conf"
+
+PIAWG_ENTRYPOINT_INIT_ONLY=1 \
+PIAWG_DIR="$LAN_FRESH_DIR" \
+PIAWG_HOST="vpn.example.com" \
+PIAWG_DNS1="192.168.1.11" \
+PIAWG_IPV6_BLOCK="1" \
+PATH="$V6_BIN:$PATH" \
+PIAWG_PROC_IPV6_DIR="$V6_PROC" \
+REAL_AWG="$MOCK_AWG" \
+  "$ENTRYPOINT_BIN" >/dev/null
+
+[[ -f "$LAN_FRESH_DIR/lan-access.conf" ]] || fail "v2.0: fresh install missing lan-access.conf"
+[[ "$(cat "$LAN_FRESH_DIR/lan-access.conf")" == "default=deny" ]] || fail "v2.0: fresh install did not create default=deny"
+[[ "$(stat -c '%a' "$LAN_FRESH_DIR/lan-access.conf")" == "600" ]] || fail "v2.0: lan-access.conf mode not 600"
+
+upg_log=$(
+  PIAWG_ENTRYPOINT_INIT_ONLY=1 \
+  PIAWG_DIR="$LAN_UPG_DIR" \
+  PIAWG_HOST="vpn.example.com" \
+  PIAWG_IPV6_BLOCK="0" \
+  REAL_AWG="$MOCK_AWG" \
+    "$ENTRYPOINT_BIN" 2>&1
+)
+[[ "$(cat "$LAN_UPG_DIR/lan-access.conf")" == "default=allow" ]] || fail "v2.0: v1.x upgrade did not create default=allow"
+echo "$upg_log" | grep -q "LAN isolation is paused (default=allow)" || fail "v2.0: v1.x upgrade missing transition startup notice: $upg_log"
+
+cp "$LAN_UPG_DIR/awg0.conf" "$OBFS_LIVE_CONF"
+upg_dbg=$(
+  PATH="$OBFS_BIN:$PATH" OBFS_LIVE_CONF="$OBFS_LIVE_CONF" \
+  PIAWG_DIR="$LAN_UPG_DIR" REAL_AWG="$OBFS_BIN/awg" "$PIAWG_BIN" -d 2>&1
+)
+echo "$upg_dbg" | grep -q "LAN isolation paused (default=allow)" || fail "v2.0: piawg -d missing default=allow transition warning: $upg_dbg"
+pass "v2.0.0 init & upgrade matrix (fresh default=deny vs v1.x upgrade default=allow + startup & -d notices)"
+
+# 44b. Stateful IPv4 + IPv6 simulator (with DOCKER-USER), client creation (-full, PTY, pure IPv4 rejection), target validation & mutual exclusion
+LAN_BIN="$TMP_ROOT/lan_v2_bin"
+LAN_STATE4="$TMP_ROOT/lan_v2_ipt4.json"
+LAN_STATE6="$TMP_ROOT/lan_v2_ipt6.json"
+LAN_RLOG="$TMP_ROOT/lan_v2_restore.log"
+mkdir -p "$LAN_BIN"
+cp "$SCOPE_BIN/awg" "$SCOPE_BIN/ip" "$SCOPE_BIN/ss" "$SCOPE_BIN/sysctl" "$SCOPE_BIN/pgrep" "$SCOPE_BIN/systemctl" "$LAN_BIN/"
+cp "$SCOPE_BIN/iptables" "$LAN_BIN/iptables.impl"
+cp "$SCOPE_BIN/iptables-restore" "$LAN_BIN/iptables-restore.impl"
+
+cat > "$LAN_BIN/iptables" << EOF
+#!/bin/bash
+SCOPE_IPT_STATE="$LAN_STATE4" exec "$LAN_BIN/iptables.impl" "\$@"
+EOF
+cat > "$LAN_BIN/iptables-restore" << EOF
+#!/bin/bash
+SCOPE_IPT_STATE="$LAN_STATE4" SCOPE_RESTORE_LOG="$LAN_RLOG" exec "$LAN_BIN/iptables-restore.impl" "\$@"
+EOF
+cat > "$LAN_BIN/ip6tables" << EOF
+#!/bin/bash
+SCOPE_IPT_STATE="$LAN_STATE6" exec "$LAN_BIN/iptables.impl" "\$@"
+EOF
+cat > "$LAN_BIN/ip6tables-restore" << EOF
+#!/bin/bash
+SCOPE_IPT_STATE="$LAN_STATE6" SCOPE_RESTORE_LOG="$LAN_RLOG" exec "$LAN_BIN/iptables-restore.impl" "\$@"
+EOF
+chmod +x "$LAN_BIN/iptables" "$LAN_BIN/iptables-restore" "$LAN_BIN/ip6tables" "$LAN_BIN/ip6tables-restore"
+
+# Pre-seed Host-mode DOCKER-USER + DOCKER-FORWARD + awg0 PostUp rules in IPv4 and IPv6
+python3 - "$LAN_STATE4" "$LAN_STATE6" << 'PY'
+import json, sys
+s4, s6 = sys.argv[1:3]
+with open(s4, "w") as f:
+    json.dump({
+        "filter": {
+            "INPUT": [],
+            "FORWARD": [
+                "-j DOCKER-USER",
+                "-j DOCKER-FORWARD",
+                "-i awg0 -p tcp -m tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu",
+                "-o awg0 -p tcp -m tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu",
+                "-i awg0 -j ACCEPT",
+                "-o awg0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT",
+            ],
+            "DOCKER-USER": ["-j RETURN"],
+        },
+        "nat": {
+            "POSTROUTING": ["-s 10.8.1.0/24 -o eth0 -j MASQUERADE"],
+        },
+    }, f)
+with open(s6, "w") as f:
+    json.dump({
+        "filter": {
+            "INPUT": [],
+            "FORWARD": ["-i awg0 -j REJECT --reject-with icmp6-adm-prohibited"],
+        }
+    }, f)
+PY
+
+run_lan_v2() {
+  PATH="$LAN_BIN:$PATH" \
+  PIAWG_DIR="$LAN_FRESH_DIR" \
+  PIAWG_NO_SUDO=1 \
+  PIAWG_SKIP_SYNC=0 \
+  PIAWG_TEST_LAN_FIREWALL=1 \
+  REAL_AWG="$MOCK_AWG" \
+    "$PIAWG_BIN" "$@"
+}
+
+# Pure IPv4 client name must be rejected
+if ipv4_name_err=$(run_lan_v2 -a -n 192.168.1.50 -y 2>&1); then
+  fail "v2.0: piawg -a accepted pure IPv4 client name: $ipv4_name_err"
+fi
+echo "$ipv4_name_err" | grep -q "cannot be an IPv4 address" || fail "v2.0: unexpected error for IPv4 client name: $ipv4_name_err"
+
+# Add clients: my-phone (-full), friend1 (WAN-only via -y), friend2 (PTY interactive Enter -> WAN-only, then -allow)
+run_lan_v2 -a -n my-phone -full -y >/dev/null
+run_lan_v2 -a -n friend1 -y >/dev/null
+PATH="$LAN_BIN:$PATH" PIAWG_DIR="$LAN_FRESH_DIR" PIAWG_NO_SUDO=1 PIAWG_SKIP_SYNC=1 REAL_AWG="$MOCK_AWG" \
+  run_pty 10 "|n" "$PIAWG_BIN" -a friend2 >/dev/null
+# Also test PTY interactive 'y' for full LAN access
+pty_full_out=$(
+  PATH="$LAN_BIN:$PATH" PIAWG_DIR="$LAN_FRESH_DIR" PIAWG_NO_SUDO=1 PIAWG_SKIP_SYNC=0 PIAWG_TEST_LAN_FIREWALL=1 REAL_AWG="$MOCK_AWG" \
+  run_pty 10 "y|n" "$PIAWG_BIN" -a admin-pad
+)
+echo "$pty_full_out" | grep -q "LAN: full" || fail "v2.0: PTY 'y' on Allow full LAN access did not grant full: $pty_full_out"
+run_lan_v2 -r admin-pad -y >/dev/null
+! grep -q "admin-pad" "$LAN_FRESH_DIR/lan-access.conf" || fail "v2.0: piawg -r left admin-pad in lan-access.conf"
+
+# Mutual exclusion on full client (my-phone): both -allow and -deny must fail with exact message
+for sub_op in -allow -deny; do
+  if mutex_err=$(run_lan_v2 -lan "$sub_op" my-phone 192.168.1.50 2>&1); then
+    fail "v2.0: piawg -lan $sub_op succeeded on -full client"
+  fi
+  echo "$mutex_err" | grep -Fq 'my-phone currently has full LAN access. Run "piawg -lan -reset my-phone" first to allow only specific IPs or ports.' || \
+    fail "v2.0: wrong mutual exclusion message for $sub_op: $mutex_err"
+done
+
+# Target validation rejections (public WAN IP, /0, port ranges, invalid proto, double-dash, atomic multi-target rollback)
+for bad_t in "8.8.8.8" "1.1.1.1:443/tcp" "0.0.0.0/0" "192.168.1.50:0" "192.168.1.50:70000" "192.168.1.50:8000-8010/tcp" "192.168.1.50:80/icmp" "192.168.1.50/tcp"; do
+  if run_lan_v2 -lan -allow friend2 "$bad_t" &>/dev/null; then
+    fail "v2.0: -lan -allow accepted invalid/public target '$bad_t'"
+  fi
+done
+wan_rej_err=$(run_lan_v2 -lan -allow friend2 8.8.8.8 2>&1 || true)
+echo "$wan_rej_err" | grep -q "public WAN traffic is already allowed by default" || fail "v2.0: public WAN IP rejection missing clear note: $wan_rej_err"
+
+# Atomic multi-target check: valid target + invalid target must NOT save valid target
+if run_lan_v2 -lan -allow friend2 192.168.1.50 8.8.8.8 &>/dev/null; then
+  fail "v2.0: mixed valid+invalid -allow should fail"
+fi
+! grep -q "friend2" "$LAN_FRESH_DIR/lan-access.conf" || fail "v2.0: failed multi-target -allow partially mutated lan-access.conf"
+
+for bad_flag in --full --allow --deny --reset --default --help; do
+  if run_lan_v2 -lan "$bad_flag" &>/dev/null; then
+    fail "v2.0: -lan accepted double-dash flag '$bad_flag'"
+  fi
+done
+
+# Canonical normalization, protocol merge (/tcp + /udp -> omit proto), and protocol split (-deny /udp -> /tcp)
+run_lan_v2 -lan -allow friend2 192.168.1.50/32:8096/TCP 192.168.2.99/24 100.64.9.5 >/dev/null
+grep -qx "friend2 192.168.1.50:8096/tcp" "$LAN_FRESH_DIR/lan-access.conf" || fail "v2.0: /32:8096/TCP not canonicalized"
+grep -qx "friend2 192.168.2.0/24" "$LAN_FRESH_DIR/lan-access.conf" || fail "v2.0: 192.168.2.99/24 host bits not masked"
+grep -qx "friend2 100.64.9.5/32" "$LAN_FRESH_DIR/lan-access.conf" || fail "v2.0: bare CGNAT IP not normalized to /32"
+
+run_lan_v2 -lan -allow friend2 192.168.1.50:8096/udp >/dev/null
+grep -qx "friend2 192.168.1.50:8096" "$LAN_FRESH_DIR/lan-access.conf" || fail "v2.0: /tcp + /udp did not collapse to TCP+UDP"
+run_lan_v2 -lan -deny friend2 192.168.1.50:8096/udp 100.64.9.5 >/dev/null
+grep -qx "friend2 192.168.1.50:8096/tcp" "$LAN_FRESH_DIR/lan-access.conf" || fail "v2.0: denying /udp from TCP+UDP did not leave /tcp"
+! grep -q "100.64.9.5" "$LAN_FRESH_DIR/lan-access.conf" || fail "v2.0: 100.64.9.5/32 not removed via bare IP -deny"
+
+# Running -full on a client with specific rules clears them and emits exact spec message
+run_lan_v2 -lan -allow friend1 192.168.1.99:22/tcp >/dev/null
+full_clr_out=$(run_lan_v2 -lan -full friend1)
+echo "$full_clr_out" | grep -Fxq "friend1 now has full LAN access (previous specific rules cleared)." || \
+  fail "v2.0: -full over specific rules emitted wrong message: $full_clr_out"
+run_lan_v2 -lan -reset friend1 >/dev/null
+! grep -q "^friend1 " "$LAN_FRESH_DIR/lan-access.conf" || fail "v2.0: -reset did not clear friend1 rules"
+pass "v2.0.0 client creation (-full, PTY, IPv4 name guard), target normalization, protocol merge/split & mutual exclusion"
+
+# 44c. Terminal Output Formats (piawg -lan overview, piawg -lan <client> 5-field detail, piawg -l 4th column, disabled & default=allow states)
+ov_deny=$(run_lan_v2 -lan | cat)
+echo "$ov_deny" | grep -Fxq "Default Policy: deny (WAN-only)" || fail "v2.0: overview header mismatch:\n$ov_deny"
+echo "$ov_deny" | grep -Fxq "DNS (internal): 192.168.1.11:53" || fail "v2.0: overview internal DNS mismatch:\n$ov_deny"
+echo "$ov_deny" | awk '$1=="my-phone" && $2=="10.8.1.2" && $3=="full" && $4=="all" && $5=="LAN"{f=1} END{exit !f}' || fail "v2.0: my-phone row mismatch:\n$ov_deny"
+echo "$ov_deny" | awk '$1=="friend1" && $2=="10.8.1.3" && $3=="WAN-only" && $4=="-"{f=1} END{exit !f}' || fail "v2.0: friend1 row mismatch:\n$ov_deny"
+echo "$ov_deny" | awk '$1=="friend2" && $2=="10.8.1.4" && $3=="limited" && $4=="192.168.1.50:8096/tcp," && $5=="192.168.2.0/24"{f=1} END{exit !f}' || fail "v2.0: friend2 row mismatch:\n$ov_deny"
+
+det_full=$(run_lan_v2 -lan my-phone)
+printf '%s\n' "$det_full" | diff -u - <(cat << 'EOF'
+Client:         my-phone
+IP:             10.8.1.2
+LAN Access:     full
+Allowed:        all LAN
+DNS (internal): 192.168.1.11:53/tcp,udp
+EOF
+) || fail "v2.0: detail output mismatch for full client"
+
+det_wan=$(run_lan_v2 -lan friend1)
+printf '%s\n' "$det_wan" | diff -u - <(cat << 'EOF'
+Client:         friend1
+IP:             10.8.1.3
+LAN Access:     WAN-only
+Allowed:        none
+DNS (internal): 192.168.1.11:53/tcp,udp
+EOF
+) || fail "v2.0: detail output mismatch for WAN-only client"
+
+det_lim=$(run_lan_v2 -lan friend2)
+printf '%s\n' "$det_lim" | diff -u - <(cat << 'EOF'
+Client:         friend2
+IP:             10.8.1.4
+LAN Access:     limited
+Allowed:        192.168.1.50:8096/tcp, 192.168.2.0/24
+DNS (internal): 192.168.1.11:53/tcp,udp
+EOF
+) || fail "v2.0: detail output mismatch for limited client"
+
+l_deny=$(run_lan_v2 -l)
+echo "$l_deny" | grep -q "LAN: full" && echo "$l_deny" | grep -q "WAN-only" && echo "$l_deny" | grep -q "LAN: 2 allowed" || \
+  fail "v2.0: piawg -l missing compact LAN statuses:\n$l_deny"
+
+# Switch to default=allow -> verify preserved rules, open (isolation paused) detail, overview (saved), and piawg -l LAN: open
+run_lan_v2 -lan -default allow >/dev/null
+grep -qx "default=allow" "$LAN_FRESH_DIR/lan-access.conf" || fail "v2.0: -default allow did not update line 1"
+grep -qx "my-phone full" "$LAN_FRESH_DIR/lan-access.conf" && grep -qx "friend2 192.168.1.50:8096/tcp" "$LAN_FRESH_DIR/lan-access.conf" || \
+  fail "v2.0: -default allow lost saved client rules"
+
+det_open=$(run_lan_v2 -lan friend2)
+printf '%s\n' "$det_open" | diff -u - <(cat << 'EOF'
+Client:         friend2
+IP:             10.8.1.4
+LAN Access:     open (isolation paused)
+Allowed:        192.168.1.50:8096/tcp, 192.168.2.0/24 (saved)
+DNS (internal): 192.168.1.11:53/tcp,udp
+EOF
+) || fail "v2.0: detail output mismatch under default=allow"
+
+l_allow=$(run_lan_v2 -l)
+echo "$l_allow" | grep -q "LAN: open" || fail "v2.0: piawg -l did not show LAN: open under default=allow"
+
+# Switch back to default=deny (no lockout prompt because my-phone is enabled & full)
+run_lan_v2 -lan -default deny </dev/null >/dev/null
+pass "v2.0.0 fixed-column outputs (-lan overview, -lan <client> 5-field detail, -l compact status & default=allow saved state)"
+
+# 44d. Atomic firewall verification (iptables-restore --noflush, ip6tables, DOCKER-USER, -off/-on, -sync DNS, lockout warning & piawg -d drift)
+! grep -q "noflush=0" "$LAN_RLOG" || fail "v2.0: iptables-restore ran WITHOUT --noflush!"
+grep -q "noflush=1" "$LAN_RLOG" || fail "v2.0: iptables-restore --noflush was never recorded"
+
+python3 - "$LAN_STATE4" "$LAN_STATE6" << 'PY' || fail "v2.0: live IPv4/IPv6 firewall ruleset verification failed"
+import json, sys
+s4 = json.load(open(sys.argv[1]))
+s6 = json.load(open(sys.argv[2]))
+
+f4 = s4["filter"]
+assert f4["INPUT"][0] == "-i awg0 -j PIAWG_LAN_awg0", f"INPUT hook missing: {f4['INPUT']}"
+assert f4["FORWARD"][0] == "-i awg0 -j PIAWG_LAN_awg0", f"FORWARD hook not at top: {f4['FORWARD']}"
+assert f4["DOCKER-USER"][0] == "-i awg0 -j PIAWG_LAN_awg0", f"DOCKER-USER hook not at top: {f4['DOCKER-USER']}"
+# Ensure TCPMSS rules in FORWARD were preserved (because --noflush was used and chain uses -j RETURN)
+assert any("--clamp-mss-to-pmtu" in r for r in f4["FORWARD"]), f"TCPMSS lost from FORWARD: {f4['FORWARD']}"
+
+exp_chain4 = [
+    "-m conntrack --ctstate RELATED,ESTABLISHED -j RETURN",
+    "-s 10.8.1.2/32 -d 192.168.1.11/32 -p udp -m udp --dport 53 -j RETURN",
+    "-s 10.8.1.2/32 -d 192.168.1.11/32 -p tcp -m tcp --dport 53 -j RETURN",
+    "-s 10.8.1.3/32 -d 192.168.1.11/32 -p udp -m udp --dport 53 -j RETURN",
+    "-s 10.8.1.3/32 -d 192.168.1.11/32 -p tcp -m tcp --dport 53 -j RETURN",
+    "-s 10.8.1.4/32 -d 192.168.1.11/32 -p udp -m udp --dport 53 -j RETURN",
+    "-s 10.8.1.4/32 -d 192.168.1.11/32 -p tcp -m tcp --dport 53 -j RETURN",
+    "-s 10.8.1.2/32 -j RETURN",
+    "-s 10.8.1.4/32 -d 192.168.1.50/32 -p tcp -m tcp --dport 8096 -j RETURN",
+    "-s 10.8.1.4/32 -d 192.168.2.0/24 -j RETURN",
+    "-d 192.168.0.0/16 -j REJECT --reject-with icmp-admin-prohibited",
+    "-d 10.0.0.0/8 -j REJECT --reject-with icmp-admin-prohibited",
+    "-d 172.16.0.0/12 -j REJECT --reject-with icmp-admin-prohibited",
+    "-d 169.254.0.0/16 -j REJECT --reject-with icmp-admin-prohibited",
+    "-d 100.64.0.0/10 -j REJECT --reject-with icmp-admin-prohibited",
+]
+assert f4["PIAWG_LAN_awg0"] == exp_chain4, f"IPv4 chain mismatch!\nGot: {f4['PIAWG_LAN_awg0']}\nExp: {exp_chain4}"
+
+f6 = s6["filter"]
+assert f6["INPUT"][0] == "-i awg0 -j PIAWG_LAN_awg0", f"IPv6 INPUT hook missing: {f6['INPUT']}"
+assert f6["FORWARD"][0] == "-i awg0 -j PIAWG_LAN_awg0", f"IPv6 FORWARD hook missing: {f6['FORWARD']}"
+exp_chain6 = [
+    "-m conntrack --ctstate RELATED,ESTABLISHED -j RETURN",
+    "-s fd00:10:8:1::2/128 -j RETURN",
+    "-d fc00::/7 -j REJECT --reject-with icmp6-adm-prohibited",
+    "-d fe80::/10 -j REJECT --reject-with icmp6-adm-prohibited",
+]
+assert f6["PIAWG_LAN_awg0"] == exp_chain6, f"IPv6 chain mismatch!\nGot: {f6['PIAWG_LAN_awg0']}\nExp: {exp_chain6}"
+PY
+
+# Verify piawg -d passes against live IPv4 + IPv6 PIAWG_LAN_awg0
+cp "$LAN_FRESH_DIR/awg0.conf" "$OBFS_LIVE_CONF"
+lan_dbg_ok=$(
+  PATH="$LAN_BIN:$PATH" OBFS_LIVE_CONF="$OBFS_LIVE_CONF" \
+  PIAWG_DIR="$LAN_FRESH_DIR" REAL_AWG="$LAN_BIN/awg" "$PIAWG_BIN" -d 2>&1
+) || fail "v2.0: piawg -d failed on valid live LAN firewall: $lan_dbg_ok"
+echo "$lan_dbg_ok" | grep -q "Zero Trust LAN isolation active (PIAWG_LAN_awg0 in sync with lan-access.conf)" || \
+  fail "v2.0: piawg -d missing LAN isolation OK line: $lan_dbg_ok"
+
+# Silent firewall flush -> piawg -d MUST detect drift and exit non-zero!
+"$LAN_BIN/iptables" -t filter -F PIAWG_LAN_awg0
+if flush_dbg=$(PATH="$LAN_BIN:$PATH" OBFS_LIVE_CONF="$OBFS_LIVE_CONF" PIAWG_DIR="$LAN_FRESH_DIR" REAL_AWG="$LAN_BIN/awg" "$PIAWG_BIN" -d 2>&1); then
+  fail "v2.0: piawg -d did not fail after silent PIAWG_LAN_awg0 flush!"
+fi
+echo "$flush_dbg" | grep -q "LAN isolation check failed: iptables PIAWG_LAN_awg0 rules out of sync" || \
+  fail "v2.0: piawg -d missing drift failure reason: $flush_dbg"
+
+# Per-client DNS edit + piawg -sync preserves per-client DNS = and atomically reloads & heals firewall
+sed -i 's|^DNS = .*|DNS = 1.1.1.1|' "$LAN_FRESH_DIR/configs/friend1.conf"
+sed -i 's|^DNS = .*|DNS = 192.168.1.22, 8.8.8.8|' "$LAN_FRESH_DIR/configs/friend2.conf"
+run_lan_v2 -sync -dry-run >/dev/null
+# -dry-run must NOT have reloaded firewall yet
+if PATH="$LAN_BIN:$PATH" OBFS_LIVE_CONF="$OBFS_LIVE_CONF" PIAWG_DIR="$LAN_FRESH_DIR" REAL_AWG="$LAN_BIN/awg" "$PIAWG_BIN" -d &>/dev/null; then
+  fail "v2.0: -sync -dry-run unexpectedly mutated live firewall"
+fi
+run_lan_v2 -sync >/dev/null
+grep -qx "DNS = 1.1.1.1" "$LAN_FRESH_DIR/configs/friend1.conf" || fail "v2.0: -sync overwrote friend1 custom DNS"
+grep -qx "DNS = 192.168.1.22, 8.8.8.8" "$LAN_FRESH_DIR/configs/friend2.conf" || fail "v2.0: -sync overwrote friend2 custom DNS"
+run_lan_v2 -lan friend1 | grep -Fxq "DNS (internal): none" || fail "v2.0: friend1 with public DNS 1.1.1.1 did not show DNS (internal): none"
+run_lan_v2 -lan friend2 | grep -Fxq "DNS (internal): 192.168.1.22:53/tcp,udp" || fail "v2.0: friend2 updated internal DNS not reflected"
+PATH="$LAN_BIN:$PATH" OBFS_LIVE_CONF="$OBFS_LIVE_CONF" PIAWG_DIR="$LAN_FRESH_DIR" REAL_AWG="$LAN_BIN/awg" "$PIAWG_BIN" -d >/dev/null || \
+  fail "v2.0: piawg -sync did not heal & reload PIAWG_LAN_awg0"
+
+# Disable my-phone (-off): preserved in lan-access.conf, shown as disabled (saved) in -lan, omitted from live firewall, and triggers lockout warning on -default deny!
+run_lan_v2 -off my-phone -y >/dev/null
+grep -qx "my-phone full" "$LAN_FRESH_DIR/lan-access.conf" || fail "v2.0: -off deleted my-phone from lan-access.conf"
+! grep -q "10.8.1.2/32" "$LAN_STATE4" || fail "v2.0: disabled client my-phone remained in live IPv4 PIAWG_LAN_awg0"
+! grep -q "fd00:10:8:1::2/128" "$LAN_STATE6" || fail "v2.0: disabled client my-phone remained in live IPv6 PIAWG_LAN_awg0"
+ov_dis=$(run_lan_v2 -lan | cat)
+echo "$ov_dis" | awk '$1=="my-phone" && $2=="10.8.1.2" && $3=="disabled" && $4=="all" && $5=="LAN" && $6=="(saved)"{f=1} END{exit !f}' || \
+  fail "v2.0: disabled client row mismatch in -lan overview:\n$ov_dis"
+
+# Switch to allow, then verify lockout warning triggers on -default deny because only a DISABLED client has -full!
+run_lan_v2 -lan -default allow >/dev/null
+if run_lan_v2 -lan -default deny </dev/null &>/dev/null; then
+  fail "v2.0: non-TTY -default deny without -y should abort when only a disabled client has -full"
+fi
+pty_lock_cancel=$(
+  PATH="$LAN_BIN:$PATH" PIAWG_DIR="$LAN_FRESH_DIR" PIAWG_NO_SUDO=1 PIAWG_SKIP_SYNC=0 PIAWG_TEST_LAN_FIREWALL=1 REAL_AWG="$MOCK_AWG" \
+  run_pty 10 "" "$PIAWG_BIN" -lan -default deny
+)
+echo "$pty_lock_cancel" | grep -q "WARNING: No enabled client currently has full LAN access" || fail "v2.0: missing lockout warning in PTY"
+grep -qx "default=allow" "$LAN_FRESH_DIR/lan-access.conf" || fail "v2.0: empty Enter on lockout warning did not default to No"
+run_lan_v2 -lan -default deny -y >/dev/null
+grep -qx "default=deny" "$LAN_FRESH_DIR/lan-access.conf" || fail "v2.0: -default deny -y did not apply"
+
+# Re-enable my-phone (-on) -> immediately restores live IPv4 & IPv6 allow rules
+run_lan_v2 -on my-phone -y >/dev/null
+grep -q '"-s 10.8.1.2/32 -j RETURN"' "$LAN_STATE4" || fail "v2.0: -on did not restore my-phone IPv4 full rule"
+grep -q '"-s fd00:10:8:1::2/128 -j RETURN"' "$LAN_STATE6" || fail "v2.0: -on did not restore my-phone IPv6 full rule"
+
+# Custom non-RFC1918 PIAWG_SUBNET (198.18.55.0/24) dynamically appended to Rule 4 and accepted in -allow
+CUST_SUB_DIR="$TMP_ROOT/lan_v2_cust_sub"
+CUST_STATE="$TMP_ROOT/lan_v2_cust_ipt.json"
+PIAWG_ENTRYPOINT_INIT_ONLY=1 PIAWG_DIR="$CUST_SUB_DIR" PIAWG_HOST="vpn.example.com" PIAWG_SUBNET="198.18.55" PIAWG_IPV6_BLOCK="0" REAL_AWG="$MOCK_AWG" \
+  "$ENTRYPOINT_BIN" >/dev/null
+SCOPE_IPT_STATE="$CUST_STATE" PATH="$SCOPE_BIN:$PATH" PIAWG_DIR="$CUST_SUB_DIR" PIAWG_NO_SUDO=1 PIAWG_SKIP_SYNC=0 PIAWG_TEST_LAN_FIREWALL=1 REAL_AWG="$MOCK_AWG" \
+  "$PIAWG_BIN" -a -n peerA -y >/dev/null
+SCOPE_IPT_STATE="$CUST_STATE" PATH="$SCOPE_BIN:$PATH" PIAWG_DIR="$CUST_SUB_DIR" PIAWG_NO_SUDO=1 PIAWG_SKIP_SYNC=0 PIAWG_TEST_LAN_FIREWALL=1 REAL_AWG="$MOCK_AWG" \
+  "$PIAWG_BIN" -a -n peerB -y >/dev/null
+SCOPE_IPT_STATE="$CUST_STATE" PATH="$SCOPE_BIN:$PATH" PIAWG_DIR="$CUST_SUB_DIR" PIAWG_NO_SUDO=1 PIAWG_SKIP_SYNC=0 PIAWG_TEST_LAN_FIREWALL=1 REAL_AWG="$MOCK_AWG" \
+  "$PIAWG_BIN" -lan -allow peerA 198.18.55.3:22/tcp >/dev/null
+grep -q '"-d 198.18.55.0/24 -j REJECT --reject-with icmp-admin-prohibited"' "$CUST_STATE" || \
+  fail "v2.0: custom non-RFC1918 VPN subnet 198.18.55.0/24 not dynamically blocked in Rule 4"
+grep -q '"-s 198.18.55.2/32 -d 198.18.55.3/32 -p tcp -m tcp --dport 22 -j RETURN"' "$CUST_STATE" || \
+  fail "v2.0: peer-to-peer allow rule in custom VPN subnet missing"
+pass "v2.0.0 atomic iptables/ip6tables reload, DOCKER-USER, -sync DNS, -off/-on, lockout guard, -d drift & custom subnet"
+
+# 44e. Backup/Restore Matrix (v2.0+ vs v1.x vs PiVPN vs tampered lan-access.conf), Interactive -lan PTY Menu & Bash Completions
+run_lan_v2 -bk >/dev/null
+v2_bk=$(ls -1t "$LAN_FRESH_DIR/backups"/piawg-backup-*.tgz | head -n1)
+tar -tzf "$v2_bk" | grep -q "lan-access.conf" || fail "v2.0: piawg -bk did not archive lan-access.conf"
+
+# Create a v1.x backup (strip lan-access.conf from v2_bk) and a tampered lan-access.conf archive
+python3 - "$v2_bk" "$LAN_FRESH_DIR/backups/v1x-legacy.tgz" "$LAN_FRESH_DIR/backups/tampered-lan.tgz" << 'PY'
+import io, tarfile, sys
+
+src_tgz, v1_tgz, bad_tgz = sys.argv[1:4]
+with tarfile.open(src_tgz, "r:gz") as src, tarfile.open(v1_tgz, "w:gz") as out1, tarfile.open(bad_tgz, "w:gz") as out_bad:
+    for m in src.getmembers():
+        data = src.extractfile(m).read() if m.isfile() else None
+        if m.name.endswith("/lan-access.conf") or m.name == "lan-access.conf":
+            ti = tarfile.TarInfo(m.name)
+            bad_bytes = b"default=deny\nmy-phone full\nCOMMIT\n*nat\n"
+            ti.size = len(bad_bytes)
+            ti.mode = 0o600
+            out_bad.addfile(ti, io.BytesIO(bad_bytes))
+            continue
+        ti1 = tarfile.TarInfo(m.name)
+        ti1.type = m.type
+        ti1.mode = m.mode
+        ti1.size = m.size
+        out1.addfile(ti1, io.BytesIO(data) if data is not None else None)
+
+        ti2 = tarfile.TarInfo(m.name)
+        ti2.type = m.type
+        ti2.mode = m.mode
+        ti2.size = m.size
+        out_bad.addfile(ti2, io.BytesIO(data) if data is not None else None)
+PY
+
+# Tampered lan-access.conf must fail restore validation without mutating live lan-access.conf
+cp "$LAN_FRESH_DIR/lan-access.conf" "$TMP_ROOT/lan.before_bad_rs"
+if run_lan_v2 -rs tampered-lan.tgz -y &>/dev/null; then
+  fail "v2.0: piawg -rs accepted tampered lan-access.conf!"
+fi
+diff -u "$TMP_ROOT/lan.before_bad_rs" "$LAN_FRESH_DIR/lan-access.conf" || fail "v2.0: failed tampered restore mutated lan-access.conf"
+
+# Restoring v1.x backup (no lan-access.conf) MUST clear old rules and write default=allow + flush PIAWG_LAN_awg0
+run_lan_v2 -rs v1x-legacy.tgz -y -force >/dev/null
+[[ "$(cat "$LAN_FRESH_DIR/lan-access.conf")" == "default=allow" ]] || \
+  fail "v2.0: restoring v1.x backup did not clear old rules and set default=allow (got: $(cat "$LAN_FRESH_DIR/lan-access.conf"))"
+python3 -c 'import json, sys; st=json.load(open(sys.argv[1])); assert st["filter"]["PIAWG_LAN_awg0"] == [], st["filter"]["PIAWG_LAN_awg0"]' "$LAN_STATE4" || \
+  fail "v2.0: restoring v1.x backup did not flush live PIAWG_LAN_awg0 chain"
+
+# Restoring v2.0+ backup restores exact policy (default=deny) and rules
+run_lan_v2 -rs "$(basename "$v2_bk")" -y -force >/dev/null
+grep -qx "default=deny" "$LAN_FRESH_DIR/lan-access.conf" && grep -qx "my-phone full" "$LAN_FRESH_DIR/lan-access.conf" && \
+  grep -qx "friend2 192.168.1.50:8096/tcp" "$LAN_FRESH_DIR/lan-access.conf" || \
+  fail "v2.0: restoring v2.0 backup did not restore exact lan-access.conf"
+
+# Restoring PiVPN backup onto v2.0 server with existing deny rules MUST also clear old rules and set default=allow
+cp "$M34_DIR/backups/pivpn-m34.tgz" "$LAN_FRESH_DIR/backups/pivpn-m34.tgz"
+run_lan_v2 -rs pivpn-m34.tgz -y -force >/dev/null
+[[ "$(cat "$LAN_FRESH_DIR/lan-access.conf")" == "default=allow" ]] || \
+  fail "v2.0: restoring PiVPN backup did not clear old rules and set default=allow"
+# Restore back to v2_bk for PTY & completion checks
+run_lan_v2 -rs "$(basename "$v2_bk")" -y -force >/dev/null
+
+# Interactive PTY test for `piawg -lan` submenu (overview shown first, q rejected, view detail, Enter exits cleanly)
+python3 - "$PIAWG_BIN" "$LAN_FRESH_DIR" "$MOCK_AWG" << 'PY' || fail "v2.0: interactive piawg -lan PTY test failed"
+import os, pty, select, subprocess, sys, time
+
+piawg, lan_dir, mock_awg = sys.argv[1:4]
+env = os.environ.copy()
+env.update({
+    "NO_COLOR": "1",
+    "PIAWG_DIR": lan_dir,
+    "PIAWG_NO_SUDO": "1",
+    "PIAWG_SKIP_SYNC": "1",
+    "REAL_AWG": mock_awg,
+})
+
+def read_until(fd, proc, needle, buf=b"", timeout=6.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if needle in buf:
+            return buf
+        r, _, _ = select.select([fd], [], [], 0.1)
+        if r:
+            try:
+                chunk = os.read(fd, 4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            buf += chunk
+        elif proc.poll() is not None:
+            break
+    raise AssertionError(f"Timed out waiting for {needle!r}; got:\n{buf.decode('utf-8', 'replace')}")
+
+m_fd, s_fd = pty.openpty()
+proc = subprocess.Popen([piawg, "-lan"], stdin=s_fd, stdout=s_fd, stderr=s_fd, env=env, close_fds=True, start_new_session=True)
+os.close(s_fd)
+buf = b""
+try:
+    buf = read_until(m_fd, proc, b"Select action (1-6, Enter to exit): ", buf)
+    txt = buf.decode("utf-8", "replace")
+    assert "Default Policy: deny (WAN-only)" in txt, f"Overview missing before interactive menu:\n{txt}"
+    assert "::: LAN Access Management :::" in txt, f"LAN menu header missing:\n{txt}"
+
+    # Reject 'q'
+    buf = b""
+    os.write(m_fd, b"q\n")
+    buf = read_until(m_fd, proc, b"Select action (1-6, Enter to exit): ", buf)
+    assert "Invalid selection. Enter 1-6" in buf.decode("utf-8", "replace")
+
+    # Option 5 -> pick client 3 (friend2) -> shows 5-field detail and returns to LAN menu
+    buf = b""
+    os.write(m_fd, b"5\n")
+    buf = read_until(m_fd, proc, b"Select client to view details (Enter to cancel): ", buf)
+    buf = b""
+    os.write(m_fd, b"3\n")
+    buf = read_until(m_fd, proc, b"Select action (1-6, Enter to exit): ", buf)
+    dtxt = buf.decode("utf-8", "replace")
+    assert "Client:         friend2" in dtxt and "192.168.1.50:8096/tcp" in dtxt, f"Detail view missing:\n{dtxt}"
+
+    # Empty Enter exits cleanly
+    os.write(m_fd, b"\n")
+    assert proc.wait(timeout=5) == 0
+finally:
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait(timeout=2)
+    os.close(m_fd)
+PY
+
+# Bash completion checks for -lan, -a -full, and -lan -default
+bash -c '
+  set -e
+  source "$1"
+  COMP_WORDS=(piawg -); COMP_CWORD=1; _piawg
+  printf "%s\n" "${COMPREPLY[@]}" | grep -qx -- "-lan"
+  COMP_WORDS=(piawg -a -); COMP_CWORD=2; _piawg
+  printf "%s\n" "${COMPREPLY[@]}" | grep -qx -- "-full"
+  COMP_WORDS=(piawg -lan -); COMP_CWORD=2; _piawg
+  printf "%s\n" "${COMPREPLY[@]}" | grep -qx -- "-allow"
+  printf "%s\n" "${COMPREPLY[@]}" | grep -qx -- "-default"
+  COMP_WORDS=(piawg -lan -default ""); COMP_CWORD=3; _piawg
+  printf "%s\n" "${COMPREPLY[@]}" | grep -qx -- "deny"
+  printf "%s\n" "${COMPREPLY[@]}" | grep -qx -- "allow"
+' _ "$ROOT_DIR/completions/piawg" || fail "v2.0: bash completion check for -lan / -a -full failed"
+pass "v2.0.0 restore matrix (v2.0 vs v1.x vs PiVPN vs tampered), interactive -lan PTY menu & bash completions"
 
 echo ""
 echo "ALL DOCKER TESTS PASSED!"

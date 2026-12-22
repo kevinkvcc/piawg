@@ -152,6 +152,7 @@ if [[ ! "$IFACE" =~ ^[a-zA-Z0-9_]{1,15}$ ]]; then
 fi
 DIR="${PIAWG_DIR:-/etc/amnezia/amneziawg}"
 CONF="${PIAWG_CONF:-$DIR/${IFACE}.conf}"
+LAN_CONF="${PIAWG_LAN_CONF:-$DIR/lan-access.conf}"
 KEYS_DIR="${PIAWG_KEYS_DIR:-$DIR/keys}"
 CONFIGS_DIR="${PIAWG_CONFIGS_DIR:-$DIR/configs}"
 OBFS_INIT_MARKER="${DIR}/.obfs_initialized"
@@ -297,6 +298,9 @@ validate_client_name() {
     return 1
   elif [[ "$name" == -* ]]; then
     err "Client name cannot start with '-'."
+    return 1
+  elif [[ "$name" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
+    err "Client name '${name}' cannot be an IPv4 address."
     return 1
   elif [[ "$name" =~ ^[0-9]+$ ]]; then
     err "Client name cannot be a pure integer."
@@ -839,6 +843,1828 @@ client_status() {
   parse_peers | awk -F'\t' -v t="$target" '$2 == t { print $1; exit }'
 }
 
+# ---------------------------------------------------------------------------
+# Zero Trust LAN Isolation Engine (./data/lan-access.conf + PIAWG_LAN_<iface>)
+# ---------------------------------------------------------------------------
+
+run_lan_engine() {
+  if [[ -L "$LAN_CONF" ]]; then
+    err "Refusing to follow symlink '$LAN_CONF'."
+    return 1
+  fi
+  PIAWG_LAN_CONF_PATH="$LAN_CONF" \
+  PIAWG_SERVER_CONF_PATH="$CONF" \
+  PIAWG_CONFIGS_DIR_PATH="$CONFIGS_DIR" \
+  PIAWG_BASE_DIR_PATH="$DIR" \
+  PIAWG_SV_PATH="$PIAWG_SETUP_VARS" \
+  PIAWG_IFACE_NAME="$IFACE" \
+  PIAWG_FALLBACK_DNS1="$DNS1" \
+  PIAWG_FALLBACK_DNS2="$DNS2" \
+  PIAWG_FALLBACK_SUBNET="$SUBNET" \
+  python3 - "$@" << 'PY'
+import ipaddress
+import os
+import re
+import sys
+import tempfile
+
+lan_conf = os.environ["PIAWG_LAN_CONF_PATH"]
+srv_conf = os.environ["PIAWG_SERVER_CONF_PATH"]
+configs_dir = os.environ["PIAWG_CONFIGS_DIR_PATH"]
+base_dir = os.environ["PIAWG_BASE_DIR_PATH"]
+sv_path = os.environ.get("PIAWG_SV_PATH", "")
+iface = os.environ["PIAWG_IFACE_NAME"]
+fb_dns1 = os.environ.get("PIAWG_FALLBACK_DNS1", "")
+fb_dns2 = os.environ.get("PIAWG_FALLBACK_DNS2", "")
+fb_subnet = os.environ.get("PIAWG_FALLBACK_SUBNET", "10.8.1")
+
+CHAIN_NAME = f"PIAWG_LAN_{iface}"
+VALID_CLIENT_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+BASE_PRIV_V4 = [
+    ipaddress.IPv4Network("192.168.0.0/16"),
+    ipaddress.IPv4Network("10.0.0.0/8"),
+    ipaddress.IPv4Network("172.16.0.0/12"),
+    ipaddress.IPv4Network("169.254.0.0/16"),
+    ipaddress.IPv4Network("100.64.0.0/10"),
+]
+BASE_PRIV_V6 = [
+    ipaddress.IPv6Network("fc00::/7"),
+    ipaddress.IPv6Network("fe80::/10"),
+]
+
+
+def die(msg: str, code: int = 1):
+    sys.stderr.write(f"::: Error: {msg}\n")
+    sys.exit(code)
+
+
+def get_server_vpn_v4_net() -> ipaddress.IPv4Network:
+    if os.path.isfile(srv_conf) and not os.path.islink(srv_conf):
+        in_i = False
+        with open(srv_conf, "r", encoding="utf-8", errors="replace") as f:
+            for raw in f:
+                line = raw.strip()
+                if re.match(r"^\[Interface\](\s*#.*)?$", line, re.IGNORECASE):
+                    in_i = True
+                    continue
+                if line.startswith("["):
+                    in_i = False
+                    continue
+                if in_i:
+                    clean = re.sub(r"[ \t]*#.*$", "", line).strip()
+                    if re.match(r"^Address[ \t]*=", clean, re.IGNORECASE):
+                        val = clean.split("=", 1)[1].strip()
+                        first_tok = val.split(",", 1)[0].strip()
+                        if first_tok:
+                            try:
+                                if "/" in first_tok:
+                                    return ipaddress.IPv4Network(first_tok, strict=False)
+                                ip_obj = ipaddress.IPv4Address(first_tok)
+                                octs = str(ip_obj).split(".")
+                                return ipaddress.IPv4Network(f"{octs[0]}.{octs[1]}.{octs[2]}.0/24")
+                            except ValueError:
+                                pass
+                        break
+    s = fb_subnet.strip().split("/", 1)[0].rstrip(".")
+    parts = s.split(".")
+    if len(parts) == 4:
+        s = ".".join(parts[:3])
+    try:
+        return ipaddress.IPv4Network(f"{s}.0/24", strict=False)
+    except ValueError:
+        return ipaddress.IPv4Network("10.8.1.0/24")
+
+
+def get_private_v4_nets():
+    nets = list(BASE_PRIV_V4)
+    vpn_net = get_server_vpn_v4_net()
+    if not any(vpn_net.subnet_of(p) for p in nets):
+        nets.append(vpn_net)
+    return nets
+
+
+def is_private_v4_net(net: ipaddress.IPv4Network, priv_nets=None) -> bool:
+    if priv_nets is None:
+        priv_nets = get_private_v4_nets()
+    return any(net.subnet_of(p) for p in priv_nets)
+
+
+def is_private_v4_ip(ip_obj: ipaddress.IPv4Address, priv_nets=None) -> bool:
+    if priv_nets is None:
+        priv_nets = get_private_v4_nets()
+    return any(ip_obj in p for p in priv_nets)
+
+
+def is_private_v6_ip(ip_obj: ipaddress.IPv6Address) -> bool:
+    return any(ip_obj in p for p in BASE_PRIV_V6)
+
+
+def parse_target(raw_tok: str, require_private: bool = True, priv_nets=None):
+    """Parse and validate a <target> token.
+    Returns (canonical_str, net_cidr_str, port_or_None, protos_tuple).
+    protos_tuple is () for all protocols, ('tcp',), ('udp',), or ('tcp', 'udp').
+    """
+    tok = raw_tok.strip()
+    if not tok or any(c.isspace() for c in tok):
+        raise ValueError(f"Invalid empty or whitespace target '{raw_tok}'.")
+
+    # Reject IPv6 literals or multiple colons
+    if tok.count(":") > 1:
+        raise ValueError(
+            f"Invalid target '{raw_tok}'. Expected IPv4/CIDR[:port[/tcp|/udp]] (e.g. 192.168.1.50, 192.168.2.0/24, 192.168.1.50:8096/tcp)."
+        )
+
+    port = None
+    protos = ()
+    if ":" in tok:
+        addr_part, port_proto = tok.split(":", 1)
+        if not addr_part or not port_proto:
+            raise ValueError(f"Invalid target '{raw_tok}'.")
+        if "/" in port_proto:
+            port_str, proto_str = port_proto.split("/", 1)
+            proto_lc = proto_str.lower()
+            if proto_lc not in ("tcp", "udp"):
+                raise ValueError(
+                    f"Invalid protocol '{proto_str}' in target '{raw_tok}' (only 'tcp' or 'udp' allowed)."
+                )
+            protos = (proto_lc,)
+        else:
+            port_str = port_proto
+            protos = ("tcp", "udp")
+
+        if "-" in port_str or "," in port_str:
+            raise ValueError(
+                f"Port ranges or lists are not supported in '{raw_tok}' (specify a single port 1-65535)."
+            )
+        if not port_str.isdigit():
+            raise ValueError(f"Invalid port '{port_str}' in target '{raw_tok}'.")
+        port = int(port_str)
+        if port < 1 or port > 65535:
+            raise ValueError(f"Port '{port}' out of range (1-65535) in target '{raw_tok}'.")
+    else:
+        addr_part = tok
+
+    if "/" in addr_part:
+        ip_str, pfx_str = addr_part.split("/", 1)
+        if not pfx_str.isdigit():
+            raise ValueError(
+                f"Invalid CIDR mask '/{pfx_str}' in target '{raw_tok}' (protocol requires a port, e.g. {ip_str}:80/{pfx_str})."
+            )
+        pfx = int(pfx_str)
+        if pfx == 0:
+            raise ValueError(
+                f"Target '{raw_tok}' (/0) is not allowed (use '-full' for full LAN access; public WAN traffic is already allowed by default)."
+            )
+        if pfx < 1 or pfx > 32:
+            raise ValueError(f"Invalid CIDR prefix '/{pfx_str}' in target '{raw_tok}'.")
+        try:
+            ip_obj = ipaddress.IPv4Address(ip_str)
+        except ValueError:
+            raise ValueError(f"Invalid IPv4 address '{ip_str}' in target '{raw_tok}'.")
+        net = ipaddress.IPv4Network(f"{ip_obj}/{pfx}", strict=False)
+    else:
+        try:
+            ip_obj = ipaddress.IPv4Address(addr_part)
+        except ValueError:
+            raise ValueError(f"Invalid IPv4 address '{addr_part}' in target '{raw_tok}'.")
+        net = ipaddress.IPv4Network(f"{ip_obj}/32", strict=False)
+
+    if require_private and not is_private_v4_net(net, priv_nets):
+        raise ValueError(
+            f"Target '{raw_tok}' is outside private LAN ranges (public WAN traffic is already allowed by default)."
+        )
+
+    net_cidr = f"{net.network_address}/{net.prefixlen}"
+    if port is None:
+        canon = net_cidr
+    else:
+        host_or_cidr = str(net.network_address) if net.prefixlen == 32 else net_cidr
+        if protos == ("tcp", "udp"):
+            canon = f"{host_or_cidr}:{port}"
+        else:
+            canon = f"{host_or_cidr}:{port}/{protos[0]}"
+    return canon, net_cidr, port, protos
+
+
+def parse_server_peers():
+    """Return list of dicts: {status, name, pubkey, ipv4, ipv6_list} in server conf."""
+    peers = []
+    if not os.path.isfile(srv_conf):
+        return peers
+
+    in_peer = False
+    mode = ""
+    status = ""
+    name = ""
+    pub = ""
+    ipv4 = ""
+    ipv6_list = []
+    pending_name = ""
+    pending_status = ""
+
+    def flush():
+        nonlocal in_peer, mode, status, name, pub, ipv4, ipv6_list, pending_name, pending_status
+        if in_peer and name:
+            peers.append({
+                "status": status,
+                "name": name,
+                "pubkey": pub,
+                "ipv4": ipv4,
+                "ipv6_list": list(ipv6_list),
+            })
+        in_peer = False
+        mode = ""
+        status = ""
+        name = ""
+        pub = ""
+        ipv4 = ""
+        ipv6_list = []
+        pending_name = ""
+        pending_status = ""
+
+    re_begin = re.compile(r"^### begin ([A-Za-z0-9_-]+) ###[ \t]*$")
+    re_end = re.compile(r"^### end [A-Za-z0-9_-]+ ###[ \t]*$")
+    re_dbegin = re.compile(r"^#\[disabled\] ### begin ([A-Za-z0-9_-]+) ###[ \t]*$")
+    re_dend = re.compile(r"^#\[disabled\] ### end [A-Za-z0-9_-]+ ###[ \t]*$")
+    re_leg = re.compile(r"^# ([A-Za-z0-9_-]+)[ \t]*$")
+    re_dleg = re.compile(r"^# \[DISABLED\] ([A-Za-z0-9_-]+)[ \t]*$")
+
+    with open(srv_conf, "r", encoding="utf-8", errors="replace") as fh:
+        for raw in fh:
+            line = raw.rstrip("\r\n")
+            m = re_begin.match(line)
+            if m:
+                flush()
+                in_peer, mode, status, name = True, "pivpn", "enabled", m.group(1)
+                continue
+            if re_end.match(line):
+                if mode == "pivpn":
+                    flush()
+                continue
+            m = re_dbegin.match(line)
+            if m:
+                flush()
+                in_peer, mode, status, name = True, "pivpn_disabled", "disabled", m.group(1)
+                continue
+            if re_dend.match(line):
+                if mode == "pivpn_disabled":
+                    flush()
+                continue
+            if not line.startswith("# [DISABLED] "):
+                m = re_leg.match(line)
+                if m:
+                    if mode in ("legacy", "legacy_disabled"):
+                        flush()
+                    if not in_peer:
+                        pending_name = m.group(1)
+                        pending_status = "enabled"
+                    continue
+            m = re_dleg.match(line)
+            if m:
+                if mode in ("legacy", "legacy_disabled"):
+                    flush()
+                if not in_peer:
+                    pending_name = m.group(1)
+                    pending_status = "disabled"
+                continue
+            if re.match(r"^\[Peer\][ \t]*$", line):
+                if not in_peer and pending_name and pending_status == "enabled":
+                    in_peer, mode, status, name = True, "legacy", "enabled", pending_name
+                    pending_name = pending_status = ""
+                continue
+            if re.match(r"^#DISABLED# \[Peer\][ \t]*$", line):
+                if not in_peer and pending_name and pending_status == "disabled":
+                    in_peer, mode, status, name = True, "legacy_disabled", "disabled", pending_name
+                    pending_name = pending_status = ""
+                continue
+            pending_name = pending_status = ""
+            if not line.strip() or line.startswith("["):
+                if mode in ("legacy", "legacy_disabled"):
+                    flush()
+                continue
+            if in_peer:
+                pline = line
+                if mode == "pivpn_disabled":
+                    if not pline.startswith("#[disabled] "):
+                        continue
+                    pline = pline[len("#[disabled] "):]
+                elif mode == "legacy_disabled":
+                    if not pline.startswith("#DISABLED# "):
+                        flush()
+                        continue
+                    pline = pline[len("#DISABLED# "):]
+                pline = re.sub(r"[ \t]*#.*$", "", pline).strip()
+                if re.match(r"^PublicKey[ \t]*=", pline):
+                    pub = pline.split("=", 1)[1].strip()
+                elif re.match(r"^AllowedIPs[ \t]*=", pline):
+                    a_val = pline.split("=", 1)[1].strip()
+                    for tok in a_val.split(","):
+                        tok = tok.strip()
+                        if not tok:
+                            continue
+                        if ":" in tok:
+                            try:
+                                v6n = ipaddress.IPv6Network(tok, strict=False)
+                                ipv6_list.append(f"{v6n.network_address}/{v6n.prefixlen}")
+                            except ValueError:
+                                pass
+                        elif not ipv4:
+                            ip_only = tok.split("/", 1)[0].strip()
+                            try:
+                                ipv4 = str(ipaddress.IPv4Address(ip_only))
+                            except ValueError:
+                                pass
+    flush()
+    return peers
+
+
+def sort_peers(peers):
+    def key_fn(p):
+        if p["ipv4"]:
+            try:
+                return (0, int(ipaddress.IPv4Address(p["ipv4"])), p["name"])
+            except ValueError:
+                pass
+        return (1, 0xFFFFFFFF, p["name"])
+    return sorted(peers, key=key_fn)
+
+
+def resolve_client_conf_path(client_name: str) -> str:
+    low = client_name.lower()
+    if low in ("setupvars", "server", iface.lower()):
+        return ""
+    p1 = os.path.join(configs_dir, f"{client_name}.conf")
+    if os.path.isfile(p1) and not os.path.islink(p1):
+        return p1
+    p2 = os.path.join(base_dir, f"{client_name}.conf")
+    if (
+        os.path.isfile(p2)
+        and not os.path.islink(p2)
+        and os.path.abspath(p2) != os.path.abspath(sv_path or "")
+        and os.path.abspath(p2) != os.path.abspath(srv_conf)
+    ):
+        return p2
+    return ""
+
+
+def get_client_internal_dns(client_name: str, priv_nets):
+    """Return (internal_v4_list, internal_v6_list).
+    Reads DNS = from client .conf if file exists; falls back to setupVars DNS1/DNS2 ONLY when .conf is missing.
+    """
+    cpath = resolve_client_conf_path(client_name)
+    raw_tokens = []
+    if cpath:
+        in_i = False
+        with open(cpath, "r", encoding="utf-8", errors="replace") as f:
+            for raw in f:
+                s = raw.strip()
+                if re.match(r"^\[Interface\](\s*#.*)?$", s, re.IGNORECASE):
+                    in_i = True
+                    continue
+                if s.startswith("["):
+                    in_i = False
+                    continue
+                if in_i:
+                    clean = re.sub(r"[ \t]*#.*$", "", s).strip()
+                    if re.match(r"^DNS[ \t]*=", clean, re.IGNORECASE):
+                        val = clean.split("=", 1)[1].strip()
+                        for t in val.split(","):
+                            if t.strip():
+                                raw_tokens.append(t.strip())
+    else:
+        for fb in (fb_dns1, fb_dns2):
+            for t in fb.split(","):
+                if t.strip():
+                    raw_tokens.append(t.strip())
+
+    v4_out = []
+    v6_out = []
+    for tok in raw_tokens:
+        # Strip optional :53 if someone wrote IP:53 in DNS
+        cand = tok
+        if cand.count(":") == 1 and cand.rsplit(":", 1)[1].isdigit():
+            cand = cand.rsplit(":", 1)[0]
+        try:
+            ip4 = ipaddress.IPv4Address(cand)
+            if is_private_v4_ip(ip4, priv_nets):
+                s4 = str(ip4)
+                if s4 not in v4_out:
+                    v4_out.append(s4)
+            continue
+        except ValueError:
+            pass
+        try:
+            ip6 = ipaddress.IPv6Address(cand.strip("[]"))
+            if is_private_v6_ip(ip6):
+                s6 = str(ip6)
+                if s6 not in v6_out:
+                    v6_out.append(s6)
+        except ValueError:
+            pass
+    return v4_out, v6_out
+
+
+def get_fallback_internal_dns_v4(priv_nets):
+    out = []
+    for fb in (fb_dns1, fb_dns2):
+        for tok in fb.split(","):
+            tok = tok.strip()
+            if not tok:
+                continue
+            if tok.count(":") == 1 and tok.rsplit(":", 1)[1].isdigit():
+                tok = tok.rsplit(":", 1)[0]
+            try:
+                ip4 = ipaddress.IPv4Address(tok)
+                if is_private_v4_ip(ip4, priv_nets) and str(ip4) not in out:
+                    out.append(str(ip4))
+            except ValueError:
+                pass
+    return out
+
+
+def merge_target_into_list(existing_targets, new_raw: str, priv_nets):
+    """Merge validated new_raw into existing_targets (list of canonical target strings).
+    Collapses <host>:<port>/tcp + <host>:<port>/udp into <host>:<port>.
+    """
+    canon, net_cidr, port, protos = parse_target(new_raw, require_private=True, priv_nets=priv_nets)
+    parsed = [parse_target(t, require_private=False, priv_nets=priv_nets) for t in existing_targets]
+
+    if port is None:
+        if any(p[0] == canon for p in parsed):
+            return list(existing_targets), False
+        return list(existing_targets) + [canon], True
+
+    # Port-specific target: check existing entries with same net_cidr and port
+    existing_protos = set()
+    match_indices = []
+    for idx, (c_str, c_net, c_port, c_protos) in enumerate(parsed):
+        if c_net == net_cidr and c_port == port:
+            existing_protos.update(c_protos)
+            match_indices.append(idx)
+
+    merged_protos = existing_protos | set(protos)
+    if merged_protos == existing_protos and match_indices:
+        return list(existing_targets), False
+
+    host_or_cidr = net_cidr[:-3] if net_cidr.endswith("/32") else net_cidr
+    if "tcp" in merged_protos and "udp" in merged_protos:
+        merged_str = f"{host_or_cidr}:{port}"
+    else:
+        only_p = "tcp" if "tcp" in merged_protos else "udp"
+        merged_str = f"{host_or_cidr}:{port}/{only_p}"
+
+    if not match_indices:
+        return list(existing_targets) + [merged_str], True
+
+    out = []
+    replaced = False
+    for idx, t in enumerate(existing_targets):
+        if idx in match_indices:
+            if not replaced:
+                out.append(merged_str)
+                replaced = True
+        else:
+            out.append(t)
+    return out, True
+
+
+def remove_target_from_list(existing_targets, rem_raw: str, priv_nets):
+    """Remove rem_raw from existing_targets. Supports splitting <ip>:<port> when /tcp or /udp is denied."""
+    canon, net_cidr, port, protos = parse_target(rem_raw, require_private=False, priv_nets=priv_nets)
+    parsed = [parse_target(t, require_private=False, priv_nets=priv_nets) for t in existing_targets]
+
+    if port is None:
+        new_list = [existing_targets[i] for i, p in enumerate(parsed) if p[0] != canon]
+        if len(new_list) == len(existing_targets):
+            raise KeyError(f"Target '{rem_raw}' is not in the client's whitelist.")
+        return new_list
+
+    changed = False
+    out = []
+    host_or_cidr = net_cidr[:-3] if net_cidr.endswith("/32") else net_cidr
+    for idx, (c_str, c_net, c_port, c_protos) in enumerate(parsed):
+        if c_net == net_cidr and c_port == port:
+            rem_set = set(protos)
+            cur_set = set(c_protos)
+            if not (cur_set & rem_set):
+                out.append(existing_targets[idx])
+                continue
+            changed = True
+            leftover = cur_set - rem_set
+            if leftover:
+                only_p = "tcp" if "tcp" in leftover else "udp"
+                out.append(f"{host_or_cidr}:{port}/{only_p}")
+        else:
+            out.append(existing_targets[idx])
+
+    if not changed:
+        raise KeyError(f"Target '{rem_raw}' is not in the client's whitelist.")
+    return out
+
+
+def load_lan_conf(strict: bool = False):
+    """Return (default_policy, client_order, rules_map).
+    rules_map[client] = {'mode': 'full', 'targets': []} or {'mode': 'limited', 'targets': [...]}
+    If lan_conf does not exist:
+      - If srv_conf exists -> default='allow' (upgrade transition fallback)
+      - Else -> default='deny'
+    """
+    priv_nets = get_private_v4_nets()
+    if not os.path.exists(lan_conf):
+        fallback_pol = "allow" if os.path.isfile(srv_conf) else "deny"
+        return fallback_pol, [], {}
+    if os.path.islink(lan_conf):
+        die(f"Refusing to read symlink '{lan_conf}'.")
+
+    default_pol = None
+    client_order = []
+    rules_map = {}
+
+    with open(lan_conf, "r", encoding="utf-8", errors="replace") as f:
+        for lineno, raw in enumerate(f, 1):
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if default_pol is None and line.startswith("default="):
+                val = line.split("=", 1)[1].strip().lower()
+                if val not in ("deny", "allow"):
+                    if strict:
+                        raise ValueError(f"{lan_conf}:{lineno}: invalid default policy '{val}' (expected deny or allow)")
+                    die(f"Invalid default policy '{val}' in {lan_conf}:{lineno} (expected 'deny' or 'allow').")
+                default_pol = val
+                continue
+            if line.startswith("default="):
+                if strict:
+                    raise ValueError(f"{lan_conf}:{lineno}: duplicate default= directive")
+                die(f"Duplicate 'default=' line in {lan_conf}:{lineno}.")
+
+            parts = line.split()
+            if len(parts) < 2:
+                if strict:
+                    raise ValueError(f"{lan_conf}:{lineno}: malformed rule '{line}'")
+                die(f"Malformed rule in {lan_conf}:{lineno}: '{line}'.")
+
+            cname = parts[0]
+            if (
+                not VALID_CLIENT_RE.match(cname)
+                or cname.startswith("-")
+                or cname.isdigit()
+                or cname.lower() in ("server", "setupvars")
+            ):
+                if strict:
+                    raise ValueError(f"{lan_conf}:{lineno}: invalid client name '{cname}'")
+                die(f"Invalid client name '{cname}' in {lan_conf}:{lineno}.")
+
+            if cname not in rules_map:
+                client_order.append(cname)
+                rules_map[cname] = {"mode": "limited", "targets": []}
+
+            if len(parts) == 2 and parts[1] == "full":
+                rules_map[cname] = {"mode": "full", "targets": []}
+            else:
+                if "full" in parts[1:]:
+                    if strict:
+                        raise ValueError(f"{lan_conf}:{lineno}: cannot mix 'full' with specific targets")
+                    die(f"Cannot combine 'full' with targets in {lan_conf}:{lineno}.")
+                if rules_map[cname]["mode"] == "full":
+                    rules_map[cname] = {"mode": "limited", "targets": []}
+                cur_t = rules_map[cname]["targets"]
+                for raw_t in parts[1:]:
+                    try:
+                        # On load, require syntax validity (don't reject if subnet changed slightly, except in strict restore if invalid syntax)
+                        cur_t, _ = merge_target_into_list_allow_any_v4(cur_t, raw_t, priv_nets, strict_private=False)
+                    except ValueError as e:
+                        if strict:
+                            raise ValueError(f"{lan_conf}:{lineno}: {e}")
+                        die(f"{lan_conf}:{lineno}: {e}")
+                rules_map[cname]["targets"] = cur_t
+
+    if default_pol is None:
+        if strict:
+            raise ValueError(f"{lan_conf}: missing 'default=deny' or 'default=allow' header")
+        default_pol = "allow" if os.path.isfile(srv_conf) else "deny"
+
+    # Drop any empty limited entries
+    cleaned_order = []
+    cleaned_map = {}
+    for c in client_order:
+        entry = rules_map[c]
+        if entry["mode"] == "full" or entry["targets"]:
+            cleaned_order.append(c)
+            cleaned_map[c] = entry
+
+    return default_pol, cleaned_order, cleaned_map
+
+
+def merge_target_into_list_allow_any_v4(existing_targets, new_raw: str, priv_nets, strict_private: bool = False):
+    canon, net_cidr, port, protos = parse_target(new_raw, require_private=strict_private, priv_nets=priv_nets)
+    parsed = [parse_target(t, require_private=False, priv_nets=priv_nets) for t in existing_targets]
+    if port is None:
+        if any(p[0] == canon for p in parsed):
+            return list(existing_targets), False
+        return list(existing_targets) + [canon], True
+    existing_protos = set()
+    match_indices = []
+    for idx, (_, c_net, c_port, c_protos) in enumerate(parsed):
+        if c_net == net_cidr and c_port == port:
+            existing_protos.update(c_protos)
+            match_indices.append(idx)
+    merged_protos = existing_protos | set(protos)
+    if merged_protos == existing_protos and match_indices:
+        return list(existing_targets), False
+    host_or_cidr = net_cidr[:-3] if net_cidr.endswith("/32") else net_cidr
+    if "tcp" in merged_protos and "udp" in merged_protos:
+        merged_str = f"{host_or_cidr}:{port}"
+    else:
+        only_p = "tcp" if "tcp" in merged_protos else "udp"
+        merged_str = f"{host_or_cidr}:{port}/{only_p}"
+    if not match_indices:
+        return list(existing_targets) + [merged_str], True
+    out = []
+    replaced = False
+    for idx, t in enumerate(existing_targets):
+        if idx in match_indices:
+            if not replaced:
+                out.append(merged_str)
+                replaced = True
+        else:
+            out.append(t)
+    return out, True
+
+
+def save_lan_conf(default_pol: str, client_order, rules_map):
+    if os.path.islink(lan_conf):
+        die(f"Refusing to write symlink '{lan_conf}'.")
+    parent = os.path.dirname(lan_conf) or "."
+    os.makedirs(parent, mode=0o700, exist_ok=True)
+    lines = [f"default={default_pol}"]
+    for cname in client_order:
+        entry = rules_map.get(cname)
+        if not entry:
+            continue
+        if entry["mode"] == "full":
+            lines.append(f"{cname} full")
+        else:
+            for t in entry["targets"]:
+                lines.append(f"{cname} {t}")
+    payload = ("\n".join(lines) + "\n").encode("utf-8")
+
+    fd, tmp_path = tempfile.mkstemp(prefix=".lan-access.conf.", dir=parent)
+    try:
+        os.fchmod(fd, 0o600)
+        if os.geteuid() == 0:
+            try:
+                os.fchown(fd, 0, 0)
+            except OSError:
+                pass
+        with os.fdopen(fd, "wb") as out:
+            out.write(payload)
+        if os.path.islink(lan_conf):
+            os.unlink(tmp_path)
+            die(f"Refusing to overwrite symlink '{lan_conf}'.")
+        os.replace(tmp_path, lan_conf)
+    except Exception:
+        if os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
+def build_v4_rules(default_pol: str, rules_map, sorted_peers, priv_nets):
+    """Return list of canonical iptables rule suffix strings (after '-A <CHAIN> ')."""
+    if default_pol == "allow":
+        return []
+
+    rules = ["-m conntrack --ctstate RELATED,ESTABLISHED -j RETURN"]
+
+    # Rule 2: Internal DNS Auto-Allow (enabled peers only)
+    for p in sorted_peers:
+        if p["status"] != "enabled" or not p["ipv4"]:
+            continue
+        dns_v4, _ = get_client_internal_dns(p["name"], priv_nets)
+        for dip in dns_v4:
+            rules.append(f"-s {p['ipv4']}/32 -d {dip}/32 -p udp -m udp --dport 53 -j RETURN")
+            rules.append(f"-s {p['ipv4']}/32 -d {dip}/32 -p tcp -m tcp --dport 53 -j RETURN")
+
+    # Rule 3: Client Whitelist (enabled peers only)
+    for p in sorted_peers:
+        if p["status"] != "enabled" or not p["ipv4"]:
+            continue
+        entry = rules_map.get(p["name"])
+        if not entry:
+            continue
+        src = f"{p['ipv4']}/32"
+        if entry["mode"] == "full":
+            rules.append(f"-s {src} -j RETURN")
+        else:
+            for t in entry["targets"]:
+                _, net_cidr, port, protos = parse_target(t, require_private=False, priv_nets=priv_nets)
+                if port is None:
+                    rules.append(f"-s {src} -d {net_cidr} -j RETURN")
+                else:
+                    for pr in protos:
+                        rules.append(f"-s {src} -d {net_cidr} -p {pr} -m {pr} --dport {port} -j RETURN")
+
+    # Rule 4: Deny All Private Ranges
+    for pnet in priv_nets:
+        rules.append(f"-d {pnet.with_prefixlen} -j REJECT --reject-with icmp-admin-prohibited")
+
+    return rules
+
+
+def build_v6_rules(default_pol: str, rules_map, sorted_peers, priv_nets):
+    """Return list of canonical ip6tables rule suffix strings (after '-A <CHAIN> ')."""
+    if default_pol == "allow":
+        return []
+
+    rules = ["-m conntrack --ctstate RELATED,ESTABLISHED -j RETURN"]
+
+    # Internal IPv6 DNS Auto-Allow (if peer has ULA & private IPv6 DNS)
+    for p in sorted_peers:
+        if p["status"] != "enabled" or not p["ipv6_list"]:
+            continue
+        _, dns_v6 = get_client_internal_dns(p["name"], priv_nets)
+        if not dns_v6:
+            continue
+        for src6 in p["ipv6_list"]:
+            for dip6 in dns_v6:
+                rules.append(f"-s {src6} -d {dip6}/128 -p udp -m udp --dport 53 -j RETURN")
+                rules.append(f"-s {src6} -d {dip6}/128 -p tcp -m tcp --dport 53 -j RETURN")
+
+    # Full-access client IPv6 allow (allows host-local ULA INPUT; FORWARD still hits IPv6 leak-block REJECT when PIAWG_IPV6_BLOCK=1)
+    for p in sorted_peers:
+        if p["status"] != "enabled" or not p["ipv6_list"]:
+            continue
+        entry = rules_map.get(p["name"])
+        if entry and entry["mode"] == "full":
+            for src6 in p["ipv6_list"]:
+                rules.append(f"-s {src6} -j RETURN")
+
+    for pnet6 in BASE_PRIV_V6:
+        rules.append(f"-d {pnet6.with_prefixlen} -j REJECT --reject-with icmp6-adm-prohibited")
+
+    return rules
+
+
+def parse_iptables_rule_tuple(rule_body: str, is_v6: bool = False):
+    """Normalize an iptables -S rule body (after '-A CHAIN ') into a hashable semantic tuple."""
+    toks = rule_body.strip().split()
+    src = ""
+    dst = ""
+    in_if = ""
+    out_if = ""
+    proto = ""
+    dport = ""
+    ctstate = frozenset()
+    target = ""
+    reject_with = ""
+
+    i = 0
+    while i < len(toks):
+        t = toks[i]
+        if t == "-s" and i + 1 < len(toks):
+            net_cls = ipaddress.IPv6Network if is_v6 else ipaddress.IPv4Network
+            src = net_cls(toks[i + 1], strict=False).with_prefixlen
+            i += 2
+        elif t == "-d" and i + 1 < len(toks):
+            net_cls = ipaddress.IPv6Network if is_v6 else ipaddress.IPv4Network
+            dst = net_cls(toks[i + 1], strict=False).with_prefixlen
+            i += 2
+        elif t == "-i" and i + 1 < len(toks):
+            in_if = toks[i + 1]
+            i += 2
+        elif t == "-o" and i + 1 < len(toks):
+            out_if = toks[i + 1]
+            i += 2
+        elif t == "-p" and i + 1 < len(toks):
+            proto = toks[i + 1].lower()
+            i += 2
+        elif t == "-m" and i + 1 < len(toks):
+            i += 2
+        elif t == "--dport" and i + 1 < len(toks):
+            dport = str(int(toks[i + 1]))
+            i += 2
+        elif t in ("--ctstate", "--state") and i + 1 < len(toks):
+            ctstate = frozenset(x.strip().upper() for x in toks[i + 1].split(",") if x.strip())
+            i += 2
+        elif t == "-j" and i + 1 < len(toks):
+            target = toks[i + 1]
+            i += 2
+        elif t == "--reject-with" and i + 1 < len(toks):
+            reject_with = toks[i + 1]
+            i += 2
+        else:
+            # Unknown extra flag: preserve raw token so unexpected constraints do not false-match
+            target = f"{target}|RAW:{t}"
+            i += 1
+
+    return (src, dst, in_if, out_if, proto, dport, ctstate, target, reject_with)
+
+
+cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+args = sys.argv[2:]
+
+if cmd == "ensure-init":
+    mode_if_missing = args[0] if args else ("allow" if os.path.isfile(srv_conf) else "deny")
+    if mode_if_missing not in ("deny", "allow"):
+        die(f"Invalid initial mode '{mode_if_missing}'.")
+    if not os.path.exists(lan_conf):
+        save_lan_conf(mode_if_missing, [], {})
+    else:
+        load_lan_conf(strict=False)
+    sys.exit(0)
+
+if cmd == "get-default":
+    default_pol, _, _ = load_lan_conf(strict=False)
+    print(default_pol)
+    sys.exit(0)
+
+if cmd == "lockout-status":
+    default_pol, _, rules_map = load_lan_conf(strict=False)
+    peers = parse_server_peers()
+    if not peers:
+        print("no_peers")
+    elif any(p["status"] == "enabled" and rules_map.get(p["name"], {}).get("mode") == "full" for p in peers):
+        print("has_enabled_full")
+    else:
+        print("lockout_risk")
+    sys.exit(0)
+
+if cmd == "overview":
+    default_pol, _, rules_map = load_lan_conf(strict=False)
+    priv_nets = get_private_v4_nets()
+    peers = sort_peers(parse_server_peers())
+
+    if default_pol == "deny":
+        print("Default Policy: deny (WAN-only)")
+    else:
+        print("Default Policy: allow (isolation paused)")
+
+    internal_dns_all = []
+    if peers:
+        for p in peers:
+            d4, d6 = get_client_internal_dns(p["name"], priv_nets)
+            for d in d4:
+                tok = f"{d}:53"
+                if tok not in internal_dns_all:
+                    internal_dns_all.append(tok)
+            for d in d6:
+                tok = f"[{d}]:53"
+                if tok not in internal_dns_all:
+                    internal_dns_all.append(tok)
+    else:
+        for d in get_fallback_internal_dns_v4(priv_nets):
+            tok = f"{d}:53"
+            if tok not in internal_dns_all:
+                internal_dns_all.append(tok)
+
+    print(f"DNS (internal): {', '.join(internal_dns_all) if internal_dns_all else 'none'}")
+    print("")
+
+    rows = []
+    for p in peers:
+        cname = p["name"]
+        cip = p["ipv4"] or "-"
+        entry = rules_map.get(cname)
+        if p["status"] == "disabled":
+            access_col = "disabled"
+            if not entry:
+                allowed_col = "-"
+            elif entry["mode"] == "full":
+                allowed_col = "all LAN (saved)"
+            else:
+                allowed_col = f"{', '.join(entry['targets'])} (saved)"
+        elif default_pol == "allow":
+            access_col = "open"
+            if not entry:
+                allowed_col = "-"
+            elif entry["mode"] == "full":
+                allowed_col = "all LAN (saved)"
+            else:
+                allowed_col = f"{', '.join(entry['targets'])} (saved)"
+        else:
+            if not entry:
+                access_col = "WAN-only"
+                allowed_col = "-"
+            elif entry["mode"] == "full":
+                access_col = "full"
+                allowed_col = "all LAN"
+            else:
+                access_col = "limited"
+                allowed_col = ", ".join(entry["targets"])
+        rows.append((cname, cip, access_col, allowed_col))
+
+    w1 = max([len("Client"), 10] + [len(r[0]) for r in rows]) + 3
+    w2 = max([len("IP"), 9] + [len(r[1]) for r in rows]) + 3
+    w3 = max([len("LAN Access"), 10] + [len(r[2]) for r in rows]) + 3
+    print(f"{'Client':<{w1}}{'IP':<{w2}}{'LAN Access':<{w3}}Allowed")
+    for r in rows:
+        print(f"{r[0]:<{w1}}{r[1]:<{w2}}{r[2]:<{w3}}{r[3]}")
+    sys.exit(0)
+
+if cmd == "detail":
+    if not args:
+        die("Missing client name.")
+    target_client = args[0]
+    default_pol, _, rules_map = load_lan_conf(strict=False)
+    priv_nets = get_private_v4_nets()
+    peers = parse_server_peers()
+    peer = next((p for p in peers if p["name"] == target_client), None)
+    if peer is None:
+        die(f"Client '{target_client}' not found.")
+
+    entry = rules_map.get(target_client)
+    if peer["status"] == "disabled":
+        access_str = "disabled"
+        if not entry:
+            allowed_str = "none"
+        elif entry["mode"] == "full":
+            allowed_str = "all LAN (saved)"
+        else:
+            allowed_str = f"{', '.join(entry['targets'])} (saved)"
+    elif default_pol == "allow":
+        access_str = "open (isolation paused)"
+        if not entry:
+            allowed_str = "none"
+        elif entry["mode"] == "full":
+            allowed_str = "all LAN (saved)"
+        else:
+            allowed_str = f"{', '.join(entry['targets'])} (saved)"
+    else:
+        if not entry:
+            access_str = "WAN-only"
+            allowed_str = "none"
+        elif entry["mode"] == "full":
+            access_str = "full"
+            allowed_str = "all LAN"
+        else:
+            access_str = "limited"
+            allowed_str = ", ".join(entry["targets"])
+
+    d4, d6 = get_client_internal_dns(target_client, priv_nets)
+    dns_items = [f"{d}:53/tcp,udp" for d in d4] + [f"[{d}]:53/tcp,udp" for d in d6]
+    dns_str = ", ".join(dns_items) if dns_items else "none"
+
+    print(f"{'Client:':<16}{peer['name']}")
+    print(f"{'IP:':<16}{peer['ipv4'] or '-'}")
+    print(f"{'LAN Access:':<16}{access_str}")
+    print(f"{'Allowed:':<16}{allowed_str}")
+    print(f"{'DNS (internal):':<16}{dns_str}")
+    sys.exit(0)
+
+if cmd == "list-compact":
+    default_pol, _, rules_map = load_lan_conf(strict=False)
+    peers = parse_server_peers()
+    for p in peers:
+        cname = p["name"]
+        entry = rules_map.get(cname)
+        if default_pol == "allow":
+            label = "LAN: open"
+        elif not entry:
+            label = "WAN-only"
+        elif entry["mode"] == "full":
+            label = "LAN: full"
+        else:
+            label = f"LAN: {len(entry['targets'])} allowed"
+        print(f"{cname}\t{label}")
+    sys.exit(0)
+
+if cmd == "client-targets":
+    if not args:
+        sys.exit(1)
+    cname = args[0]
+    _, _, rules_map = load_lan_conf(strict=False)
+    entry = rules_map.get(cname)
+    if entry and entry["mode"] == "full":
+        print("__FULL__")
+    elif entry and entry["targets"]:
+        for t in entry["targets"]:
+            print(t)
+    sys.exit(0)
+
+if cmd == "set-full":
+    quiet = False
+    if args and args[0] == "--quiet":
+        quiet = True
+        args = args[1:]
+    if not args:
+        die("Missing client name for -full.")
+    cname = args[0]
+    peers = parse_server_peers()
+    if not any(p["name"] == cname for p in peers):
+        die(f"Client '{cname}' not found.")
+
+    default_pol, client_order, rules_map = load_lan_conf(strict=False)
+    prev = rules_map.get(cname)
+    had_specific = bool(prev and prev["mode"] == "limited" and prev["targets"])
+    if cname not in client_order:
+        client_order.append(cname)
+    rules_map[cname] = {"mode": "full", "targets": []}
+    save_lan_conf(default_pol, client_order, rules_map)
+    if not quiet:
+        if had_specific:
+            print(f"{cname} now has full LAN access (previous specific rules cleared).")
+        else:
+            print(f"{cname} now has full LAN access.")
+        if default_pol == "allow":
+            print("::: Note: Global default policy is 'allow' (isolation paused); saved rule will apply once switched to 'piawg -lan -default deny'.")
+    sys.exit(0)
+
+if cmd == "reset-client":
+    if not args:
+        die("Missing client name for -reset.")
+    cname = args[0]
+    peers = parse_server_peers()
+    if not any(p["name"] == cname for p in peers):
+        die(f"Client '{cname}' not found.")
+
+    default_pol, client_order, rules_map = load_lan_conf(strict=False)
+    client_order = [c for c in client_order if c != cname]
+    rules_map.pop(cname, None)
+    save_lan_conf(default_pol, client_order, rules_map)
+    print(f"{cname} LAN rules cleared (reverted to default WAN-only).")
+    if default_pol == "allow":
+        print("::: Note: Global default policy is 'allow' (isolation paused); client will be WAN-only once switched to 'piawg -lan -default deny'.")
+    sys.exit(0)
+
+if cmd == "remove-client":
+    if not args:
+        sys.exit(0)
+    cname = args[0]
+    if not os.path.exists(lan_conf):
+        sys.exit(0)
+    default_pol, client_order, rules_map = load_lan_conf(strict=False)
+    if cname in rules_map:
+        client_order = [c for c in client_order if c != cname]
+        rules_map.pop(cname, None)
+        save_lan_conf(default_pol, client_order, rules_map)
+    sys.exit(0)
+
+if cmd == "allow-targets":
+    if len(args) < 2:
+        die("Usage: piawg -lan -allow <client> <target...>")
+    cname = args[0]
+    raw_targets = args[1:]
+    peers = parse_server_peers()
+    if not any(p["name"] == cname for p in peers):
+        die(f"Client '{cname}' not found.")
+
+    default_pol, client_order, rules_map = load_lan_conf(strict=False)
+    entry = rules_map.get(cname)
+    if entry and entry["mode"] == "full":
+        die(
+            f'{cname} currently has full LAN access. Run "piawg -lan -reset {cname}" first to allow only specific IPs or ports.'
+        )
+
+    priv_nets = get_private_v4_nets()
+    # Validate all targets first (atomic all-or-nothing)
+    cur_targets = list(entry["targets"]) if entry else []
+    for rt in raw_targets:
+        try:
+            cur_targets, _ = merge_target_into_list(cur_targets, rt, priv_nets)
+        except ValueError as e:
+            die(str(e))
+
+    if cname not in client_order:
+        client_order.append(cname)
+    rules_map[cname] = {"mode": "limited", "targets": cur_targets}
+    save_lan_conf(default_pol, client_order, rules_map)
+    print(f"Updated LAN whitelist for {cname}: {', '.join(cur_targets)}")
+    if default_pol == "allow":
+        print("::: Note: Global default policy is 'allow' (isolation paused); saved rules will apply once switched to 'piawg -lan -default deny'.")
+    sys.exit(0)
+
+if cmd == "deny-targets":
+    if len(args) < 2:
+        die("Usage: piawg -lan -deny <client> <target...>")
+    cname = args[0]
+    raw_targets = args[1:]
+    peers = parse_server_peers()
+    if not any(p["name"] == cname for p in peers):
+        die(f"Client '{cname}' not found.")
+
+    default_pol, client_order, rules_map = load_lan_conf(strict=False)
+    entry = rules_map.get(cname)
+    if entry and entry["mode"] == "full":
+        die(
+            f'{cname} currently has full LAN access. Run "piawg -lan -reset {cname}" first to allow only specific IPs or ports.'
+        )
+    if not entry or not entry["targets"]:
+        die(f"{cname} has no whitelisted LAN targets to remove (currently WAN-only).")
+
+    priv_nets = get_private_v4_nets()
+    cur_targets = list(entry["targets"])
+    for rt in raw_targets:
+        try:
+            cur_targets = remove_target_from_list(cur_targets, rt, priv_nets)
+        except (ValueError, KeyError) as e:
+            msg = e.args[0] if e.args else str(e)
+            die(str(msg))
+
+    if cur_targets:
+        rules_map[cname] = {"mode": "limited", "targets": cur_targets}
+        save_lan_conf(default_pol, client_order, rules_map)
+        print(f"Updated LAN whitelist for {cname}: {', '.join(cur_targets)}")
+    else:
+        client_order = [c for c in client_order if c != cname]
+        rules_map.pop(cname, None)
+        save_lan_conf(default_pol, client_order, rules_map)
+        print(f"Removed last LAN target for {cname} (reverted to WAN-only).")
+    if default_pol == "allow":
+        print("::: Note: Global default policy is 'allow' (isolation paused); updated rules will apply once switched to 'piawg -lan -default deny'.")
+    sys.exit(0)
+
+if cmd == "set-default":
+    if len(args) != 1 or args[0] not in ("deny", "allow"):
+        die("Usage: piawg -lan -default <deny|allow>")
+    new_pol = args[0]
+    _, client_order, rules_map = load_lan_conf(strict=False)
+    save_lan_conf(new_pol, client_order, rules_map)
+    if new_pol == "deny":
+        print("::: Default LAN policy set to: deny (WAN-only; saved client rules active)")
+    else:
+        print("::: Default LAN policy set to: allow (isolation paused; saved client rules preserved)")
+    sys.exit(0)
+
+if cmd == "emit-restore":
+    fam = args[0] if args else "v4"
+    default_pol, _, rules_map = load_lan_conf(strict=False)
+    priv_nets = get_private_v4_nets()
+    sorted_peers = sort_peers(parse_server_peers())
+    if fam == "v4":
+        body_rules = build_v4_rules(default_pol, rules_map, sorted_peers, priv_nets)
+    elif fam == "v6":
+        body_rules = build_v6_rules(default_pol, rules_map, sorted_peers, priv_nets)
+    else:
+        die(f"Unknown address family '{fam}'.")
+
+    print("*filter")
+    print(f":{CHAIN_NAME} - [0:0]")
+    for r in body_rules:
+        print(f"-A {CHAIN_NAME} {r}")
+    print("COMMIT")
+    sys.exit(0)
+
+if cmd == "verify-live":
+    # Reads filter -S dump from PIAWG_LIVE_V4_FILTER (and optional PIAWG_LIVE_V6_FILTER)
+    try:
+        default_pol, _, rules_map = load_lan_conf(strict=True)
+    except ValueError as e:
+        print(f"FAIL:Invalid lan-access.conf ({e})")
+        sys.exit(0)
+
+    v4_dump = os.environ.get("PIAWG_LIVE_V4_FILTER", "")
+    v6_dump = os.environ.get("PIAWG_LIVE_V6_FILTER", "")
+    v6_checked = os.environ.get("PIAWG_LIVE_V6_ACTIVE", "0") == "1"
+
+    if not v4_dump.strip():
+        if default_pol == "allow":
+            print("ALLOW_UNHOOKED")
+        else:
+            print(f"FAIL:Cannot read live iptables filter rules for {CHAIN_NAME}")
+        sys.exit(0)
+
+    def check_dump(dump_txt: str, expected_rules, is_v6: bool):
+        fam_label = "ip6tables" if is_v6 else "iptables"
+        chains_defined = set()
+        chain_rules = {}
+        for raw in dump_txt.splitlines():
+            s = raw.strip()
+            if s.startswith("-N ") or s.startswith("-P "):
+                parts = s.split()
+                if len(parts) >= 2:
+                    chains_defined.add(parts[1])
+            elif s.startswith("-A "):
+                parts = s.split(None, 2)
+                if len(parts) >= 2:
+                    ch = parts[1]
+                    chains_defined.add(ch)
+                    body = parts[2] if len(parts) == 3 else ""
+                    chain_rules.setdefault(ch, []).append(body)
+
+        if default_pol == "allow" and CHAIN_NAME not in chains_defined:
+            # Acceptable if isolation is paused and chain hasn't been instantiated yet
+            return None
+
+        if CHAIN_NAME not in chains_defined:
+            return f"{fam_label} chain {CHAIN_NAME} is missing"
+
+        req_hooks = ["FORWARD", "INPUT"]
+        if "DOCKER-USER" in chains_defined:
+            req_hooks.append("DOCKER-USER")
+
+        if default_pol == "deny":
+            for hch in req_hooks:
+                hrules = chain_rules.get(hch, [])
+                hook_idx = None
+                first_iface_other_idx = None
+                hook_count = 0
+                for idx, rb in enumerate(hrules):
+                    tup = parse_iptables_rule_tuple(rb, is_v6=is_v6)
+                    # tup = (src, dst, in_if, out_if, proto, dport, ctstate, target, reject_with)
+                    if tup == ("", "", iface, "", "", "", frozenset(), CHAIN_NAME, ""):
+                        hook_count += 1
+                        if hook_idx is None:
+                            hook_idx = idx
+                    elif tup[2] == iface:
+                        if first_iface_other_idx is None:
+                            first_iface_other_idx = idx
+                if hook_idx is None:
+                    return f"{fam_label} {hch} hook '-i {iface} -j {CHAIN_NAME}' is missing"
+                if first_iface_other_idx is not None and hook_idx > first_iface_other_idx:
+                    return f"{fam_label} {hch} hook '-i {iface} -j {CHAIN_NAME}' is positioned after another '-i {iface}' rule"
+
+        live_bodies = chain_rules.get(CHAIN_NAME, [])
+        try:
+            live_tuples = [parse_iptables_rule_tuple(b, is_v6=is_v6) for b in live_bodies]
+            exp_tuples = [parse_iptables_rule_tuple(b, is_v6=is_v6) for b in expected_rules]
+        except Exception as e:
+            return f"{fam_label} {CHAIN_NAME} rule parse mismatch ({e})"
+
+        if live_tuples != exp_tuples:
+            return f"{fam_label} {CHAIN_NAME} rules out of sync with lan-access.conf (live={len(live_tuples)}, expected={len(exp_tuples)})"
+        return None
+
+    priv_nets = get_private_v4_nets()
+    sorted_peers = sort_peers(parse_server_peers())
+    exp_v4 = build_v4_rules(default_pol, rules_map, sorted_peers, priv_nets)
+    err_v4 = check_dump(v4_dump, exp_v4, is_v6=False)
+    if err_v4:
+        print(f"FAIL:{err_v4}")
+        sys.exit(0)
+
+    if v6_checked and v6_dump.strip():
+        exp_v6 = build_v6_rules(default_pol, rules_map, sorted_peers, priv_nets)
+        err_v6 = check_dump(v6_dump, exp_v6, is_v6=True)
+        if err_v6:
+            print(f"FAIL:{err_v6}")
+            sys.exit(0)
+
+    print("OK_DENY" if default_pol == "deny" else "OK_ALLOW")
+    sys.exit(0)
+
+die(f"Unknown internal LAN engine command '{cmd}'.")
+PY
+}
+
+ensure_lan_conf() {
+  local default_if_missing="${1:-}"
+  if [[ -z "$default_if_missing" ]]; then
+    if [[ -f "$CONF" ]]; then
+      default_if_missing="allow"
+    else
+      default_if_missing="deny"
+    fi
+  fi
+  run_lan_engine ensure-init "$default_if_missing"
+}
+
+get_lan_default_policy() {
+  run_lan_engine get-default
+}
+
+_resolve_ipt_pair() {
+  # Sets _IPT_CMD and _IPT_RESTORE_CMD (or _IP6T_CMD and _IP6T_RESTORE_CMD)
+  local fam="${1:-4}"
+  if [[ "$fam" == "4" ]]; then
+    _IPT_CMD=""
+    _IPT_RESTORE_CMD=""
+    if command -v iptables &>/dev/null && command -v iptables-restore &>/dev/null; then
+      _IPT_CMD="iptables"
+      _IPT_RESTORE_CMD="iptables-restore"
+    elif command -v iptables-legacy &>/dev/null && command -v iptables-legacy-restore &>/dev/null; then
+      _IPT_CMD="iptables-legacy"
+      _IPT_RESTORE_CMD="iptables-legacy-restore"
+    fi
+  else
+    _IP6T_CMD=""
+    _IP6T_RESTORE_CMD=""
+    if command -v ip6tables &>/dev/null && command -v ip6tables-restore &>/dev/null; then
+      _IP6T_CMD="ip6tables"
+      _IP6T_RESTORE_CMD="ip6tables-restore"
+    elif command -v ip6tables-legacy &>/dev/null && command -v ip6tables-legacy-restore &>/dev/null; then
+      _IP6T_CMD="ip6tables-legacy"
+      _IP6T_RESTORE_CMD="ip6tables-legacy-restore"
+    fi
+  fi
+}
+
+_ensure_lan_jump_hook() {
+  local ipt_bin="$1" hook_chain="$2" target_chain="$3"
+  local dump status
+  dump=$("$ipt_bin" -t filter -S "$hook_chain" 2>/dev/null) || return 0
+
+  status=$(IFACE_ENV="$IFACE" TARG_ENV="$target_chain" HOOK_ENV="$hook_chain" awk '
+    BEGIN {
+      iface = ENVIRON["IFACE_ENV"]
+      targ = ENVIRON["TARG_ENV"]
+      hook = ENVIRON["HOOK_ENV"]
+      rule_idx = 0
+      first_hook = 0
+      first_other_iface = 0
+      dups = ""
+    }
+    $1 == "-A" && $2 == hook {
+      rule_idx++
+      is_exact = ($0 == "-A " hook " -i " iface " -j " targ)
+      if (is_exact) {
+        if (first_hook == 0) {
+          first_hook = rule_idx
+        } else {
+          dups = (dups == "" ? rule_idx : rule_idx " " dups)
+        }
+      } else if ($0 ~ (" -i " iface "([[:space:]]|$)")) {
+        if (first_other_iface == 0) first_other_iface = rule_idx
+      }
+    }
+    END {
+      if (first_hook > 0 && (first_other_iface == 0 || first_hook < first_other_iface)) {
+        print "OK:" dups
+      } else {
+        print "REINSERT"
+      }
+    }
+  ' <<< "$dump")
+
+  if [[ "$status" == OK:* ]]; then
+    local dup_list="${status#OK:}" dnum
+    for dnum in $dup_list; do
+      "$ipt_bin" -t filter -D "$hook_chain" "$dnum" 2>/dev/null || true
+    done
+    return 0
+  fi
+
+  # Insert at position 1 FIRST (zero fail-open window), then prune any lower duplicate hooks in reverse index order
+  "$ipt_bin" -t filter -I "$hook_chain" 1 -i "$IFACE" -j "$target_chain"
+  dump=$("$ipt_bin" -t filter -S "$hook_chain" 2>/dev/null) || return 0
+  local lower_dups dnum
+  lower_dups=$(IFACE_ENV="$IFACE" TARG_ENV="$target_chain" HOOK_ENV="$hook_chain" awk '
+    BEGIN {
+      iface = ENVIRON["IFACE_ENV"]
+      targ = ENVIRON["TARG_ENV"]
+      hook = ENVIRON["HOOK_ENV"]
+      rule_idx = 0
+      seen = 0
+      dups = ""
+    }
+    $1 == "-A" && $2 == hook {
+      rule_idx++
+      if ($0 == "-A " hook " -i " iface " -j " targ) {
+        seen++
+        if (seen > 1) dups = (dups == "" ? rule_idx : rule_idx " " dups)
+      }
+    }
+    END { print dups }
+  ' <<< "$dump")
+  for dnum in $lower_dups; do
+    "$ipt_bin" -t filter -D "$hook_chain" "$dnum" 2>/dev/null || true
+  done
+}
+
+apply_lan_firewall() {
+  ensure_lan_conf
+  if [[ "${PIAWG_SKIP_SYNC:-0}" == "1" && "${PIAWG_TEST_LAN_FIREWALL:-0}" != "1" ]]; then
+    return 0
+  fi
+  if [[ $EUID -ne 0 && "${PIAWG_TEST_LAN_FIREWALL:-0}" != "1" ]]; then
+    return 0
+  fi
+
+  local chain_name="PIAWG_LAN_${IFACE}"
+  local payload_v4
+  payload_v4="$(run_lan_engine emit-restore v4)" || return 1
+
+  _resolve_ipt_pair 4
+  if [[ -z "$_IPT_CMD" || -z "$_IPT_RESTORE_CMD" ]]; then
+    err "iptables / iptables-restore not found; cannot enforce LAN isolation."
+    return 1
+  fi
+
+  printf '%s\n' "$payload_v4" | "$_IPT_RESTORE_CMD" --noflush
+  _ensure_lan_jump_hook "$_IPT_CMD" "INPUT" "$chain_name"
+  _ensure_lan_jump_hook "$_IPT_CMD" "FORWARD" "$chain_name"
+  if "$_IPT_CMD" -t filter -L DOCKER-USER >/dev/null 2>&1; then
+    _ensure_lan_jump_hook "$_IPT_CMD" "DOCKER-USER" "$chain_name"
+  fi
+
+  # IPv6 enforcement (both PIAWG_IPV6_BLOCK=1 and PIAWG_IPV6_BLOCK=0 whenever ip6tables-restore is supported)
+  _resolve_ipt_pair 6
+  if [[ -n "$_IP6T_CMD" && -n "$_IP6T_RESTORE_CMD" ]] && "$_IP6T_CMD" -t filter -S FORWARD >/dev/null 2>&1; then
+    local payload_v6
+    if payload_v6="$(run_lan_engine emit-restore v6 2>/dev/null)"; then
+      if printf '%s\n' "$payload_v6" | "$_IP6T_RESTORE_CMD" --noflush >/dev/null 2>&1; then
+        _ensure_lan_jump_hook "$_IP6T_CMD" "INPUT" "$chain_name"
+        _ensure_lan_jump_hook "$_IP6T_CMD" "FORWARD" "$chain_name"
+        if "$_IP6T_CMD" -t filter -L DOCKER-USER >/dev/null 2>&1; then
+          _ensure_lan_jump_hook "$_IP6T_CMD" "DOCKER-USER" "$chain_name"
+        fi
+      fi
+    fi
+  fi
+}
+
+teardown_lan_firewall() {
+  if [[ "${PIAWG_SKIP_SYNC:-0}" == "1" && "${PIAWG_TEST_LAN_FIREWALL:-0}" != "1" ]]; then
+    return 0
+  fi
+  if [[ $EUID -ne 0 && "${PIAWG_TEST_LAN_FIREWALL:-0}" != "1" ]]; then
+    return 0
+  fi
+  local chain_name="PIAWG_LAN_${IFACE}" _i hch
+  _resolve_ipt_pair 4
+  if [[ -n "$_IPT_CMD" ]]; then
+    for hch in INPUT FORWARD DOCKER-USER; do
+      for (( _i=0; _i<10; _i++ )); do
+        "$_IPT_CMD" -t filter -D "$hch" -i "$IFACE" -j "$chain_name" 2>/dev/null || break
+      done
+    done
+    "$_IPT_CMD" -t filter -F "$chain_name" 2>/dev/null || true
+    "$_IPT_CMD" -t filter -X "$chain_name" 2>/dev/null || true
+  fi
+  _resolve_ipt_pair 6
+  if [[ -n "$_IP6T_CMD" ]]; then
+    for hch in INPUT FORWARD DOCKER-USER; do
+      for (( _i=0; _i<10; _i++ )); do
+        "$_IP6T_CMD" -t filter -D "$hch" -i "$IFACE" -j "$chain_name" 2>/dev/null || break
+      done
+    done
+    "$_IP6T_CMD" -t filter -F "$chain_name" 2>/dev/null || true
+    "$_IP6T_CMD" -t filter -X "$chain_name" 2>/dev/null || true
+  fi
+}
+
+_lan_pick_single_client() {
+  local -n _out_client="$1"
+  local prompt_msg="$2"
+  _out_client=""
+  local -a names=() labels=()
+  local status name pub ip idx pick
+  while IFS=$'\t' read -r status name pub ip; do
+    [[ -n "$name" ]] || continue
+    names+=("$name")
+    if [[ "$status" == "disabled" ]]; then
+      labels+=("${name} (${ip:-?}) [disabled]")
+    else
+      labels+=("${name} (${ip:-?})")
+    fi
+  done < <(parse_peers_sorted)
+
+  if (( ${#names[@]} == 0 )); then
+    echo "::: No clients configured."
+    return 1
+  fi
+
+  for idx in "${!names[@]}"; do
+    echo "  $((idx + 1))) ${labels[$idx]}"
+  done
+
+  while true; do
+    pick=""
+    if ! read -e -r -p "$prompt_msg" pick; then
+      echo ""
+      echo "::: Cancelled."
+      return 1
+    fi
+    pick="${pick#"${pick%%[![:space:]]*}"}"
+    pick="${pick%"${pick##*[![:space:]]}"}"
+    if [[ -z "$pick" ]]; then
+      echo "::: Cancelled."
+      return 1
+    fi
+    if [[ "$pick" =~ ^[0-9]+$ ]]; then
+      idx=$((10#$pick))
+      if (( idx >= 1 && idx <= ${#names[@]} )); then
+        _out_client="${names[$((idx - 1))]}"
+        return 0
+      fi
+    else
+      local n
+      for n in "${names[@]}"; do
+        if [[ "$n" == "$pick" ]]; then
+          _out_client="$n"
+          return 0
+        fi
+      done
+    fi
+    err "Invalid client selection '${pick}'."
+  done
+}
+
+cmd_lan_interactive() {
+  local choice="" chosen_client="" raw_line="" pol_pick=""
+  local -a t_arr=()
+
+  while true; do
+    echo ""
+    cat << 'LAN_MENU'
+::: LAN Access Management :::
+  1) Grant full LAN access          (-full)
+  2) Allow specific IP/CIDR/port    (-allow)
+  3) Remove allowed target          (-deny)
+  4) Reset client to WAN-only       (-reset)
+  5) View client LAN details        (<client>)
+  6) Switch default policy          (-default)
+
+LAN_MENU
+    while true; do
+      choice=""
+      if ! read -e -r -p "Select action (1-6, Enter to exit): " choice; then
+        echo ""
+        return 0
+      fi
+      choice="${choice//[[:space:]]/}"
+      if [[ -z "$choice" ]]; then
+        return 0
+      fi
+      case "$choice" in
+        1|2|3|4|5|6) break ;;
+        *)
+          err "Invalid selection. Enter 1-6 (or Enter to exit)."
+          ;;
+      esac
+    done
+
+    echo ""
+    case "$choice" in
+      1)
+        if _lan_pick_single_client chosen_client "Select client for full LAN access (Enter to cancel): "; then
+          "$0" -lan -full "$chosen_client" || true
+        fi
+        ;;
+      2)
+        if _lan_pick_single_client chosen_client "Select client to add allowed LAN target(s) (Enter to cancel): "; then
+          raw_line=""
+          if ! read -e -r -p "Enter target(s) (e.g. 192.168.1.50, 192.168.2.0/24, 192.168.1.50:8096/tcp; Enter to cancel): " raw_line; then
+            echo ""
+            raw_line=""
+          fi
+          raw_line="${raw_line//,/ }"
+          read -ra t_arr <<< "$raw_line"
+          if (( ${#t_arr[@]} == 0 )); then
+            echo "::: Cancelled."
+          else
+            "$0" -lan -allow "$chosen_client" "${t_arr[@]}" || true
+          fi
+        fi
+        ;;
+      3)
+        if _lan_pick_single_client chosen_client "Select client to remove LAN target(s) (Enter to cancel): "; then
+          local -a cur_t=()
+          mapfile -t cur_t < <(run_lan_engine client-targets "$chosen_client")
+          if (( ${#cur_t[@]} == 1 )) && [[ "${cur_t[0]}" == "__FULL__" ]]; then
+            err "${chosen_client} currently has full LAN access. Run \"piawg -lan -reset ${chosen_client}\" first to allow only specific IPs or ports."
+          elif (( ${#cur_t[@]} == 0 )); then
+            echo "::: ${chosen_client} has no whitelisted LAN targets (currently WAN-only)."
+          else
+            echo "::: Current allowed targets for ${chosen_client} :::"
+            local ti
+            for ti in "${!cur_t[@]}"; do
+              echo "  $((ti + 1))) ${cur_t[$ti]}"
+            done
+            raw_line=""
+            if ! read -e -r -p "Enter target number(s) or value(s) to remove (Enter to cancel): " raw_line; then
+              echo ""
+              raw_line=""
+            fi
+            raw_line="${raw_line//,/ }"
+            read -ra t_arr <<< "$raw_line"
+            if (( ${#t_arr[@]} == 0 )); then
+              echo "::: Cancelled."
+            else
+              local -a mapped_t=() tok tidx
+              for tok in "${t_arr[@]}"; do
+                if [[ "$tok" =~ ^[0-9]+$ ]]; then
+                  tidx=$((10#$tok))
+                  if (( tidx >= 1 && tidx <= ${#cur_t[@]} )); then
+                    mapped_t+=("${cur_t[$((tidx - 1))]}")
+                  else
+                    mapped_t+=("$tok")
+                  fi
+                else
+                  mapped_t+=("$tok")
+                fi
+              done
+              "$0" -lan -deny "$chosen_client" "${mapped_t[@]}" || true
+            fi
+          fi
+        fi
+        ;;
+      4)
+        if _lan_pick_single_client chosen_client "Select client to reset to WAN-only (Enter to cancel): "; then
+          "$0" -lan -reset "$chosen_client" || true
+        fi
+        ;;
+      5)
+        if _lan_pick_single_client chosen_client "Select client to view details (Enter to cancel): "; then
+          echo ""
+          "$0" -lan "$chosen_client" || true
+        fi
+        ;;
+      6)
+        echo "  1) deny  — Zero Trust WAN-only by default (enforces saved rules)"
+        echo "  2) allow — Pause LAN isolation globally (preserves saved rules)"
+        pol_pick=""
+        if ! read -e -r -p "Select default policy [1-2, Enter to cancel]: " pol_pick; then
+          echo ""
+          pol_pick=""
+        fi
+        pol_pick="${pol_pick//[[:space:]]/}"
+        case "${pol_pick,,}" in
+          "")       echo "::: Cancelled." ;;
+          1|deny)   "$0" -lan -default deny || true ;;
+          2|allow)  "$0" -lan -default allow || true ;;
+          *)        err "Invalid policy selection '${pol_pick}'." ;;
+        esac
+        ;;
+    esac
+
+    echo ""
+    run_lan_engine overview
+  done
+}
+
+cmd_lan() {
+  local action="" default_arg="" assume_yes=0
+  local -a pos_args=()
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -h)
+        cat << 'LAN_HELP'
+::: Manage Zero Trust LAN Isolation & Per-Client Whitelist Rules
+:::
+::: Usage:
+:::   piawg -lan                              Overview of all clients (interactive menu in TTY)
+:::   piawg -lan <client>                     Detailed LAN access & DNS view for a single client
+:::   piawg -lan -full <client>               Grant full LAN access (clears previous specific rules)
+:::   piawg -lan -allow <client> <target...>  Add one or more private LAN whitelist targets
+:::   piawg -lan -deny <client> <target...>   Remove one or more private LAN whitelist targets
+:::   piawg -lan -reset <client>              Clear all rules for client (revert to WAN-only)
+:::   piawg -lan -default <deny|allow> [-y]   Switch global default policy (preserves saved rules)
+:::   piawg -lan -h                           Show this usage dialog
+:::
+::: Valid <target> formats (private LAN ranges only; single port, no port ranges):
+:::   192.168.1.50              Single host (auto-normalized to /32, all protocols/ports)
+:::   192.168.2.0/24            Entire subnet CIDR (all protocols/ports)
+:::   192.168.1.50:8096         Single port on host/CIDR (allows both TCP + UDP)
+:::   192.168.1.50:8096/tcp     Single port and single protocol (/tcp or /udp)
+LAN_HELP
+        exit 0
+        ;;
+      -full|-allow|-deny|-reset)
+        if [[ -n "$action" ]]; then
+          err "Cannot combine '${action}' and '$1'."
+          exit 1
+        fi
+        action="${1#-}"
+        shift
+        ;;
+      -default)
+        if [[ -n "$action" ]]; then
+          err "Cannot combine '-${action}' and '-default'."
+          exit 1
+        fi
+        if [[ $# -lt 2 || -z "${2:-}" || "${2:-}" == -* ]]; then
+          err "Missing policy for '-default'. Expected 'deny' or 'allow'."
+          exit 1
+        fi
+        action="default"
+        default_arg="${2,,}"
+        if [[ "$default_arg" != "deny" && "$default_arg" != "allow" ]]; then
+          err "Invalid policy '${2}' for '-default'. Expected 'deny' or 'allow'."
+          exit 1
+        fi
+        shift 2
+        ;;
+      -y)
+        assume_yes=1
+        shift
+        ;;
+      -*)
+        err "Unknown option '$1' for -lan."
+        echo "" >&2
+        ( cmd_lan -h ) >&2 || true
+        exit 1
+        ;;
+      *)
+        pos_args+=("$1")
+        shift
+        ;;
+    esac
+  done
+
+  require_conf
+
+  if [[ -z "$action" ]]; then
+    if (( assume_yes == 1 )); then
+      err "Option '-y' is only valid with 'piawg -lan -default deny -y'."
+      exit 1
+    fi
+    if (( ${#pos_args[@]} == 0 )); then
+      run_lan_engine overview
+      if [[ -t 0 && -t 1 ]]; then
+        cmd_lan_interactive
+      fi
+      return 0
+    elif (( ${#pos_args[@]} == 1 )); then
+      validate_client_name "${pos_args[0]}" || exit 1
+      run_lan_engine detail "${pos_args[0]}"
+      return 0
+    else
+      err "Unexpected extra argument '${pos_args[1]}'. Use 'piawg -lan -allow <client> <target...>' to add rules."
+      exit 1
+    fi
+  fi
+
+  if [[ "$action" != "default" && "$assume_yes" -eq 1 ]]; then
+    err "Option '-y' is only used with '-default'."
+    exit 1
+  fi
+
+  case "$action" in
+    full)
+      if (( ${#pos_args[@]} != 1 )); then
+        err "Usage: piawg -lan -full <client>"
+        exit 1
+      fi
+      validate_client_name "${pos_args[0]}" || exit 1
+      acquire_lock
+      ensure_lan_conf
+      run_lan_engine set-full "${pos_args[0]}"
+      apply_lan_firewall
+      ;;
+    reset)
+      if (( ${#pos_args[@]} != 1 )); then
+        err "Usage: piawg -lan -reset <client>"
+        exit 1
+      fi
+      validate_client_name "${pos_args[0]}" || exit 1
+      acquire_lock
+      ensure_lan_conf
+      run_lan_engine reset-client "${pos_args[0]}"
+      apply_lan_firewall
+      ;;
+    allow)
+      if (( ${#pos_args[@]} < 2 )); then
+        err "Usage: piawg -lan -allow <client> <target...>"
+        exit 1
+      fi
+      validate_client_name "${pos_args[0]}" || exit 1
+      acquire_lock
+      ensure_lan_conf
+      run_lan_engine allow-targets "${pos_args[@]}"
+      apply_lan_firewall
+      ;;
+    deny)
+      if (( ${#pos_args[@]} < 2 )); then
+        err "Usage: piawg -lan -deny <client> <target...>"
+        exit 1
+      fi
+      validate_client_name "${pos_args[0]}" || exit 1
+      acquire_lock
+      ensure_lan_conf
+      run_lan_engine deny-targets "${pos_args[@]}"
+      apply_lan_firewall
+      ;;
+    default)
+      if (( ${#pos_args[@]} != 0 )); then
+        err "Unexpected argument '${pos_args[0]}' for '-default'. Usage: piawg -lan -default <deny|allow> [-y]"
+        exit 1
+      fi
+      if [[ "$default_arg" == "deny" ]]; then
+        local lock_st
+        lock_st="$(run_lan_engine lockout-status)"
+        if [[ "$lock_st" == "lockout_risk" ]]; then
+          if (( assume_yes == 0 )); then
+            if [[ ! -t 0 ]]; then
+              err "No enabled client currently has full LAN access (-full). Switching to default=deny may lock you out over VPN. Pass '-y' to confirm in non-interactive mode."
+              exit 1
+            fi
+            echo "::: WARNING: No enabled client currently has full LAN access (-full)!"
+            echo "::: Switching to 'deny' will block all clients from accessing your router, NAS, and SSH over VPN."
+            echo "::: Tip: Grant admin access first with 'piawg -lan -full <client>'."
+            local confirm=""
+            if ! read -e -r -p "Switch default LAN policy to 'deny' (WAN-only) anyway? [y/N]: " confirm; then
+              echo ""
+              confirm=""
+            fi
+            if [[ ! "$confirm" =~ ^[Yy]([Ee][Ss])?$ ]]; then
+              echo "::: Cancelled."
+              exit 0
+            fi
+          fi
+        fi
+      fi
+      acquire_lock
+      ensure_lan_conf
+      run_lan_engine set-default "$default_arg"
+      apply_lan_firewall
+      ;;
+  esac
+}
+
 modify_peer_block() {
   local action="$1"
   local target="$2"
@@ -959,6 +2785,7 @@ cmd_help() {
 :::   -qr           Show client QR code (-a256 supported)
 :::    -s           Print the conf profile of one or more clients
 :::    -r           Remove one or more clients and revoke access
+:::  -lan           Manage Zero Trust LAN isolation & client whitelists
 :::  -off           Disable one or more clients (-v to list disabled)
 :::   -on           Re-enable one or more disabled clients (-v to list)
 :::   -bk           Backup server config, keys & client profiles
@@ -1145,6 +2972,38 @@ cmd_debug() {
       echo -e "  [\e[1;33mWARN\e[0m] Scoped FORWARD/TCPMSS rule(s) missing for ${IFACE}: ${fwd_check#MISSING:}"
     fi
   fi
+
+  local dbg_v4_filter="" dbg_v6_filter="" dbg_v6_active=0 dbg_lan_res=""
+  for ipt_bin in iptables iptables-legacy; do
+    command -v "$ipt_bin" &>/dev/null || continue
+    dbg_v4_filter=$("$ipt_bin" -t filter -S 2>/dev/null || true)
+    [[ -n "$dbg_v4_filter" ]] && break
+  done
+  if command -v ip6tables &>/dev/null; then
+    if ip6tables -t filter -S "PIAWG_LAN_${IFACE}" >/dev/null 2>&1 || \
+       { [[ -n "$(get_server_ula_prefix)" ]] && command -v ip6tables-restore &>/dev/null && [[ -n "$(ip6tables -t filter -S 2>/dev/null || true)" ]]; }; then
+      dbg_v6_filter=$(ip6tables -t filter -S 2>/dev/null || true)
+      [[ -n "$dbg_v6_filter" ]] && dbg_v6_active=1
+    fi
+  fi
+  dbg_lan_res=$(
+    PIAWG_LIVE_V4_FILTER="$dbg_v4_filter" \
+    PIAWG_LIVE_V6_FILTER="$dbg_v6_filter" \
+    PIAWG_LIVE_V6_ACTIVE="$dbg_v6_active" \
+    run_lan_engine verify-live
+  )
+  case "$dbg_lan_res" in
+    OK_DENY)
+      echo -e "  [\e[1;32mOK\e[0m]   Zero Trust LAN isolation active (PIAWG_LAN_${IFACE} in sync with lan-access.conf)"
+      ;;
+    OK_ALLOW|ALLOW_UNHOOKED)
+      echo -e "  [\e[1;33mWARN\e[0m] LAN isolation paused (default=allow) — run 'piawg -lan -full <client>' then 'piawg -lan -default deny' to enable Zero Trust"
+      ;;
+    FAIL:*)
+      echo -e "  [\e[1;31mFAIL\e[0m] LAN isolation check failed: ${dbg_lan_res#FAIL:} (run 'piawg -sync' or 'piawg -lan -default deny' to reload)"
+      has_error=1
+      ;;
+  esac
 
   local dbg_ula
   dbg_ula="$(get_server_ula_prefix)"
@@ -1635,6 +3494,7 @@ cmd_add() {
   local auto_qr=""
   local use_psk="$USE_PSK"
   local ipv4_only=0
+  local grant_full_lan=0
 
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -1658,6 +3518,10 @@ cmd_add() {
         ipv4_only=1
         shift
         ;;
+      -full)
+        grant_full_lan=1
+        shift
+        ;;
       -y)
         auto_qr="n"
         shift
@@ -1670,10 +3534,11 @@ cmd_add() {
 :::
 ::: Options:
 :::  -n <name>            Client name
+:::  -full                Grant full LAN access to this client (default: WAN-only)
 :::  -psk                 Generate a PresharedKey (default from setupVars.conf)
 :::  -no-psk              Skip PresharedKey generation for this client
 :::  -ipv4                Generate an IPv4-only client profile (omit IPv6 ULA & ::/0, e.g. for strict routers)
-:::  -y                   Non-interactive (skip first-time profile and QR prompts)
+:::  -y                   Non-interactive (skip LAN access, first-time profile, and QR prompts)
 :::  -h                   Show this help dialog
 ADD_HELP
         exit 0
@@ -1751,6 +3616,21 @@ ADD_HELP
   if [[ -z "$srv_pub_file" ]]; then
     err "Server public key not found in '$KEYS_DIR/server_pub' or '$DIR/server_public.key'."
     exit 1
+  fi
+
+  if [[ "$auto_qr" != "n" && -t 0 ]] && (( grant_full_lan == 0 )); then
+    local cur_lan_pol
+    cur_lan_pol="$(get_lan_default_policy)"
+    if [[ "$cur_lan_pol" == "deny" ]]; then
+      local ans_full=""
+      if ! read -erp "Allow full LAN access? [y/N]: " ans_full; then
+        echo ""
+        ans_full="n"
+      fi
+      if [[ "$ans_full" =~ ^[Yy]([Ee][Ss])?$ ]]; then
+        grant_full_lan=1
+      fi
+    fi
   fi
 
   if [[ "$auto_qr" != "n" ]]; then
@@ -1880,14 +3760,31 @@ ADD_HELP
 
   echo "::: Updated server config"
   sync_awg
+  ensure_lan_conf
+  if (( grant_full_lan == 1 )); then
+    run_lan_engine set-full --quiet "$dev"
+  fi
+  apply_lan_firewall
   if [[ ! -f "$OBFS_INIT_MARKER" ]]; then
     mark_obfs_initialized || true
   fi
-  local mode_note=""
+  local mode_note="" lan_note="" cur_lan_def
   if is_client_ipv4_only "$dev"; then
     mode_note=", IPv4 only"
   fi
-  echo "::: Client '${dev}' created (IP: ${SUBNET}.${next_ip}${mode_note}, MTU: ${server_mtu}, PSK: $([[ -n "$psk_key" ]] && echo "enabled" || echo "disabled"))."
+  cur_lan_def="$(get_lan_default_policy)"
+  if [[ "$cur_lan_def" == "allow" ]]; then
+    if (( grant_full_lan == 1 )); then
+      lan_note=", LAN: open (full saved)"
+    else
+      lan_note=", LAN: open"
+    fi
+  elif (( grant_full_lan == 1 )); then
+    lan_note=", LAN: full"
+  else
+    lan_note=", LAN: WAN-only"
+  fi
+  echo "::: Client '${dev}' created (IP: ${SUBNET}.${next_ip}${mode_note}${lan_note}, MTU: ${server_mtu}, PSK: $([[ -n "$psk_key" ]] && echo "enabled" || echo "disabled"))."
   echo "::: Config file: $client_conf"
   export_client_conf "$client_conf" "$dev"
 
@@ -2037,6 +3934,7 @@ _run_backup() {
     "--exclude=${base_dir_name}/.piawg-stat-*"
     "--exclude=${base_dir_name}/.piawg-stat.*"
     "--exclude=${base_dir_name}/.${IFACE}.conf.*"
+    "--exclude=${base_dir_name}/.lan-access.conf.*"
     "--exclude=${base_dir_name}/.setupVars.*"
     "--exclude=${base_dir_name}/.restore.*"
     "--exclude=${base_dir_name}/.obfs_init.*"
@@ -2571,7 +4469,7 @@ OBFS_KEYS = {
     "rejectaftertime", "keepalivetimeout", "maxhandshakeattempts",
 }
 HOOK_KEYS = {"preup", "postup", "predown", "postdown", "saveconfig"}
-ALLOWED_ROOTS = {f"{iface}.conf", "setupVars.conf", ".obfs_initialized", "traffic.db", "keys", "configs"}
+ALLOWED_ROOTS = {f"{iface}.conf", "setupVars.conf", "lan-access.conf", ".obfs_initialized", "traffic.db", "keys", "configs"}
 IGNORED_OS_JUNK = {".DS_Store", "Thumbs.db", "desktop.ini"}
 PEER_MARKER_RE = re.compile(r'^((?:#\[disabled\] |#DISABLED# )?### (?:begin|end) )(.+?)( ###[ \t]*)$')
 LEGACY_DISABLED_MARKER_RE = re.compile(r'^(# \[DISABLED\] )(.+?)([ \t]*)$')
@@ -3224,7 +5122,7 @@ with tf:
                     fail(f"duplicate file entry in archive: '{rel_key}'")
                 seen_files.add(rel_key)
 
-            if top in (f"{iface}.conf", "setupVars.conf", ".obfs_initialized", "traffic.db"):
+            if top in (f"{iface}.conf", "setupVars.conf", "lan-access.conf", ".obfs_initialized", "traffic.db"):
                 if len(rel_parts) != 1 or not m.isfile():
                     fail(f"invalid entry for '{top}'")
                 if top == f"{iface}.conf":
@@ -3258,6 +5156,70 @@ with tf:
             fail(f"extracted data exceeds safety limit ({MAX_BYTES // (1024*1024)} MiB)")
         if b"\x00" in raw_conf:
             fail(f"'{iface}.conf' contains null bytes")
+
+        # Validate lan-access.conf if present in archive BEFORE extracting any files
+        lan_member = next((m for m, rel_parts in validated if rel_parts == ["lan-access.conf"]), None)
+        if lan_member is not None:
+            import ipaddress as _ipaddr
+            lan_src = tf.extractfile(lan_member)
+            if lan_src is None:
+                fail("failed to read 'lan-access.conf' from archive")
+            raw_lan = lan_src.read(MAX_BYTES + 1)
+            if len(raw_lan) > MAX_BYTES:
+                fail("extracted data exceeds safety limit")
+            if b"\x00" in raw_lan:
+                fail("'lan-access.conf' contains null bytes")
+            lan_text = raw_lan.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+            seen_def = False
+            for lno, lraw in enumerate(lan_text.splitlines(), 1):
+                ls = lraw.strip()
+                if not ls or ls.startswith("#"):
+                    continue
+                if not seen_def and ls.startswith("default="):
+                    dval = ls.split("=", 1)[1].strip().lower()
+                    if dval not in ("deny", "allow"):
+                        fail(f"invalid default policy in lan-access.conf line {lno}")
+                    seen_def = True
+                    continue
+                if ls.startswith("default="):
+                    fail(f"duplicate default= directive in lan-access.conf line {lno}")
+                lparts = ls.split()
+                if len(lparts) < 2:
+                    fail(f"malformed rule in lan-access.conf line {lno}")
+                lcname = lparts[0]
+                if not VALID_NAME_RE.match(lcname) or lcname.startswith("-") or lcname.isdigit() or lcname.lower() in ("server", "setupvars"):
+                    fail(f"invalid client name '{lcname}' in lan-access.conf line {lno}")
+                if len(lparts) == 2 and lparts[1] == "full":
+                    continue
+                if "full" in lparts[1:]:
+                    fail(f"invalid 'full' rule combination in lan-access.conf line {lno}")
+                for ltok in lparts[1:]:
+                    if ltok.count(":") > 1:
+                        fail(f"invalid target '{ltok}' in lan-access.conf line {lno}")
+                    if ":" in ltok:
+                        ap, pp = ltok.split(":", 1)
+                        if "/" in pp:
+                            pstr, prstr = pp.split("/", 1)
+                            if prstr.lower() not in ("tcp", "udp"):
+                                fail(f"invalid protocol in lan-access.conf line {lno}")
+                        else:
+                            pstr = pp
+                        if not pstr.isdigit() or not (1 <= int(pstr) <= 65535):
+                            fail(f"invalid port in lan-access.conf line {lno}")
+                    else:
+                        ap = ltok
+                    try:
+                        if "/" in ap:
+                            ips, pfxs = ap.split("/", 1)
+                            if not pfxs.isdigit() or not (1 <= int(pfxs) <= 32):
+                                fail(f"invalid CIDR mask in lan-access.conf line {lno}")
+                            _ipaddr.IPv4Address(ips)
+                        else:
+                            _ipaddr.IPv4Address(ap)
+                    except ValueError:
+                        fail(f"invalid IPv4 target '{ltok}' in lan-access.conf line {lno}")
+            if not seen_def:
+                fail("lan-access.conf is missing 'default=deny' or 'default=allow'")
 
         if force_flag != "1":
             conf_text = raw_conf.decode("utf-8", errors="replace")
@@ -3520,6 +5482,28 @@ PY
     rm -f "$OBFS_INIT_MARKER"
   fi
 
+  local restored_legacy_lan_policy=0
+  if [[ -L "$LAN_CONF" ]]; then
+    release_reload_lock
+    err "Refusing to restore: '$LAN_CONF' is a symlink."
+    exit 1
+  fi
+  if [[ -f "${stage_dir}/lan-access.conf" ]]; then
+    chmod 600 "${stage_dir}/lan-access.conf"
+    [[ $EUID -eq 0 ]] && chown 0:0 "${stage_dir}/lan-access.conf" 2>/dev/null || true
+    mv -f "${stage_dir}/lan-access.conf" "$LAN_CONF"
+  else
+    local tmp_lan_rs
+    tmp_lan_rs=$(mktemp "${DIR}/.lan-access.conf.XXXXXX")
+    _register_cleanup "$tmp_lan_rs"
+    printf 'default=allow\n' > "$tmp_lan_rs"
+    chmod 600 "$tmp_lan_rs" 2>/dev/null || true
+    [[ $EUID -eq 0 ]] && chown 0:0 "$tmp_lan_rs" 2>/dev/null || true
+    mv -f "$tmp_lan_rs" "$LAN_CONF"
+    _unregister_cleanup "$tmp_lan_rs"
+    restored_legacy_lan_policy=1
+  fi
+
   if [[ -f "${stage_dir}/setupVars.conf" ]]; then
     chmod 600 "${stage_dir}/setupVars.conf"
     mv -f "${stage_dir}/setupVars.conf" "$PIAWG_SETUP_VARS"
@@ -3664,6 +5648,10 @@ PY
 
   if (( need_restart == 0 )); then
     sync_awg
+  fi
+  apply_lan_firewall || true
+  if (( restored_legacy_lan_policy == 1 )); then
+    echo "::: Note: Backup had no lan-access.conf (v1.x / PiVPN) — reset LAN policy to default=allow to prevent lockout. Run 'piawg -lan -full <client>' then 'piawg -lan -default deny' to enable Zero Trust."
   fi
 
   local had_old_traffic_db=0
@@ -4318,6 +6306,7 @@ sync_client_ipv6() {
         rm -f "$client_bak"
         _unregister_cleanup "$client_bak"
         sync_awg
+        apply_lan_firewall
         echo "::: Updated ${name} (${status}): added ${client_v6} & ::/0 (${_IPV6_ELIG_CONF})"
         updated=$((updated + 1))
         ;;
@@ -4389,6 +6378,7 @@ cmd_sync() {
       echo "::: Dry-run complete: ${SYNC_UPDATED_COUNT} client config(s) would be updated."
     else
       sync_awg
+      apply_lan_firewall
       echo "::: Synced ${SYNC_LAST_ENDPOINT:+Endpoint (${SYNC_LAST_ENDPOINT}), }MTU (${SYNC_LAST_MTU}) & Obfuscation to ${SYNC_UPDATED_COUNT} client config(s)."
     fi
     return 0
@@ -4818,6 +6808,20 @@ verify_awg_reload() {
     verify_fail=1
   fi
 
+  if [[ "${PIAWG_TEST_LAN_FIREWALL:-0}" == "1" ]] || [[ $EUID -eq 0 ]]; then
+    local reload_v4_filter="" reload_lan_res=""
+    for ipt_bin in iptables iptables-legacy; do
+      command -v "$ipt_bin" &>/dev/null || continue
+      reload_v4_filter=$("$ipt_bin" -t filter -S 2>/dev/null || true)
+      [[ -n "$reload_v4_filter" ]] && break
+    done
+    reload_lan_res=$(PIAWG_LIVE_V4_FILTER="$reload_v4_filter" run_lan_engine verify-live)
+    if [[ "$reload_lan_res" == FAIL:* ]]; then
+      err "Post-reload check failed: ${reload_lan_res#FAIL:}"
+      verify_fail=1
+    fi
+  fi
+
   return "$verify_fail"
 }
 
@@ -4885,6 +6889,9 @@ rebuild_awg_iface() {
   fi
 
   run_awg_quick_filtered down "$quick_target" || true
+  if [[ "${PIAWG_TEST_LAN_FIREWALL:-0}" == "1" ]] || [[ $EUID -eq 0 ]]; then
+    apply_lan_firewall || true
+  fi
   if ! run_awg_quick_filtered up "$quick_target"; then
     release_reload_lock
     err "Failed to bring up interface '${IFACE}' after updating obfuscation parameters."
@@ -4899,6 +6906,9 @@ rebuild_awg_iface() {
   release_reload_lock
 
   sync_ipvlan_lan_bypass_peers || true
+  if [[ "${PIAWG_TEST_LAN_FIREWALL:-0}" == "1" ]] || [[ $EUID -eq 0 ]]; then
+    apply_lan_firewall || true
+  fi
 
   if ! verify_awg_reload "$target_profile"; then
     if [[ -n "$LAST_BACKUP_ARCHIVE" ]]; then
@@ -5176,8 +7186,13 @@ cmd_list() {
     exit 0
   fi
   echo "::: Clients Summary :::"
+  declare -A _LAN_COMPACT=()
+  local _lc_name _lc_val
+  while IFS=$'\t' read -r _lc_name _lc_val; do
+    [[ -n "$_lc_name" ]] && _LAN_COMPACT["$_lc_name"]="$_lc_val"
+  done < <(run_lan_engine list-compact)
   {
-    printf "\e[4mClient\e[0m\t\e[4mPublic\e[0m \e[4mkey\e[0m\t\e[4mCreation\e[0m \e[4mdate\e[0m\n"
+    printf "\e[4mClient\e[0m\t\e[4mPublic\e[0m \e[4mkey\e[0m\t\e[4mCreation\e[0m \e[4mdate\e[0m\t\e[4mLAN\e[0m \e[4mAccess\e[0m\n"
     parse_peers_sorted | awk -F'\t' '$1 == "enabled" { print $2 "\t" $3 }' | while IFS=$'\t' read -r name pub; do
       conf_file=$(resolve_client_conf "$name")
       if [[ -n "$conf_file" ]]; then
@@ -5186,7 +7201,7 @@ cmd_list() {
         created="Unknown"
       fi
       name_disp="$(format_client_label "$name")"
-      printf "%s\t%s\t%s\n" "$name_disp" "$pub" "$created"
+      printf "%s\t%s\t%s\t%s\n" "$name_disp" "$pub" "$created" "${_LAN_COMPACT[$name]:-WAN-only}"
     done
   } | sed 's/\t/    \t/g' | column -t -s $'\t'
 
@@ -5281,6 +7296,7 @@ cmd_off() {
     modify_peer_block "disable" "$dev"
     echo "::: Updated server config"
     sync_awg
+    apply_lan_firewall
     echo "::: Successfully disabled ${dev}"
     changed=$((changed + 1))
   done
@@ -5369,6 +7385,7 @@ cmd_on() {
       "$PIAWG_STAT_BIN" --flush-daemon --db "${DIR}/traffic.db" --dir "$DIR" --iface "$IFACE" --conf "$CONF" --awg "$REAL_AWG" 2>/dev/null || true
     fi
     sync_awg
+    apply_lan_firewall
     echo "::: Successfully enabled ${dev}"
     changed=$((changed + 1))
   done
@@ -5462,6 +7479,7 @@ cmd_remove() {
       "$PIAWG_STAT_BIN" --flush-daemon --db "${DIR}/traffic.db" --dir "$DIR" --iface "$IFACE" --conf "$CONF" --awg "$REAL_AWG" 2>/dev/null || true
     fi
     modify_peer_block "remove" "$dev"
+    run_lan_engine remove-client "$dev"
     rm -f \
       "$CONFIGS_DIR/${dev}.conf" \
       "$KEYS_DIR/${dev}_priv" \
@@ -5479,6 +7497,7 @@ cmd_remove() {
       mark_obfs_initialized || true
     fi
     sync_awg
+    apply_lan_firewall
     echo "::: Successfully deleted ${dev}"
     deleted=$((deleted + 1))
   done
@@ -5552,26 +7571,27 @@ cmd_menu() {
   5) Disable client                 (-off)
   6) Enable client                  (-on)
   7) Remove client                  (-r)
+  8) Manage LAN access              (-lan)
 
 [Monitor & Debug]
-  8) List connected clients         (-c)
-  9) View traffic summary           (-stat)
- 10) View traffic graphs            (-stat ${IFACE}|<client>)
- 11) Monitor live bandwidth         (-stat -live)
- 12) Run diagnostics                (-d)
+  9) List connected clients         (-c)
+ 10) View traffic summary           (-stat)
+ 11) View traffic graphs            (-stat ${IFACE}|<client>)
+ 12) Monitor live bandwidth         (-stat -live)
+ 13) Run diagnostics                (-d)
 
 [Maintenance]
- 13) Sync client configs            (-sync)
- 14) Backfill client IPv6           (-sync -ipv6)
- 15) Switch protocol / obfuscation  (-obfs)
- 16) Backup configs                 (-bk)
- 17) Restore backup / import PiVPN  (-rs)
+ 14) Sync client configs            (-sync)
+ 15) Backfill client IPv6           (-sync -ipv6)
+ 16) Switch protocol / obfuscation  (-obfs)
+ 17) Backup configs                 (-bk)
+ 18) Restore backup / import PiVPN  (-rs)
 
 MENU
 
     while true; do
       choice=""
-      if ! read -e -r -p "Select action (1-17, Enter to exit): " choice; then
+      if ! read -e -r -p "Select action (1-18, Enter to exit): " choice; then
         echo ""
         return 0
       fi
@@ -5590,23 +7610,24 @@ MENU
         5)  action_args=(-off) ;;
         6)  action_args=(-on) ;;
         7)  action_args=(-r) ;;
-        8)  action_args=(-c) ;;
-        9)  action_args=(-stat) ;;
-        10)
+        8)  action_args=(-lan); need_pause=0 ;;
+        9)  action_args=(-c) ;;
+        10) action_args=(-stat) ;;
+        11)
           if ! cmd_menu_stat_graphs action_args; then
             echo ""
             continue 2
           fi
           ;;
-        11) action_args=(-stat -live); need_pause=0 ;;
-        12) action_args=(-d) ;;
-        13) action_args=(-sync) ;;
-        14) action_args=(-sync -ipv6) ;;
-        15) action_args=(-obfs) ;;
-        16) action_args=(-bk) ;;
-        17) action_args=(-rs) ;;
+        12) action_args=(-stat -live); need_pause=0 ;;
+        13) action_args=(-d) ;;
+        14) action_args=(-sync) ;;
+        15) action_args=(-sync -ipv6) ;;
+        16) action_args=(-obfs) ;;
+        17) action_args=(-bk) ;;
+        18) action_args=(-rs) ;;
         *)
-          err "Invalid selection. Enter 1-17 (or Enter to exit)."
+          err "Invalid selection. Enter 1-18 (or Enter to exit)."
           continue
           ;;
       esac
@@ -5694,6 +7715,19 @@ case "${1:-}" in
     require_root_or_sudo "$@"
     shift
     cmd_remove "$@"
+    ;;
+  -lan)
+    require_root_or_sudo "$@"
+    shift
+    cmd_lan "$@"
+    ;;
+  --internal-lan-apply)
+    require_root_or_sudo "$@"
+    apply_lan_firewall
+    ;;
+  --internal-lan-teardown)
+    require_root_or_sudo "$@"
+    teardown_lan_firewall
     ;;
   -bk)
     require_root_or_sudo "$@"

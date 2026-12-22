@@ -56,6 +56,28 @@ _piawg_server_iface() {
   printf '%s\n' "${iface:-awg0}"
 }
 
+_piawg_list_lan_targets() {
+  local client="$1"
+  local lf="/etc/amnezia/amneziawg/lan-access.conf"
+  [[ -n "$client" ]] || return 0
+  if [[ -r "$lf" ]]; then
+    CLIENT="$client" awk '
+      BEGIN { c = ENVIRON["CLIENT"] }
+      /^[ \t]*(#|$)/ || /^default=/ { next }
+      $1 == c && $2 != "full" {
+        for (i = 2; i <= NF; i++) print $i
+      }
+    ' "$lf" 2>/dev/null
+  elif sudo -n test -r "$lf" 2>/dev/null; then
+    sudo -n awk -v c="$client" '
+      /^[ \t]*(#|$)/ || /^default=/ { next }
+      $1 == c && $2 != "full" {
+        for (i = 2; i <= NF; i++) print $i
+      }
+    ' "$lf" 2>/dev/null
+  fi
+}
+
 _piawg_list_backups() {
   local bdir=""
   bdir="$(_piawg_read_setup_var "PIAWG_BACKUP_DIR")"
@@ -79,7 +101,7 @@ _piawg() {
   cur="${COMP_WORDS[COMP_CWORD]}"
   cmd="${COMP_WORDS[1]:-}"
 
-  dashopts="-a -c -d -l -qr -s -r -off -on -bk -rs -sync -obfs -stat -h"
+  dashopts="-a -c -d -l -qr -s -r -lan -off -on -bk -rs -sync -obfs -stat -h"
 
   if (( COMP_CWORD == 1 )); then
     mapfile -t COMPREPLY < <(compgen -W "$dashopts" -- "$cur")
@@ -132,7 +154,55 @@ _piawg() {
       return 0
       ;;
     -a)
-      mapfile -t COMPREPLY < <(compgen -W "-n -psk -no-psk -ipv4 -y -h" -- "$cur")
+      mapfile -t COMPREPLY < <(compgen -W "-n -full -psk -no-psk -ipv4 -y -h" -- "$cur")
+      return 0
+      ;;
+    -lan)
+      local sub="${COMP_WORDS[2]:-}"
+      if (( COMP_CWORD == 2 )); then
+        if [[ "$cur" == -* ]]; then
+          mapfile -t COMPREPLY < <(compgen -W "-full -allow -deny -reset -default -h" -- "$cur")
+        else
+          local clients
+          clients=$(_piawg_list_clients)
+          mapfile -t COMPREPLY < <(compgen -W "$clients -full -allow -deny -reset -default -h" -- "$cur")
+        fi
+        return 0
+      fi
+      case "$sub" in
+        -default)
+          if (( COMP_CWORD == 3 )); then
+            mapfile -t COMPREPLY < <(compgen -W "deny allow" -- "$cur")
+          elif [[ "$cur" == -* ]]; then
+            mapfile -t COMPREPLY < <(compgen -W "-y" -- "$cur")
+          fi
+          ;;
+        -full|-reset)
+          if (( COMP_CWORD == 3 )); then
+            local clients
+            clients=$(_piawg_list_clients)
+            mapfile -t COMPREPLY < <(compgen -W "$clients" -- "$cur")
+          fi
+          ;;
+        -allow)
+          if (( COMP_CWORD == 3 )); then
+            local clients
+            clients=$(_piawg_list_clients)
+            mapfile -t COMPREPLY < <(compgen -W "$clients" -- "$cur")
+          fi
+          ;;
+        -deny)
+          if (( COMP_CWORD == 3 )); then
+            local clients
+            clients=$(_piawg_list_clients)
+            mapfile -t COMPREPLY < <(compgen -W "$clients" -- "$cur")
+          else
+            local targets
+            targets=$(_piawg_list_lan_targets "${COMP_WORDS[3]:-}")
+            mapfile -t COMPREPLY < <(compgen -W "$targets" -- "$cur")
+          fi
+          ;;
+      esac
       return 0
       ;;
     -sync)

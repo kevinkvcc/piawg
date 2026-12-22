@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  DPI obfuscation (AWG 2.0 / 3.1) &amp; Native WireGuard · Travel Router ready · Traffic stats &amp; live monitor · PiVPN migration · No kernel module required
+  DPI obfuscation (AWG 2.0 / 3.1) &amp; Native WireGuard · Zero Trust LAN isolation · Travel Router ready · Traffic stats &amp; live monitor · PiVPN migration · No kernel module required
 </p>
 
 <p align="center">
@@ -26,6 +26,7 @@
 PiAWG packages an AmneziaWG VPN server and a friendly PiVPN-style CLI into a single multi-arch Docker image (`amd64` + `arm64`). It runs completely in userspace with no host kernel modules or privileged mode required—just `NET_ADMIN` and `/dev/net/tun`.
 
 - **AmneziaWG Obfuscation & Native WireGuard (`piawg -obfs`)**: Defaults to AmneziaWG `2.0` (official apps & UniFi Travel Router `6.6.123+`), with one-command switching to `3.1` (stronger anti-DPI) or standard WireGuard (`wg`, compatible with the official WireGuard app), plus quick parameter rotation anytime.
+- **Zero Trust LAN Isolation (`piawg -lan`)**: Fresh installs isolate VPN clients from your home LAN and from each other by default (`WAN-only`), allowing only internet access, internal DNS (port `53`), and explicitly whitelisted IPs, subnets, or ports—enforced live on the server with atomic zero-gap `iptables` reloads and no config re-imports.
 - **Backup, Restore & Easy PiVPN Migration (`piawg -bk`, `piawg -rs`)**: Back up and restore your full setup, or import an existing PiVPN WireGuard `.tgz` backup directly—including disabled clients—with automatic safety checks before applying.
 - **Built-in Traffic Stats & Live Monitor (`piawg -stat`)**: Track per-client and server-wide usage from 24 hours to all-time, view Daily / Weekly / Monthly / Yearly terminal graphs, and watch live 1-second bandwidth (press `Enter` to exit immediately).
 - **Automatic IPv6 Leak Protection & Client Upgrade (`piawg -sync -ipv6`)**: Prevents IPv6 leaks on dual-stack networks by default with instant IPv4 fallback, upgrades older IPv4-only clients in place without recreating them, and supports `-ipv4` profiles for strict routers.
@@ -129,7 +130,7 @@ docker compose pull && docker compose up -d
 
 Your server config, keys, client profiles, and traffic history live in `./data` (`/etc/amnezia/amneziawg`) and are preserved automatically across updates. Connected clients reconnect on their own.
 
-> **Updating to v1.8:** Older firewall rules are automatically upgraded on restart (run `piawg -d` to verify). If you have older IPv4-only clients and want IPv6 leak protection, run `piawg -sync -ipv6`.
+> **Updating to v2.0:** Existing `v1.x` installations and restored `v1.x` / PiVPN backups start in transition mode (`default=allow`) so existing admin devices are never locked out. Grant your admin device full LAN access (`piawg -lan -full <your-device>`), then enable Zero Trust isolation (`piawg -lan -default deny`). If you have older IPv4-only clients and want IPv6 leak protection, run `piawg -sync -ipv6`.
 
 ### Environment Variables (`.env`)
 
@@ -162,13 +163,14 @@ Run commands with `docker exec -it piawg piawg <command> [options]`.
 | Command | Sub-Options | Description |
 | :--- | :--- | :--- |
 | `piawg` | *(none, in a terminal)* | Open the interactive menu |
-| `piawg -a` | `[name]`, `-n <name>`, `-psk`, `-no-psk`, `-ipv4`, `-y`, `-h` | Create a new client profile |
+| `piawg -a` | `[name]`, `-n <name>`, `-full`, `-psk`, `-no-psk`, `-ipv4`, `-y`, `-h` | Create a new client profile (`-full` grants full LAN access) |
 | `piawg -c` | `-b`, `-h` | List connected clients and live session transfer (`-b` for raw bytes) |
-| `piawg -d` | `-h` | Run server, network, firewall, IPv6, and obfuscation diagnostics |
-| `piawg -l` | `-h` | List all enabled and disabled clients (sorted by IP address) |
+| `piawg -d` | `-h` | Run server, network, firewall, LAN isolation, IPv6, and obfuscation diagnostics |
+| `piawg -l` | `-h` | List all enabled and disabled clients with LAN access status (sorted by IP address) |
 | `piawg -qr` | `[client...]`, `-a256`, `-h` | Display client QR code (`-a256` for compact 256-color QR) |
 | `piawg -s` | `[client...]`, `-h` | Print one or more client `.conf` files |
 | `piawg -r` | `[client...]`, `-y`, `-h` | Permanently remove one or more clients and revoke access |
+| `piawg -lan` | `[<client>]`, `-full <client>`, `-allow <client> <target...>`, `-deny <client> <target...>`, `-reset <client>`, `-default <deny\|allow> [-y]`, `-h` | Manage Zero Trust LAN isolation & per-client whitelists |
 | `piawg -off` | `[client...]`, `-y`, `-v`, `-h` | Temporarily disable one or more clients (`-v` lists disabled clients) |
 | `piawg -on` | `[client...]`, `-y`, `-v`, `-h` | Re-enable one or more disabled clients (`-v` lists disabled clients) |
 | `piawg -bk` | `-h` | Back up server config, keys, client profiles, and traffic history to `./data/backups/` |
@@ -180,7 +182,7 @@ Run commands with `docker exec -it piawg piawg <command> [options]`.
 
 ### Interactive Menu & Safety Defaults
 
-Running `piawg` with no arguments in a terminal opens a simple numbered menu (item `10` shows your active interface, `awg0` by default):
+Running `piawg` with no arguments in a terminal opens a simple numbered menu (item `11` shows your active interface, `awg0` by default):
 
 <img src="assets/interactive-menu.png" alt="PiAWG Interactive Menu" width="560" />
 
@@ -197,10 +199,14 @@ piawg
 # Add a new client interactively (prompts for name & QR code)
 piawg -a
 
-# Add a client non-interactively (with custom name, or IPv4-only for strict routers)
-piawg -a -n macbook-pro -y
+# Add a client non-interactively (WAN-only by default, or -full for full LAN access)
+piawg -a -n macbook-pro -full -y
 piawg -a -n travel-router -ipv4 -y
 piawg -a -n guest-phone -no-psk -y
+
+# Grant a friend access to only one Jellyfin server port, while keeping the rest of your LAN isolated
+piawg -lan -allow guest-phone 192.168.1.50:8096/tcp
+piawg -lan guest-phone
 
 # Show a client QR code (use -a256 if your terminal prefers compact colors)
 piawg -qr iphone-16-pro
@@ -220,6 +226,35 @@ piawg -r old-phone -y
 
 # Check server health and configuration
 piawg -d
+```
+
+---
+
+## Zero Trust LAN Isolation (`piawg -lan`)
+
+Fresh installs isolate VPN clients by default (`default=deny` in `./data/lan-access.conf`): clients get full internet access and automatic TCP/UDP port `53` access to any configured internal DNS server (e.g. Pi-hole / AdGuard Home), while private LAN subnets, Docker networks, host services, and other VPN clients are blocked on the server via `iptables` (clients cannot bypass this via `AllowedIPs`). All rule changes apply atomically via `iptables-restore --noflush` with zero disconnects and no `.conf` re-imports.
+
+```bash
+# View LAN policy overview (opens interactive LAN menu in a terminal)
+piawg -lan
+
+# View detailed LAN access & internal DNS rules for one client
+piawg -lan friend2
+
+# Grant an admin device full LAN access (clears any previous specific rules)
+piawg -lan -full my-phone
+
+# Whitelist specific LAN IPs, subnets, or single ports (omit /tcp or /udp to allow both)
+piawg -lan -allow friend1 192.168.1.50:8096/tcp
+piawg -lan -allow friend2 192.168.2.0/24 192.168.1.50:443
+
+# Remove a whitelisted target, or reset a client back to WAN-only
+piawg -lan -deny friend2 192.168.1.50:443
+piawg -lan -reset friend1
+
+# Temporarily pause LAN isolation globally (preserves all saved rules) or re-enable Zero Trust
+piawg -lan -default allow
+piawg -lan -default deny
 ```
 
 ---

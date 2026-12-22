@@ -39,6 +39,18 @@ KEYS_DIR="${DIR}/keys"
 CONFIGS_DIR="${DIR}/configs"
 BACKUP_DIR="${PIAWG_BACKUP_DIR:-${DIR}/backups}"
 SETUP_VARS="${DIR}/setupVars.conf"
+LAN_CONF="${DIR}/lan-access.conf"
+if [[ -z "${PIAWG_CLI_BIN:-}" ]]; then
+  _ep_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd || echo "")"
+  if [[ -n "$_ep_dir" && -x "${_ep_dir}/../bin/piawg" ]]; then
+    PIAWG_CLI_BIN="${_ep_dir}/../bin/piawg"
+  elif [[ -n "$_ep_dir" && -x "${_ep_dir}/piawg" ]]; then
+    PIAWG_CLI_BIN="${_ep_dir}/piawg"
+  else
+    PIAWG_CLI_BIN="/usr/local/bin/piawg"
+  fi
+  unset _ep_dir
+fi
 
 normalize_subnet() {
   local s="${1:-10.8.1}"
@@ -1421,10 +1433,13 @@ configure_iptables_backend() {
 }
 
 init_if_needed() {
-  reject_symlinks "$DIR" "$KEYS_DIR" "$CONFIGS_DIR" "$BACKUP_DIR" "$CONF" "$SETUP_VARS" "$KEYS_DIR/server_priv" "$KEYS_DIR/server_pub"
+  reject_symlinks "$DIR" "$KEYS_DIR" "$CONFIGS_DIR" "$BACKUP_DIR" "$CONF" "$SETUP_VARS" "$LAN_CONF" "$KEYS_DIR/server_priv" "$KEYS_DIR/server_pub"
   mkdir -p "$DIR" "$KEYS_DIR" "$CONFIGS_DIR" "$BACKUP_DIR"
   chown 0:0 "$DIR" "$KEYS_DIR" "$CONFIGS_DIR" "$BACKUP_DIR" 2>/dev/null || true
   chmod 700 "$DIR" "$KEYS_DIR" "$CONFIGS_DIR" "$BACKUP_DIR" 2>/dev/null || true
+
+  local had_server_conf=0
+  [[ -f "$CONF" ]] && had_server_conf=1
 
   # Snapshot existing effective external Endpoint before syncing so we can warn if it changed
   local had_existing=0 old_host="" old_listen_port="" old_ep_port="" old_pub_port="" old_endpoint=""
@@ -1555,6 +1570,45 @@ EOF
     sync_existing_setup_vars "$EFFECTIVE_SUBNET"
   fi
 
+  # 4. lan-access.conf (Zero Trust LAN isolation single source of truth)
+  if [[ ! -f "$LAN_CONF" ]]; then
+    if (( had_server_conf == 0 )); then
+      (
+        umask 077
+        printf 'default=deny\n' > "$LAN_CONF"
+      )
+      chown 0:0 "$LAN_CONF" 2>/dev/null || true
+      chmod 600 "$LAN_CONF" 2>/dev/null || true
+      log "Initialized ${LAN_CONF} (default=deny, Zero Trust LAN isolation enabled)"
+    else
+      (
+        umask 077
+        printf 'default=allow\n' > "$LAN_CONF"
+      )
+      chown 0:0 "$LAN_CONF" 2>/dev/null || true
+      chmod 600 "$LAN_CONF" 2>/dev/null || true
+      log "Initialized ${LAN_CONF} (default=allow, transition mode for existing server config)"
+      SYNC_NOTICES+=("NOTICE: Upgraded from v1.x — LAN isolation is paused (default=allow) to prevent lockout. Run 'piawg -lan -full <client>' then 'piawg -lan -default deny' to enable Zero Trust.")
+    fi
+  else
+    chown 0:0 "$LAN_CONF" 2>/dev/null || true
+    chmod 600 "$LAN_CONF" 2>/dev/null || true
+    if awk '
+      BEGIN { ans = 1 }
+      /^[ \t]*(#|$)/ { next }
+      /^default=/ {
+        v = tolower(substr($0, 9))
+        gsub(/^[ \t]+|[ \t\r]+$/, "", v)
+        ans = (v == "allow" ? 0 : 1)
+        exit ans
+      }
+      { ans = 1; exit 1 }
+      END { exit ans }
+    ' "$LAN_CONF"; then
+      SYNC_NOTICES+=("NOTICE: LAN isolation is paused (default=allow in ${LAN_CONF}) — run 'piawg -lan -full <client>' then 'piawg -lan -default deny' to enable Zero Trust.")
+    fi
+  fi
+
   if (( had_existing == 1 )) && [[ -n "$old_endpoint" ]]; then
     local new_host new_listen_port new_ep_port new_pub_port new_endpoint=""
     new_host="$(read_setup_var "$SETUP_VARS" "PIAWG_HOST")"
@@ -1613,6 +1667,14 @@ if [[ "${PIAWG_ENTRYPOINT_INIT_ONLY:-0}" == "1" ]]; then
       teardown_ipvlan_ct_scrubber
     fi
   fi
+  if [[ "${PIAWG_TEST_LAN_FIREWALL:-0}" == "1" && -x "$PIAWG_CLI_BIN" ]]; then
+    PIAWG_NO_SUDO=1 PIAWG_SKIP_SYNC=0 PIAWG_DIR="$DIR" PIAWG_IFACE="$IFACE" PIAWG_CONF="$CONF" PIAWG_SETUP_VARS="$SETUP_VARS" \
+      "$PIAWG_CLI_BIN" --internal-lan-apply
+    if [[ "${PIAWG_TEST_LAN_TEARDOWN:-0}" == "1" ]]; then
+      PIAWG_NO_SUDO=1 PIAWG_SKIP_SYNC=0 PIAWG_DIR="$DIR" PIAWG_IFACE="$IFACE" PIAWG_CONF="$CONF" PIAWG_SETUP_VARS="$SETUP_VARS" \
+        "$PIAWG_CLI_BIN" --internal-lan-teardown
+    fi
+  fi
   emit_sync_notices
   exit 0
 fi
@@ -1644,6 +1706,20 @@ start_traffic_collector() {
   fi
 }
 
+apply_startup_lan_firewall() {
+  if [[ -x "$PIAWG_CLI_BIN" ]]; then
+    PIAWG_DIR="$DIR" PIAWG_IFACE="$IFACE" PIAWG_CONF="$CONF" PIAWG_SETUP_VARS="$SETUP_VARS" \
+      "$PIAWG_CLI_BIN" --internal-lan-apply
+  fi
+}
+
+teardown_startup_lan_firewall() {
+  if [[ -x "$PIAWG_CLI_BIN" ]]; then
+    PIAWG_DIR="$DIR" PIAWG_IFACE="$IFACE" PIAWG_CONF="$CONF" PIAWG_SETUP_VARS="$SETUP_VARS" \
+      "$PIAWG_CLI_BIN" --internal-lan-teardown || true
+  fi
+}
+
 cleanup() {
   log "Stopping ${IFACE}..."
   if [[ -n "$SLEEP_PID" ]]; then
@@ -1655,15 +1731,21 @@ cleanup() {
     COLLECTOR_PID=""
   fi
   "$AWG_QUICK" down "$IFACE" || true
+  teardown_startup_lan_firewall
   teardown_ipvlan_ct_scrubber
   exit 0
 }
 trap cleanup SIGTERM SIGINT
 
+# Pre-populate PIAWG_LAN_<iface> before bringing up TUN interface for zero fail-open startup gap
+apply_startup_lan_firewall
+
 # Bring up AmneziaWG interface
 log "Starting AmneziaWG interface ${IFACE} (userspace: amneziawg-go)..."
 run_awg_quick_up
 setup_ipvlan_ct_scrubber
+# Ensure PIAWG_LAN_<iface> jump hooks remain positioned ahead of PostUp FORWARD rules
+apply_startup_lan_firewall
 start_traffic_collector
 log "PiAWG is ready! Run 'docker exec -it piawg piawg -a' to create clients or 'piawg -d' for diagnostics."
 emit_sync_notices
