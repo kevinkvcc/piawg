@@ -468,6 +468,51 @@ get_server_subnet() {
   echo "${sub:-$SUBNET}"
 }
 
+canonical_ipv4_cidr() {
+  local input="$1" o1 o2 o3 o4 pfx ip_int mask_int net_int
+  input="${input//[[:space:]]/}"
+  if [[ "$input" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]]; then
+    o1=$((10#${BASH_REMATCH[1]}))
+    o2=$((10#${BASH_REMATCH[2]}))
+    o3=$((10#${BASH_REMATCH[3]}))
+    (( o1 <= 255 && o2 <= 255 && o3 <= 255 )) || return 1
+    printf '%d.%d.%d.0/24\n' "$o1" "$o2" "$o3"
+    return 0
+  fi
+  if [[ "$input" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})(/([0-9]{1,2}))?$ ]]; then
+    o1=$((10#${BASH_REMATCH[1]}))
+    o2=$((10#${BASH_REMATCH[2]}))
+    o3=$((10#${BASH_REMATCH[3]}))
+    o4=$((10#${BASH_REMATCH[4]}))
+    pfx="${BASH_REMATCH[6]:-24}"
+    pfx=$((10#$pfx))
+    (( o1 <= 255 && o2 <= 255 && o3 <= 255 && o4 <= 255 && pfx <= 32 )) || return 1
+    ip_int=$(( (o1 << 24) | (o2 << 16) | (o3 << 8) | o4 ))
+    if (( pfx == 0 )); then
+      mask_int=0
+    else
+      mask_int=$(( (0xFFFFFFFF << (32 - pfx)) & 0xFFFFFFFF ))
+    fi
+    net_int=$(( ip_int & mask_int ))
+    printf '%d.%d.%d.%d/%d\n' \
+      "$(( (net_int >> 24) & 255 ))" \
+      "$(( (net_int >> 16) & 255 ))" \
+      "$(( (net_int >> 8) & 255 ))" \
+      "$(( net_int & 255 ))" \
+      "$pfx"
+    return 0
+  fi
+  return 1
+}
+
+get_server_ipv4_cidr() {
+  local addr v4
+  addr="$(read_iface_key "Address")"
+  v4="${addr%%,*}"
+  v4="${v4//[[:space:]]/}"
+  canonical_ipv4_cidr "$v4" 2>/dev/null || canonical_ipv4_cidr "$(get_server_subnet)"
+}
+
 get_server_ula_prefix() {
   local addr tok v6_part=""
   addr="$(read_iface_key "Address")"
@@ -774,6 +819,21 @@ parse_peers() {
   ' "$CONF"
 }
 
+parse_peers_sorted() {
+  parse_peers | awk -F'\t' '
+    {
+      ip = $4
+      n = split(ip, o, ".")
+      if (n == 4 && o[1] ~ /^[0-9]+$/ && o[2] ~ /^[0-9]+$/ && o[3] ~ /^[0-9]+$/ && o[4] ~ /^[0-9]+$/ &&
+          o[1] + 0 <= 255 && o[2] + 0 <= 255 && o[3] + 0 <= 255 && o[4] + 0 <= 255) {
+        printf "0\t%03d.%03d.%03d.%03d\t%s\n", o[1] + 0, o[2] + 0, o[3] + 0, o[4] + 0, $0
+      } else {
+        printf "1\t999.999.999.999\t%s\n", $0
+      }
+    }
+  ' | LC_ALL=C sort -t$'\t' -k1,1n -k2,2 -k4,4 | cut -f3-
+}
+
 client_status() {
   local target="$1"
   parse_peers | awk -F'\t' -v t="$target" '$2 == t { print $1; exit }'
@@ -889,6 +949,7 @@ cmd_help() {
 ::: Control all PiAWG (AmneziaWG) specific functions!
 :::
 ::: Usage: piawg <command> [option]  (run 'piawg <command> -h' for details)
+:::        piawg                     (open interactive menu in a terminal)
 :::
 ::: Commands:
 :::    -a           Create a client conf profile (-ipv4 for IPv4-only)
@@ -901,9 +962,9 @@ cmd_help() {
 :::  -off           Disable one or more clients (-v to list disabled)
 :::   -on           Re-enable one or more disabled clients (-v to list)
 :::   -bk           Backup server config, keys & client profiles
-:::   -rs           Restore server config, keys & client profiles
-::: -sync           Sync Endpoint, MTU & obfuscation to client confs
-::: -obfs           Switch obfuscation profile (2.0 / 3.1) or rotate
+:::   -rs           Restore PiAWG backup or import PiVPN WireGuard backup
+::: -sync           Sync Endpoint, MTU & obfuscation (-ipv6 for IPv6 backfill)
+::: -obfs           Switch obfuscation profile (2.0 / 3.1 / wg) or rotate
 ::: -stat           Show client traffic stats & graphs (-live for monitor)
 :::    -h           Show this help dialog
 HELP
@@ -1013,18 +1074,76 @@ cmd_debug() {
     has_error=1
   fi
 
-  local nat_ok=0
-  if command -v iptables &>/dev/null && iptables -t nat -S 2>/dev/null | grep -qE "MASQUERADE|SNAT"; then
-    nat_ok=1
+  local dbg_vpn_cidr nat_ok=0 nat_scoped=0 nat_rules="" fwd_rules="" ipt_bin
+  dbg_vpn_cidr="$(get_server_ipv4_cidr)"
+  for ipt_bin in iptables iptables-legacy; do
+    command -v "$ipt_bin" &>/dev/null || continue
+    if [[ -z "$nat_rules" ]]; then
+      nat_rules=$("$ipt_bin" -t nat -S 2>/dev/null || true)
+    fi
+    if [[ -z "$fwd_rules" ]]; then
+      fwd_rules=$("$ipt_bin" -t filter -S FORWARD 2>/dev/null || "$ipt_bin" -S FORWARD 2>/dev/null || true)
+    fi
+  done
+
+  if [[ -n "$nat_rules" ]]; then
+    if grep -qE -- "-A POSTROUTING .*-s ${dbg_vpn_cidr//./\\.}[[:space:]].*-j (MASQUERADE|SNAT)" <<< "$nat_rules"; then
+      nat_ok=1
+      nat_scoped=1
+    elif grep -qE "MASQUERADE|SNAT" <<< "$nat_rules"; then
+      nat_ok=1
+    fi
   elif command -v nft &>/dev/null && nft list ruleset 2>/dev/null | grep -qiE "masquerade|snat"; then
     nat_ok=1
+    nat_scoped=2
   fi
 
-  if (( nat_ok == 1 )); then
-    echo -e "  [\e[1;32mOK\e[0m]   NAT Masquerade/SNAT rule detected"
+  if (( nat_ok == 1 && nat_scoped == 1 )); then
+    echo -e "  [\e[1;32mOK\e[0m]   NAT Masquerade/SNAT rule detected (scoped: ${dbg_vpn_cidr})"
+  elif (( nat_ok == 1 && nat_scoped == 2 )); then
+    echo -e "  [\e[1;32mOK\e[0m]   NAT Masquerade/SNAT rule detected (nftables)"
+  elif (( nat_ok == 1 )); then
+    echo -e "  [\e[1;33mWARN\e[0m] NAT Masquerade/SNAT rule detected, but not scoped to ${dbg_vpn_cidr}"
   else
     echo -e "  [\e[1;31mFAIL\e[0m] No NAT Masquerade rule found (clients cannot reach internet)"
     has_error=1
+  fi
+
+  if [[ -n "$fwd_rules" ]]; then
+    local fwd_check
+    fwd_check=$(printf '%s\n' "$fwd_rules" | awk -v iface="$IFACE" '
+      BEGIN { mss_in=0; mss_out=0; acc_in=0; acc_rel=0; n=0 }
+      {
+        n++
+        if ($0 ~ ("-i " iface "([[:space:]]|$)") && $0 ~ /--clamp-mss-to-pmtu/) { if (!mss_in) mss_in = n }
+        if ($0 ~ ("-o " iface "([[:space:]]|$)") && $0 ~ /--clamp-mss-to-pmtu/) { if (!mss_out) mss_out = n }
+        if ($0 ~ ("-i " iface "([[:space:]]|$)") && $0 ~ /-j ACCEPT([[:space:]]|$)/ && $0 !~ /RELATED,ESTABLISHED/) { if (!acc_in) acc_in = n }
+        if ($0 ~ ("-o " iface "([[:space:]]|$)") && $0 ~ /RELATED,ESTABLISHED/ && $0 ~ /-j ACCEPT([[:space:]]|$)/) { if (!acc_rel) acc_rel = n }
+      }
+      END {
+        if (mss_in && mss_out && acc_in && acc_rel) {
+          if (mss_in < acc_in && mss_in < acc_rel && mss_out < acc_in && mss_out < acc_rel) {
+            print "OK"
+          } else {
+            print "ORDER"
+          }
+        } else {
+          miss = ""
+          if (!mss_in) miss = miss (miss ? "," : "") "TCPMSS(-i)"
+          if (!mss_out) miss = miss (miss ? "," : "") "TCPMSS(-o)"
+          if (!acc_in) miss = miss (miss ? "," : "") "FORWARD(-i)"
+          if (!acc_rel) miss = miss (miss ? "," : "") "RELATED,ESTABLISHED(-o)"
+          print "MISSING:" miss
+        }
+      }
+    ')
+    if [[ "$fwd_check" == "OK" ]]; then
+      echo -e "  [\e[1;32mOK\e[0m]   Scoped FORWARD & bidirectional TCPMSS rules active (${IFACE})"
+    elif [[ "$fwd_check" == "ORDER" ]]; then
+      echo -e "  [\e[1;33mWARN\e[0m] Scoped TCPMSS rules for ${IFACE} are positioned after FORWARD ACCEPT rules"
+    else
+      echo -e "  [\e[1;33mWARN\e[0m] Scoped FORWARD/TCPMSS rule(s) missing for ${IFACE}: ${fwd_check#MISSING:}"
+    fi
   fi
 
   local dbg_ula
@@ -1034,6 +1153,17 @@ cmd_debug() {
       echo -e "  [\e[1;32mOK\e[0m]   IPv6 leak prevention active (ULA: ${dbg_ula}::/64, ip6tables FORWARD REJECT)"
     else
       echo -e "  [\e[1;33mWARN\e[0m] IPv6 ULA (${dbg_ula}::/64) configured but ip6tables FORWARD REJECT rule not detected"
+    fi
+    local dbg_v4_only_count
+    dbg_v4_only_count=$(list_ipv6_eligible_clients | wc -l)
+    if (( dbg_v4_only_count > 0 )); then
+      echo "  [INFO] ${dbg_v4_only_count} full-tunnel client(s) are IPv4-only (run 'piawg -sync -ipv6' to add IPv6 leak prevention)"
+    fi
+  else
+    local dbg_v6_block
+    dbg_v6_block="$(normalize_bool "${PIAWG_IPV6_BLOCK:-1}")"
+    if [[ "$dbg_v6_block" == "1" ]]; then
+      echo -e "  [\e[1;33mWARN\e[0m] IPv6 leak prevention is enabled (PIAWG_IPV6_BLOCK=1) but inactive — check container logs / net.ipv6.conf.all.forwarding=1"
     fi
   fi
 
@@ -1147,6 +1277,9 @@ cmd_debug() {
     1.5)
       echo -e "\n  [\e[1;36mINFO\e[0m] Legacy Strict AWG 1.5 profile active"
       ;;
+    wg)
+      echo -e "\n  [\e[1;36mINFO\e[0m] Native WireGuard mode active (no obfuscation; compatible with official WireGuard clients; switch via 'piawg -obfs 2.0' or 'piawg -obfs 3.1')"
+      ;;
   esac
 
   echo ""
@@ -1239,7 +1372,7 @@ CONN_HELP
   while IFS= read -r dname; do
     [[ -n "$dname" ]] || continue
     format_client_label "$dname"
-  done < <(parse_peers | awk -F'\t' '$1 == "disabled" { print $2 }')
+  done < <(get_client_list "disabled")
 }
 
 print_qr() {
@@ -1336,7 +1469,7 @@ get_client_list() {
     if [[ "$filter" == "all" || "$status" == "$filter" ]]; then
       echo "$name"
     fi
-  done < <(parse_peers | sort -t$'\t' -k4,4V)
+  done < <(parse_peers_sorted)
 }
 
 resolve_index_or_name() {
@@ -1374,8 +1507,11 @@ prompt_select_clients() {
     echo "  $((i+1))) $(format_client_label "${candidates[$i]}")"
   done
 
-  local line
-  read -erp "$prompt_text" line || true
+  local line=""
+  if ! read -erp "$prompt_text" line && [[ -z "$line" ]]; then
+    [[ -t 0 ]] && echo ""
+    return 2
+  fi
   local -a tokens=()
   read -ra tokens <<< "$line"
   if (( ${#tokens[@]} == 0 )); then
@@ -1567,7 +1703,17 @@ ADD_HELP
       err "Client name is required in non-interactive mode."
       exit 1
     fi
-    read -erp "Enter a Name for the Client: " dev || true
+    if ! read -erp "Enter a Name for the Client (Enter to cancel): " dev && [[ -z "$dev" ]]; then
+      echo ""
+      echo "::: Cancelled."
+      exit 0
+    fi
+    dev="${dev#"${dev%%[![:space:]]*}"}"
+    dev="${dev%"${dev##*[![:space:]]}"}"
+    if [[ -z "$dev" ]]; then
+      echo "::: Cancelled."
+      exit 0
+    fi
   fi
   validate_client_name "$dev" || exit 1
   validate_client_not_interface "$dev" || exit 1
@@ -1784,13 +1930,13 @@ cmd_qr() {
   if [[ ${#targets[@]} -eq 0 ]]; then
     echo "::: Available client profiles :::"
     local rc=0
-    prompt_select_clients targets "all" "Enter index/name of the client(s) to show: " || rc=$?
+    prompt_select_clients targets "all" "Enter index/name of the client(s) to show (Enter to cancel): " || rc=$?
     if (( rc == 1 )); then
       echo "::: No client profiles found."
       exit 1
     elif (( rc == 2 || ${#targets[@]} == 0 )); then
-      err "You cannot leave this blank."
-      exit 1
+      echo "::: Cancelled."
+      exit 0
     fi
   fi
 
@@ -1833,13 +1979,13 @@ cmd_show() {
   if [[ ${#targets[@]} -eq 0 ]]; then
     echo "::: Available client profiles :::"
     local rc=0
-    prompt_select_clients targets "all" "Enter index/name of the client(s) to show: " || rc=$?
+    prompt_select_clients targets "all" "Enter index/name of the client(s) to show (Enter to cancel): " || rc=$?
     if (( rc == 1 )); then
       echo "::: No client profiles found."
       exit 1
     elif (( rc == 2 || ${#targets[@]} == 0 )); then
-      err "You cannot leave this blank."
-      exit 1
+      echo "::: Cancelled."
+      exit 0
     fi
   fi
 
@@ -1860,6 +2006,7 @@ cmd_show() {
 LAST_BACKUP_ARCHIVE=""
 
 _run_backup() {
+  LAST_BACKUP_ARCHIVE=""
   local sudo_home=""
   if [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]] && id "$SUDO_USER" &>/dev/null; then
     sudo_home=$(getent passwd "$SUDO_USER" | cut -d: -f6)
@@ -1929,53 +2076,75 @@ _run_backup() {
     "$PIAWG_STAT_BIN" --flush-daemon --db "${DIR}/traffic.db" --dir "$DIR" --iface "$IFACE" --conf "$CONF" --awg "$REAL_AWG" 2>/dev/null || true
   fi
   if [[ -f "${DIR}/traffic.db" && ! -L "${DIR}/traffic.db" ]]; then
-    tmp_db_snap=$(mktemp -d "${TMPDIR:-/tmp}/piawg-dbbk.XXXXXX")
-    _register_cleanup "$tmp_db_snap"
-    chmod 700 "$tmp_db_snap"
-    mkdir -p "${tmp_db_snap}/${base_dir_name}"
-    chmod 700 "${tmp_db_snap}/${base_dir_name}"
-    if [[ -x "$PIAWG_STAT_BIN" ]] && "$PIAWG_STAT_BIN" --backup-to "${tmp_db_snap}/${base_dir_name}/traffic.db" --db "${DIR}/traffic.db" 2>/dev/null; then
-      :
-    elif [[ ! -e "${DIR}/traffic.db-wal" ]] && cp -f "${DIR}/traffic.db" "${tmp_db_snap}/${base_dir_name}/traffic.db" 2>/dev/null; then
-      chmod 600 "${tmp_db_snap}/${base_dir_name}/traffic.db" 2>/dev/null || true
-    else
-      rm -rf "$tmp_db_snap"
-      _unregister_cleanup "$tmp_db_snap"
-      tmp_db_snap=""
+    tmp_db_snap=$(mktemp -d "${TMPDIR:-/tmp}/piawg-dbbk.XXXXXX") || return 1
+    if [[ -n "$tmp_db_snap" ]]; then
+      _register_cleanup "$tmp_db_snap"
+      chmod 700 "$tmp_db_snap" || return 1
+      mkdir -p "${tmp_db_snap}/${base_dir_name}" || return 1
+      chmod 700 "${tmp_db_snap}/${base_dir_name}" || return 1
+      if [[ -x "$PIAWG_STAT_BIN" ]] && "$PIAWG_STAT_BIN" --backup-to "${tmp_db_snap}/${base_dir_name}/traffic.db" --db "${DIR}/traffic.db" 2>/dev/null; then
+        :
+      elif [[ ! -e "${DIR}/traffic.db-wal" ]] && cp -f "${DIR}/traffic.db" "${tmp_db_snap}/${base_dir_name}/traffic.db" 2>/dev/null; then
+        chmod 600 "${tmp_db_snap}/${base_dir_name}/traffic.db" 2>/dev/null || true
+      else
+        rm -rf "$tmp_db_snap"
+        _unregister_cleanup "$tmp_db_snap"
+        tmp_db_snap=""
+      fi
     fi
   fi
 
-  tmp_tar=$(mktemp "${TMPDIR:-/tmp}/piawg-bk.XXXXXX.tar")
+  tmp_tar=$(mktemp "${TMPDIR:-/tmp}/piawg-bk.XXXXXX.tar") || return 1
   _register_cleanup "$tmp_tar"
-  chmod 600 "$tmp_tar"
+  chmod 600 "$tmp_tar" || return 1
   (
     umask 077
-    tar "${tar_excludes[@]}" -cf "$tmp_tar" -C "$(dirname "$DIR")" "$base_dir_name"
+    tar "${tar_excludes[@]}" -cf "$tmp_tar" -C "$(dirname "$DIR")" "$base_dir_name" || exit 1
     if [[ -n "$tmp_db_snap" && -f "${tmp_db_snap}/${base_dir_name}/traffic.db" ]]; then
-      tar -rf "$tmp_tar" -C "$tmp_db_snap" "${base_dir_name}/traffic.db"
+      tar -rf "$tmp_tar" -C "$tmp_db_snap" "${base_dir_name}/traffic.db" || exit 1
     fi
-  )
+  ) || return 1
 
   if [[ $EUID -eq 0 && -n "$sudo_home" && "$target_dir" == "${sudo_home}/"* ]]; then
-    # Stream gzipped tar archive as root, write destination file under SUDO_USER's own privileges
-    gzip -c "$tmp_tar" | \
-      sudo -u "$SUDO_USER" -- bash -c '
-        set -euo pipefail
-        umask 077
-        mkdir -p "$1"
-        rm -f "$2"
-        cat > "$2"
-        chmod 600 "$2"
-      ' _ "$target_dir" "$archive"
+    # Stream gzipped tar archive as root, write destination file atomically under SUDO_USER's own privileges
+    if ! (
+      set -o pipefail
+      gzip -c "$tmp_tar" | \
+        sudo -u "$SUDO_USER" -- bash -c '
+          set -euo pipefail
+          umask 077
+          mkdir -p "$1"
+          tmp_out=$(mktemp "${1}/.piawg-bk.XXXXXX")
+          trap '\''rm -f "$tmp_out"'\'' EXIT
+          cat > "$tmp_out"
+          chmod 600 "$tmp_out"
+          mv -f "$tmp_out" "$2"
+          trap - EXIT
+        ' _ "$target_dir" "$archive"
+    ); then
+      sudo -u "$SUDO_USER" -- rm -f "$archive" 2>/dev/null || true
+      return 1
+    fi
   else
-    mkdir -p "$target_dir"
+    mkdir -p "$target_dir" || return 1
     [[ "$target_dir" == "${DIR}/"* ]] && chmod 700 "$target_dir" 2>/dev/null || true
-    rm -f "$archive"
-    (
+    local tmp_archive=""
+    tmp_archive=$(mktemp "${target_dir}/.piawg-bk.XXXXXX.tgz") || return 1
+    _register_cleanup "$tmp_archive"
+    if ! (
       umask 077
-      gzip -c "$tmp_tar" > "$archive"
-    )
-    chmod 600 "$archive"
+      gzip -c "$tmp_tar" > "$tmp_archive"
+    ); then
+      rm -f "$tmp_archive"
+      _unregister_cleanup "$tmp_archive"
+      return 1
+    fi
+    if ! chmod 600 "$tmp_archive" || ! mv -f "$tmp_archive" "$archive"; then
+      rm -f "$tmp_archive"
+      _unregister_cleanup "$tmp_archive"
+      return 1
+    fi
+    _unregister_cleanup "$tmp_archive"
   fi
   rm -f "$tmp_tar"
   _unregister_cleanup "$tmp_tar"
@@ -2183,7 +2352,7 @@ cmd_restore() {
     case "$1" in
       -h)
         cat << 'RS_HELP'
-::: Restore AmneziaWG server config, keys, and client profiles from a backup
+::: Restore a PiAWG backup or import a PiVPN WireGuard backup (.tgz)
 :::
 ::: Usage: piawg -rs [backup_number|filename.tgz] [-y] [-force]
 :::
@@ -2295,12 +2464,14 @@ PY
       exit 1
     fi
     echo ""
-    if ! read -e -r -p "Select backup number to restore (1-${#backup_files[@]}, or q to cancel): " selection; then
+    if ! read -e -r -p "Select backup number to restore (1-${#backup_files[@]}, Enter to cancel): " selection; then
       echo ""
       echo "::: Restore cancelled."
       exit 0
     fi
-    if [[ -z "$selection" || "$selection" == "q" || "$selection" == "Q" ]]; then
+    selection="${selection#"${selection%%[![:space:]]*}"}"
+    selection="${selection%"${selection##*[![:space:]]}"}"
+    if [[ -z "$selection" ]]; then
       echo "::: Restore cancelled."
       exit 0
     fi
@@ -2350,20 +2521,61 @@ PY
   _register_cleanup "$stage_dir"
   chmod 700 "$stage_dir"
 
-  # Validate archive security (compressed/uncompressed size caps, bounded header scan,
-  # no path traversal, no symlinks/hardlinks/devices, no duplicate paths, whitelisted files only,
-  # and PreUp/PostUp hook RCE guard) BEFORE writing extracted files into staging dir or prompting.
-  if ! python3 - "$archive_path" "$stage_dir" "$IFACE" "$force_restore" << 'PY'
-import os, re, sys, tarfile
+  local restore_egress_dev restore_default_mtu
+  restore_egress_dev=$(ip route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}' || true)
+  if [[ -z "$restore_egress_dev" || ! "$restore_egress_dev" =~ ^[a-zA-Z0-9_.:@-]{1,15}$ ]]; then
+    restore_egress_dev="eth0"
+  fi
+  restore_default_mtu="$DEFAULT_MTU"
+  if [[ ! "$restore_default_mtu" =~ ^[0-9]+$ ]] || (( 10#$restore_default_mtu < 576 || 10#$restore_default_mtu > 9000 )); then
+    restore_default_mtu="1280"
+  else
+    restore_default_mtu="$((10#$restore_default_mtu))"
+  fi
 
-archive_path, stage_dir, iface, force_flag = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+  local restore_lan_bypass="${PIAWG_LAN_BYPASS:-}"
+  if [[ -z "$restore_lan_bypass" && -f "$PIAWG_SETUP_VARS" ]]; then
+    restore_lan_bypass="$(read_setup_var_from_file "$PIAWG_SETUP_VARS" "PIAWG_LAN_BYPASS")"
+  fi
+
+  # Single-pass archive validator & router:
+  # - Enforces compressed/uncompressed size caps, member cap, no path traversal, no symlinks/hardlinks/devices.
+  # - Detects archive type BEFORE single-wrapper-dir strip_prefix:
+  #   1. PiVPN OpenVPN (etc/openvpn/ or *.ovpn) -> abort immediately
+  #   2. PiVPN WireGuard (etc/wireguard/wg0.conf) -> validate, CRLF normalize, 2-pass rename, convert to pure wg
+  #   3. PiAWG native (<iface>.conf, allow 1 wrapper dir) -> existing validation & hook RCE guard
+  if ! python3 - "$archive_path" "$stage_dir" "$IFACE" "$force_restore" "$restore_default_mtu" "$restore_egress_dev" "$restore_lan_bypass" << 'PY'
+import datetime, os, re, sys, tarfile
+
+archive_path, stage_dir, iface, force_flag, default_mtu, egress_dev, lan_bypass_raw = sys.argv[1:8]
 MAX_ARCHIVE_BYTES = 20 * 1024 * 1024  # 20 MiB compressed cap
 MAX_MEMBERS = 2000
 MAX_BYTES = 50 * 1024 * 1024          # 50 MiB uncompressed cap
 SAFE_FILE_RE = re.compile(r'^[A-Za-z0-9._-]{1,128}$')
-SAFE_IPTABLES_CMD_RE = re.compile(r'^ip6?tables[ \t]+[A-Za-z0-9_./:%@ ,=-]+(?:[ \t]+2>/dev/null[ \t]+\|\|[ \t]+true)?$')
+PIVPN_SAFE_FILE_RE = re.compile(r'^[A-Za-z0-9.@_-]{1,128}$')
+VALID_NAME_RE = re.compile(r'^[A-Za-z0-9_-]+$')
+SAFE_IPTABLES_CMD_RE = re.compile(
+    r'^ip6?tables[ \t]+[A-Za-z0-9_./:%@ ,=-]+'
+    r'(?:[ \t]+2>/dev/null[ \t]+\|\|[ \t]+(?:true|ip6?tables[ \t]+[A-Za-z0-9_./:%@ ,=-]+))?$'
+)
+SAFE_IPTABLES_WHILE_RE = re.compile(
+    r'^while[ \t]+ip6?tables[ \t]+[A-Za-z0-9_./:%@ ,=-]+[ \t]+2>/dev/null$'
+)
+OBFS_KEYS = {
+    "jc", "jmin", "jmax",
+    "s1", "s2", "s3", "s4",
+    "h1", "h2", "h3", "h4",
+    "i1", "i2", "i3", "i4", "i5",
+    "headerprotectionkey", "randomtrailers", "contentpaddingaddition",
+    "disablecookies", "rekyaftertime", "rekeyaftertime", "rekeytimeout",
+    "rejectaftertime", "keepalivetimeout", "maxhandshakeattempts",
+}
+HOOK_KEYS = {"preup", "postup", "predown", "postdown", "saveconfig"}
 ALLOWED_ROOTS = {f"{iface}.conf", "setupVars.conf", ".obfs_initialized", "traffic.db", "keys", "configs"}
 IGNORED_OS_JUNK = {".DS_Store", "Thumbs.db", "desktop.ini"}
+PEER_MARKER_RE = re.compile(r'^((?:#\[disabled\] |#DISABLED# )?### (?:begin|end) )(.+?)( ###[ \t]*)$')
+LEGACY_DISABLED_MARKER_RE = re.compile(r'^(# \[DISABLED\] )(.+?)([ \t]*)$')
+IPV4_CIDR24_RE = re.compile(r'^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})/24$')
 
 def clean_tty(s):
     return re.sub(r'[\x00-\x1f\x7f-\x9f]', '?', str(s))
@@ -2371,6 +2583,14 @@ def clean_tty(s):
 def fail(msg):
     sys.stderr.write(f"::: Error: Archive validation failed: {clean_tty(msg)}\n")
     sys.exit(1)
+
+def write_staged_bytes(dest, data, stage_real, open_flags):
+    dest_real = os.path.realpath(os.path.dirname(dest))
+    if dest_real != stage_real and not dest_real.startswith(stage_real + os.sep):
+        fail(f"destination escaped staging directory: '{dest}'")
+    fd = os.open(dest, open_flags, 0o600)
+    with os.fdopen(fd, "wb") as out:
+        out.write(data)
 
 try:
     st = os.lstat(archive_path)
@@ -2423,125 +2643,708 @@ with tf:
     if not raw_items:
         fail("archive contains no restorable files")
 
-    # Strip single common top-level wrapper directory (e.g. amneziawg/) if present
+    # 1. Detect archive type BEFORE applying single-wrapper-dir strip_prefix
     first_parts = {parts[0] for _, parts in raw_items}
-    strip_prefix = len(first_parts) == 1 and next(iter(first_parts)) not in ALLOWED_ROOTS
+    is_pivpn_ovpn = any(
+        parts[:2] == ["etc", "openvpn"]
+        or (len(parts) >= 3 and parts[1:3] == ["etc", "openvpn"])
+        or (m.isfile() and parts[-1].lower().endswith(".ovpn"))
+        for m, parts in raw_items
+    )
+    if is_pivpn_ovpn:
+        fail("PiVPN OpenVPN backups are not supported; only PiVPN WireGuard and PiAWG backups can be restored")
 
-    validated = []
-    seen_files = set()
-    has_iface_conf = False
-    for m, parts in raw_items:
-        rel_parts = parts[1:] if strip_prefix else parts
-        if not rel_parts:
-            continue
+    has_direct_pivpn_wg = any(
+        m.isfile() and parts == ["etc", "wireguard", "wg0.conf"]
+        for m, parts in raw_items
+    )
+    pivpn_strip = False
+    if not has_direct_pivpn_wg and len(first_parts) == 1 and next(iter(first_parts)) not in ("etc", "home", "root"):
+        if any(m.isfile() and parts[1:] == ["etc", "wireguard", "wg0.conf"] for m, parts in raw_items):
+            pivpn_strip = True
 
-        leaf = rel_parts[-1]
-        if m.isfile() and (leaf in IGNORED_OS_JUNK or leaf.startswith("._")):
-            continue
+    is_pivpn_wg = has_direct_pivpn_wg or pivpn_strip
 
-        top = rel_parts[0]
-        if top not in ALLOWED_ROOTS:
-            fail(f"unexpected path in archive: '{'/'.join(rel_parts)}'")
-
-        rel_key = "/".join(rel_parts)
-        if m.isfile():
-            if rel_key in seen_files:
-                fail(f"duplicate file entry in archive: '{rel_key}'")
-            seen_files.add(rel_key)
-
-        if top in (f"{iface}.conf", "setupVars.conf", ".obfs_initialized", "traffic.db"):
-            if len(rel_parts) != 1 or not m.isfile():
-                fail(f"invalid entry for '{top}'")
-            if top == f"{iface}.conf":
-                if m.size == 0:
-                    fail(f"'{iface}.conf' in archive is empty")
-                has_iface_conf = True
-            validated.append((m, rel_parts))
-        elif top in ("keys", "configs"):
-            if len(rel_parts) == 1:
-                if not m.isdir():
-                    fail(f"'{top}' must be a directory")
-                validated.append((m, rel_parts))
-            elif len(rel_parts) == 2:
-                fname = rel_parts[1]
-                if not m.isfile() or fname.startswith(".") or not SAFE_FILE_RE.match(fname):
-                    fail(f"invalid file in '{top}/': '{fname}'")
-                validated.append((m, rel_parts))
-            else:
-                fail(f"nested subdirectories not allowed under '{top}/': '{'/'.join(rel_parts)}'")
-
-    if not has_iface_conf:
-        fail(f"archive does not contain '{iface}.conf'")
-
-    # Inspect server config in memory for null bytes and unsafe PreUp/PostUp/PreDown/PostDown hooks BEFORE extracting files
-    iface_member = next(m for m, rel_parts in validated if rel_parts == [f"{iface}.conf"])
-    conf_src = tf.extractfile(iface_member)
-    if conf_src is None:
-        fail(f"failed to read '{iface}.conf' from archive")
-    raw_conf = conf_src.read(MAX_BYTES + 1)
-    if len(raw_conf) > MAX_BYTES:
-        fail(f"extracted data exceeds safety limit ({MAX_BYTES // (1024*1024)} MiB)")
-    if b"\x00" in raw_conf:
-        fail(f"'{iface}.conf' contains null bytes")
-
-    if force_flag != "1":
-        conf_text = raw_conf.decode("utf-8", errors="replace")
-        in_iface = False
-        for raw_line in conf_text.splitlines():
-            stripped = raw_line.strip()
-            if not stripped or stripped.startswith("#"):
-                continue
-            if re.match(r'^\[Interface\](\s*#.*)?$', stripped, re.IGNORECASE):
-                in_iface = True
-                continue
-            if stripped.startswith("["):
-                in_iface = False
-                continue
-            if in_iface and "=" in stripped:
-                k, v = stripped.split("=", 1)
-                k_low = k.strip().lower()
-                v_clean = v.strip()
-                if k_low in ("preup", "predown"):
-                    fail(f"unsafe '{k.strip()}' hook in {iface}.conf (re-run with -force only if trusted)")
-                if k_low in ("postup", "postdown"):
-                    for seg in v_clean.split(";"):
-                        seg = seg.strip()
-                        if not seg:
-                            continue
-                        if not SAFE_IPTABLES_CMD_RE.match(seg):
-                            fail(f"non-standard command in '{k.strip()}' hook of {iface}.conf (re-run with -force only if trusted)")
-
-    # Safe byte-copy extraction into staging directory (no tar.extractall, O_NOFOLLOW + actual byte cap)
     os.makedirs(os.path.join(stage_dir, "keys"), mode=0o700, exist_ok=True)
     os.makedirs(os.path.join(stage_dir, "configs"), mode=0o700, exist_ok=True)
     stage_real = os.path.realpath(stage_dir)
     open_flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
-    written_bytes = 0
 
-    for m, rel_parts in validated:
-        dest = os.path.join(stage_dir, *rel_parts)
-        dest_real = os.path.realpath(os.path.dirname(dest))
-        if dest_real != stage_real and not dest_real.startswith(stage_real + os.sep):
-            fail(f"destination escaped staging directory: '{dest}'")
-        if m.isdir():
-            os.makedirs(dest, mode=0o700, exist_ok=True)
-        else:
-            src = tf.extractfile(m)
+    if is_pivpn_wg:
+        # --- PiVPN WireGuard branch ---
+        seen_files = set()
+        wg_member = None
+        key_members = {}     # fname -> tarinfo
+        conf_members = {}    # fname -> tarinfo (excluding clients.txt)
+        clients_txt_member = None
+
+        for m, parts in raw_items:
+            rel_parts = parts[1:] if pivpn_strip else parts
+            if not rel_parts:
+                continue
+
+            leaf = rel_parts[-1]
+            if m.isfile() and (leaf in IGNORED_OS_JUNK or leaf.startswith("._")):
+                continue
+
+            rel_key = "/".join(rel_parts)
+            if m.isfile():
+                if rel_key in seen_files:
+                    fail(f"duplicate file entry in archive: '{rel_key}'")
+                seen_files.add(rel_key)
+
+            # Skip duplicate home/<user>/configs/*.conf and root/configs/*.conf
+            if rel_parts[0] == "home":
+                if m.isdir() and (len(rel_parts) <= 2 or (len(rel_parts) == 3 and rel_parts[2] == "configs")):
+                    continue
+                if m.isfile() and len(rel_parts) == 4 and rel_parts[2] == "configs" and rel_parts[3].endswith(".conf"):
+                    continue
+                fail(f"unexpected path in PiVPN archive: '{rel_key}'")
+            if rel_parts[0] == "root":
+                if m.isdir() and (len(rel_parts) == 1 or (len(rel_parts) == 2 and rel_parts[1] == "configs")):
+                    continue
+                if m.isfile() and len(rel_parts) == 3 and rel_parts[1] == "configs" and rel_parts[2].endswith(".conf"):
+                    continue
+                fail(f"unexpected path in PiVPN archive: '{rel_key}'")
+
+            if rel_parts == ["etc"] or rel_parts == ["etc", "wireguard"]:
+                if not m.isdir():
+                    fail(f"'{rel_key}' must be a directory")
+                continue
+
+            if rel_parts[:2] != ["etc", "wireguard"]:
+                fail(f"unexpected path in PiVPN archive: '{rel_key}'")
+
+            sub = rel_parts[2:]
+            if sub == ["wg0.conf"]:
+                if not m.isfile() or m.size == 0:
+                    fail("'etc/wireguard/wg0.conf' is missing or empty")
+                wg_member = m
+            elif sub == ["keys"] or sub == ["configs"]:
+                if not m.isdir():
+                    fail(f"'etc/wireguard/{sub[0]}' must be a directory")
+            elif len(sub) == 2 and sub[0] == "keys":
+                fname = sub[1]
+                if not m.isfile() or fname in (".", "..") or fname.startswith("._") or fname in IGNORED_OS_JUNK or not PIVPN_SAFE_FILE_RE.match(fname):
+                    fail(f"invalid file in 'etc/wireguard/keys/': '{fname}'")
+                if fname.endswith("_priv"):
+                    stem = fname[:-5]
+                elif fname.endswith("_pub") or fname.endswith("_psk"):
+                    stem = fname[:-4]
+                else:
+                    fail(f"unexpected key file in 'etc/wireguard/keys/': '{fname}'")
+                if not stem:
+                    fail(f"empty key stem in 'etc/wireguard/keys/{fname}'")
+                key_members[fname] = m
+            elif len(sub) == 2 and sub[0] == "configs":
+                fname = sub[1]
+                if not m.isfile() or fname in (".", "..") or fname.startswith("._") or fname in IGNORED_OS_JUNK:
+                    fail(f"invalid file in 'etc/wireguard/configs/': '{fname}'")
+                if fname == "clients.txt":
+                    clients_txt_member = m
+                elif fname.endswith(".conf"):
+                    if not PIVPN_SAFE_FILE_RE.match(fname):
+                        fail(f"invalid file in 'etc/wireguard/configs/': '{fname}'")
+                    stem = fname[:-5]
+                    if not stem:
+                        fail(f"empty client name stem in 'etc/wireguard/configs/{fname}'")
+                    conf_members[fname] = m
+                else:
+                    fail(f"unexpected file in 'etc/wireguard/configs/': '{fname}'")
+            else:
+                fail(f"unexpected path in PiVPN archive: '{rel_key}'")
+
+        if wg_member is None:
+            fail("archive does not contain 'etc/wireguard/wg0.conf'")
+
+        read_bytes = 0
+        def read_text_member(mem, label):
+            global read_bytes
+            src = tf.extractfile(mem)
             if src is None:
-                fail(f"failed to read '{m.name}' from archive")
-            fd = os.open(dest, open_flags, 0o600)
-            with os.fdopen(fd, "wb") as out:
-                while True:
-                    chunk = src.read(65536)
-                    if not chunk:
-                        break
-                    written_bytes += len(chunk)
-                    if written_bytes > MAX_BYTES:
-                        fail(f"extracted data exceeds safety limit ({MAX_BYTES // (1024*1024)} MiB)")
-                    out.write(chunk)
+                fail(f"failed to read '{label}' from archive")
+            chunks = []
+            while True:
+                chunk = src.read(65536)
+                if not chunk:
+                    break
+                read_bytes += len(chunk)
+                if read_bytes > MAX_BYTES:
+                    fail(f"extracted data exceeds safety limit ({MAX_BYTES // (1024*1024)} MiB)")
+                chunks.append(chunk)
+            raw = b"".join(chunks)
+            if b"\x00" in raw:
+                fail(f"'{label}' contains null bytes")
+            return raw.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+
+        wg_text = read_text_member(wg_member, "etc/wireguard/wg0.conf")
+        key_texts = {fn: read_text_member(mem, f"etc/wireguard/keys/{fn}") for fn, mem in key_members.items()}
+        conf_texts = {fn: read_text_member(mem, f"etc/wireguard/configs/{fn}") for fn, mem in conf_members.items()}
+        clients_txt_text = read_text_member(clients_txt_member, "etc/wireguard/configs/clients.txt") if clients_txt_member else None
+
+        # Collect union of raw client names across all 4 sources
+        raw_names = set()
+        for line in wg_text.splitlines():
+            mm = PEER_MARKER_RE.match(line)
+            if mm:
+                raw_names.add(mm.group(2))
+            else:
+                lm = LEGACY_DISABLED_MARKER_RE.match(line)
+                if lm:
+                    raw_names.add(lm.group(2))
+        for fn in conf_texts:
+            raw_names.add(fn[:-5])
+        if clients_txt_text is not None:
+            for line in clients_txt_text.splitlines():
+                s = line.strip()
+                if not s or s.startswith("#"):
+                    continue
+                raw_names.add(s.split()[0])
+        for fn in key_texts:
+            if fn in ("server_priv", "server_pub"):
+                continue
+            if fn.endswith("_priv"):
+                raw_names.add(fn[:-5])
+            elif fn.endswith("_pub") or fn.endswith("_psk"):
+                raw_names.add(fn[:-4])
+
+        # Sorted 2-pass client name sanitizer (aligned with validate_client_not_interface)
+        reserved_lower = {"server", "setupvars", iface.lower()}
+        sys_net = os.environ.get("PIAWG_SYS_CLASS_NET") or "/sys/class/net"
+        if os.path.isdir(sys_net):
+            try:
+                for _net_entry in os.listdir(sys_net):
+                    if _net_entry:
+                        reserved_lower.add(_net_entry.lower())
+            except OSError:
+                pass
+        def is_valid_client_name(n):
+            if not n or len(n) > 120:
+                return False
+            if n.lower() in reserved_lower:
+                return False
+            if n.startswith("-") or n.startswith("."):
+                return False
+            if n.isdigit():
+                return False
+            if not VALID_NAME_RE.match(n):
+                return False
+            return True
+
+        rename_map = {}
+        used_lower = set()
+        remaining = []
+        for n in sorted(raw_names):
+            if is_valid_client_name(n) and n.lower() not in used_lower:
+                rename_map[n] = n
+                used_lower.add(n.lower())
+            else:
+                remaining.append(n)
+
+        for n in remaining:
+            san = re.sub(r'[^A-Za-z0-9_-]', '_', n)
+            if (not san
+                or san.startswith("_")
+                or san.startswith("-")
+                or san.isdigit()
+                or san.lower() in reserved_lower
+                or not VALID_NAME_RE.match(san)):
+                san = "c_" + san
+            base = san[:120]
+            cand = base
+            idx = 2
+            while cand.lower() in used_lower or cand.lower() in reserved_lower or cand.isdigit():
+                suffix = f"_{idx}"
+                cand = base[:120 - len(suffix)] + suffix
+                idx += 1
+            rename_map[n] = cand
+            used_lower.add(cand.lower())
+
+        # Convert wg0.conf -> awg0.conf (pure wg, validate IPv4 /24, strip hooks/SaveConfig/obfs, add NAT+TCPMSS)
+        pivpn_subnet = ""
+        pivpn_port = ""
+        pivpn_mtu = ""
+        stripped_hooks = False
+        has_iface_section = False
+        has_privkey = False
+        server_priv_val = ""
+        if "server_priv" in key_texts:
+            _sp_lines = [l.strip() for l in key_texts["server_priv"].splitlines() if l.strip()]
+            if len(_sp_lines) == 1 and re.match(r'^[A-Za-z0-9+/=_-]+$', _sp_lines[0]):
+                server_priv_val = _sp_lines[0]
+
+        lan_bypass_cidrs = []
+        for _cidr in (lan_bypass_raw or "").split(","):
+            _cidr = re.sub(r'\s+', '', _cidr)
+            if not _cidr:
+                continue
+            _cm = re.match(r'^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})/([0-9]{1,2})$', _cidr)
+            if _cm:
+                _octs = [int(_cm.group(i)) for i in range(1, 5)]
+                _pfx = int(_cm.group(5))
+                if all(0 <= o <= 255 for o in _octs) and 0 <= _pfx <= 32:
+                    _ip_int = (_octs[0] << 24) | (_octs[1] << 16) | (_octs[2] << 8) | _octs[3]
+                    _mask_int = 0 if _pfx == 0 else ((0xFFFFFFFF << (32 - _pfx)) & 0xFFFFFFFF)
+                    _net_int = _ip_int & _mask_int
+                    _norm = f"{(_net_int >> 24) & 255}.{(_net_int >> 16) & 255}.{(_net_int >> 8) & 255}.{_net_int & 255}/{_pfx}"
+                    lan_bypass_cidrs.append(_norm)
+
+        mss_up = (
+            "iptables -C FORWARD -o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null"
+            " || iptables -I FORWARD 1 -o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu; "
+            "iptables -C FORWARD -i %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null"
+            " || iptables -I FORWARD 1 -i %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu"
+        )
+        mss_down = (
+            "while iptables -D FORWARD -i %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do :; done; "
+            "while iptables -D FORWARD -o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do :; done"
+        )
+
+        out_wg_lines = []
+        in_iface = False
+        iface_emitted = False
+        in_legacy_dis_block = False
+
+        def emit_iface_rules():
+            global iface_emitted, pivpn_mtu, has_privkey
+            if iface_emitted:
+                return
+            iface_emitted = True
+            if not has_privkey and server_priv_val:
+                out_wg_lines.append(f"PrivateKey = {server_priv_val}")
+                has_privkey = True
+            if not pivpn_mtu:
+                pivpn_mtu = default_mtu
+                out_wg_lines.append(f"MTU = {pivpn_mtu}")
+            vpn_cidr = f"{pivpn_subnet}.0/24"
+            up_parts = [
+                "iptables -C FORWARD -o %i -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || iptables -I FORWARD -o %i -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT",
+                "iptables -C FORWARD -i %i -j ACCEPT 2>/dev/null || iptables -I FORWARD -i %i -j ACCEPT",
+            ]
+            down_parts = [
+                "while iptables -D FORWARD -o %i -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null; do :; done",
+                "while iptables -D FORWARD -i %i -j ACCEPT 2>/dev/null; do :; done",
+            ]
+            if pivpn_subnet and lan_bypass_cidrs:
+                for _cidr in lan_bypass_cidrs:
+                    up_parts.append(f"iptables -t nat -C POSTROUTING -s {vpn_cidr} -d {_cidr} -j RETURN 2>/dev/null || iptables -t nat -I POSTROUTING -s {vpn_cidr} -d {_cidr} -j RETURN")
+                    down_parts.append(f"while iptables -t nat -D POSTROUTING -s {vpn_cidr} -d {_cidr} -j RETURN 2>/dev/null; do :; done")
+            up_parts.append(f"iptables -t nat -C POSTROUTING -s {vpn_cidr} -o {egress_dev} -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -s {vpn_cidr} -o {egress_dev} -j MASQUERADE")
+            down_parts.append(f"while iptables -t nat -D POSTROUTING -s {vpn_cidr} -o {egress_dev} -j MASQUERADE 2>/dev/null; do :; done")
+            out_wg_lines.append("PostUp = " + "; ".join(up_parts))
+            out_wg_lines.append("PostDown = " + "; ".join(down_parts))
+            out_wg_lines.append(f"PostUp = {mss_up}")
+            out_wg_lines.append(f"PostDown = {mss_down}")
+
+        for line in wg_text.splitlines():
+            stripped = line.strip()
+            if re.match(r'^\[Interface\](\s*#.*)?$', stripped, re.IGNORECASE):
+                has_iface_section = True
+                in_iface = True
+                out_wg_lines.append(line)
+                continue
+
+            mm = PEER_MARKER_RE.match(line)
+            if mm:
+                if in_iface and not iface_emitted:
+                    emit_iface_rules()
+                prefix = mm.group(1)
+                if prefix.startswith("#DISABLED# "):
+                    prefix = "#[disabled] " + prefix[len("#DISABLED# "):]
+                    if "### begin " in prefix:
+                        in_legacy_dis_block = True
+                    elif "### end " in prefix:
+                        in_legacy_dis_block = False
+                else:
+                    in_legacy_dis_block = False
+                new_n = rename_map.get(mm.group(2), mm.group(2))
+                out_wg_lines.append(f"{prefix}{new_n}{mm.group(3)}")
+                continue
+
+            lm = LEGACY_DISABLED_MARKER_RE.match(line)
+            if lm:
+                if in_iface and not iface_emitted:
+                    emit_iface_rules()
+                in_legacy_dis_block = False
+                new_n = rename_map.get(lm.group(2), lm.group(2))
+                out_wg_lines.append(f"{lm.group(1)}{new_n}{lm.group(3)}")
+                continue
+
+            if in_legacy_dis_block:
+                if line.startswith("#DISABLED# "):
+                    out_wg_lines.append("#[disabled] " + line[len("#DISABLED# "):])
+                    continue
+                in_legacy_dis_block = False
+
+            if stripped.startswith("["):
+                if in_iface:
+                    if not iface_emitted:
+                        emit_iface_rules()
+                    in_iface = False
+                out_wg_lines.append(line)
+                continue
+
+            if stripped.startswith("#[disabled] [") or stripped.startswith("# [DISABLED] ") or stripped.startswith("#DISABLED# ["):
+                if in_iface and not iface_emitted:
+                    emit_iface_rules()
+                out_wg_lines.append(line)
+                continue
+
+            if in_iface:
+                if stripped and not stripped.startswith("#") and "=" in stripped:
+                    k, v = stripped.split("=", 1)
+                    k_low = k.strip().lower()
+                    v_val = re.sub(r'[ \t]*#.*$', '', v).strip()
+                    if k_low in HOOK_KEYS:
+                        stripped_hooks = True
+                        continue
+                    if k_low in OBFS_KEYS:
+                        continue
+                    if k_low == "address":
+                        for tok in v_val.split(","):
+                            tok = tok.strip()
+                            m4 = IPV4_CIDR24_RE.match(tok)
+                            if m4:
+                                octs = [int(m4.group(i)) for i in range(1, 5)]
+                                if all(0 <= o <= 255 for o in octs):
+                                    pivpn_subnet = f"{octs[0]}.{octs[1]}.{octs[2]}"
+                                    break
+                    elif k_low == "listenport":
+                        if v_val.isdigit() and 1 <= int(v_val) <= 65535:
+                            pivpn_port = str(int(v_val))
+                    elif k_low == "mtu":
+                        if v_val.isdigit() and 576 <= int(v_val) <= 9000:
+                            pivpn_mtu = str(int(v_val))
+                        else:
+                            continue
+                    elif k_low == "privatekey":
+                        if v_val:
+                            has_privkey = True
+                        else:
+                            continue
+                out_wg_lines.append(line)
+            else:
+                out_wg_lines.append(line)
+
+        if in_iface and not iface_emitted:
+            emit_iface_rules()
+
+        if not has_iface_section:
+            fail("wg0.conf is missing [Interface] section")
+        if not pivpn_subnet:
+            fail("wg0.conf [Interface] must have a valid IPv4 /24 Address")
+        if not has_privkey:
+            fail("wg0.conf is missing PrivateKey and keys/server_priv is missing or invalid")
+
+        write_staged_bytes(
+            os.path.join(stage_dir, f"{iface}.conf"),
+            ("\n".join(out_wg_lines) + "\n").encode("utf-8"),
+            stage_real, open_flags,
+        )
+
+        # Create .obfs_initialized marker
+        init_ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        write_staged_bytes(
+            os.path.join(stage_dir, ".obfs_initialized"),
+            f"initialized={init_ts}\n".encode("utf-8"),
+            stage_real, open_flags,
+        )
+
+        # Write keys (renamed)
+        for fn, txt in key_texts.items():
+            if fn in ("server_priv", "server_pub"):
+                out_fn = fn
+            elif fn.endswith("_priv"):
+                out_fn = f"{rename_map.get(fn[:-5], fn[:-5])}_priv"
+            elif fn.endswith("_pub"):
+                out_fn = f"{rename_map.get(fn[:-4], fn[:-4])}_pub"
+            elif fn.endswith("_psk"):
+                out_fn = f"{rename_map.get(fn[:-4], fn[:-4])}_psk"
+            else:
+                continue
+            write_staged_bytes(
+                os.path.join(stage_dir, "keys", out_fn),
+                txt.encode("utf-8"),
+                stage_real, open_flags,
+            )
+
+        # Write configs (renamed, pure WG, inject default MTU only if missing, infer HOST/DNS)
+        inferred_host = ""
+        inferred_dns1 = ""
+        inferred_dns2 = ""
+        for fn in sorted(conf_texts.keys()):
+            raw_stem = fn[:-5]
+            new_stem = rename_map.get(raw_stem, raw_stem)
+            txt = conf_texts[fn]
+            c_lines = []
+            c_in_iface = False
+            c_in_peer = False
+            c_has_mtu = False
+            c_mtu_inserted = False
+
+            def flush_c_mtu():
+                global c_mtu_inserted
+                if not c_has_mtu and not c_mtu_inserted:
+                    c_lines.append(f"MTU = {default_mtu}")
+                    c_mtu_inserted = True
+
+            for line in txt.splitlines():
+                stripped = line.strip()
+                if re.match(r'^\[Interface\](\s*#.*)?$', stripped, re.IGNORECASE):
+                    c_in_iface = True
+                    c_in_peer = False
+                    c_lines.append(line)
+                    continue
+                if re.match(r'^\[Peer\](\s*#.*)?$', stripped, re.IGNORECASE):
+                    if c_in_iface:
+                        flush_c_mtu()
+                        c_in_iface = False
+                    c_in_peer = True
+                    c_lines.append(line)
+                    continue
+                if stripped.startswith("["):
+                    if c_in_iface:
+                        flush_c_mtu()
+                        c_in_iface = False
+                    c_in_peer = False
+                    c_lines.append(line)
+                    continue
+
+                if c_in_iface:
+                    if stripped and not stripped.startswith("#") and "=" in stripped:
+                        k, v = stripped.split("=", 1)
+                        k_low = k.strip().lower()
+                        v_val = re.sub(r'[ \t]*#.*$', '', v).strip()
+                        if k_low in OBFS_KEYS:
+                            continue
+                        if k_low == "mtu":
+                            c_has_mtu = True
+                        elif k_low == "dns" and v_val:
+                            dns_items = [d.strip() for d in v_val.split(",") if d.strip()]
+                            if not inferred_dns1 and len(dns_items) >= 1:
+                                inferred_dns1 = dns_items[0]
+                            if not inferred_dns2 and len(dns_items) >= 2:
+                                inferred_dns2 = dns_items[1]
+                    elif not stripped and c_lines and c_lines[-1].strip():
+                        flush_c_mtu()
+                    c_lines.append(line)
+                elif c_in_peer:
+                    if stripped and not stripped.startswith("#") and "=" in stripped:
+                        k, v = stripped.split("=", 1)
+                        k_low = k.strip().lower()
+                        v_val = re.sub(r'[ \t]*#.*$', '', v).strip()
+                        if k_low == "endpoint" and not inferred_host and v_val:
+                            m_v6 = re.match(r'^\[([^\]]+)\](?::\d+)?$', v_val)
+                            if m_v6:
+                                inferred_host = m_v6.group(1)
+                            elif v_val.count(":") == 1:
+                                inferred_host = v_val.rsplit(":", 1)[0]
+                            else:
+                                inferred_host = v_val
+                    c_lines.append(line)
+                else:
+                    c_lines.append(line)
+
+            if c_in_iface:
+                flush_c_mtu()
+
+            write_staged_bytes(
+                os.path.join(stage_dir, "configs", f"{new_stem}.conf"),
+                ("\n".join(c_lines) + "\n").encode("utf-8"),
+                stage_real, open_flags,
+            )
+
+        # Write renamed clients.txt if present
+        if clients_txt_text is not None:
+            out_ct = []
+            for line in clients_txt_text.splitlines():
+                s = line.strip()
+                if not s or s.startswith("#"):
+                    out_ct.append(line)
+                    continue
+                m_ct = re.match(r'^(\s*)(\S+)(\s+.*)?$', line)
+                if m_ct:
+                    lead, tok, rest = m_ct.group(1), m_ct.group(2), m_ct.group(3) or ""
+                    out_ct.append(f"{lead}{rename_map.get(tok, tok)}{rest}")
+                else:
+                    out_ct.append(line)
+            write_staged_bytes(
+                os.path.join(stage_dir, "configs", "clients.txt"),
+                ("\n".join(out_ct) + "\n").encode("utf-8"),
+                stage_real, open_flags,
+            )
+
+        # Write rename summary & metadata for bash
+        renames = [f"{old} -> {new}" for old, new in sorted(rename_map.items()) if old != new]
+        if renames:
+            write_staged_bytes(
+                os.path.join(stage_dir, ".pivpn_renames"),
+                ("\n".join(renames) + "\n").encode("utf-8"),
+                stage_real, open_flags,
+            )
+        meta_lines = [
+            "ARCHIVE_TYPE=pivpn",
+            f"STRIPPED_HOOKS={'1' if stripped_hooks else '0'}",
+            f"PIVPN_SUBNET={clean_tty(pivpn_subnet)}",
+            f"PIVPN_PORT={clean_tty(pivpn_port)}",
+            f"PIVPN_MTU={clean_tty(pivpn_mtu)}",
+            f"PIVPN_INFERRED_HOST={clean_tty(inferred_host)}",
+            f"PIVPN_INFERRED_DNS1={clean_tty(inferred_dns1)}",
+            f"PIVPN_INFERRED_DNS2={clean_tty(inferred_dns2)}",
+        ]
+        write_staged_bytes(
+            os.path.join(stage_dir, ".restore_meta"),
+            ("\n".join(meta_lines) + "\n").encode("utf-8"),
+            stage_real, open_flags,
+        )
+    else:
+        # --- PiAWG native branch ---
+        # Strip single common top-level wrapper directory (e.g. amneziawg/) if present
+        strip_prefix = len(first_parts) == 1 and next(iter(first_parts)) not in ALLOWED_ROOTS
+
+        validated = []
+        seen_files = set()
+        has_iface_conf = False
+        for m, parts in raw_items:
+            rel_parts = parts[1:] if strip_prefix else parts
+            if not rel_parts:
+                continue
+
+            leaf = rel_parts[-1]
+            if m.isfile() and (leaf in IGNORED_OS_JUNK or leaf.startswith("._")):
+                continue
+
+            top = rel_parts[0]
+            if top not in ALLOWED_ROOTS:
+                fail(f"unexpected path in archive: '{'/'.join(rel_parts)}'")
+
+            rel_key = "/".join(rel_parts)
+            if m.isfile():
+                if rel_key in seen_files:
+                    fail(f"duplicate file entry in archive: '{rel_key}'")
+                seen_files.add(rel_key)
+
+            if top in (f"{iface}.conf", "setupVars.conf", ".obfs_initialized", "traffic.db"):
+                if len(rel_parts) != 1 or not m.isfile():
+                    fail(f"invalid entry for '{top}'")
+                if top == f"{iface}.conf":
+                    if m.size == 0:
+                        fail(f"'{iface}.conf' in archive is empty")
+                    has_iface_conf = True
+                validated.append((m, rel_parts))
+            elif top in ("keys", "configs"):
+                if len(rel_parts) == 1:
+                    if not m.isdir():
+                        fail(f"'{top}' must be a directory")
+                    validated.append((m, rel_parts))
+                elif len(rel_parts) == 2:
+                    fname = rel_parts[1]
+                    if not m.isfile() or fname.startswith(".") or not SAFE_FILE_RE.match(fname):
+                        fail(f"invalid file in '{top}/': '{fname}'")
+                    validated.append((m, rel_parts))
+                else:
+                    fail(f"nested subdirectories not allowed under '{top}/': '{'/'.join(rel_parts)}'")
+
+        if not has_iface_conf:
+            fail(f"archive does not contain '{iface}.conf'")
+
+        # Inspect server config in memory for null bytes and unsafe PreUp/PostUp/PreDown/PostDown hooks BEFORE extracting files
+        iface_member = next(m for m, rel_parts in validated if rel_parts == [f"{iface}.conf"])
+        conf_src = tf.extractfile(iface_member)
+        if conf_src is None:
+            fail(f"failed to read '{iface}.conf' from archive")
+        raw_conf = conf_src.read(MAX_BYTES + 1)
+        if len(raw_conf) > MAX_BYTES:
+            fail(f"extracted data exceeds safety limit ({MAX_BYTES // (1024*1024)} MiB)")
+        if b"\x00" in raw_conf:
+            fail(f"'{iface}.conf' contains null bytes")
+
+        if force_flag != "1":
+            conf_text = raw_conf.decode("utf-8", errors="replace")
+            in_iface = False
+            for raw_line in conf_text.splitlines():
+                stripped = raw_line.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                if re.match(r'^\[Interface\](\s*#.*)?$', stripped, re.IGNORECASE):
+                    in_iface = True
+                    continue
+                if stripped.startswith("["):
+                    in_iface = False
+                    continue
+                if in_iface and "=" in stripped:
+                    k, v = stripped.split("=", 1)
+                    k_low = k.strip().lower()
+                    v_clean = v.strip()
+                    if k_low in ("preup", "predown"):
+                        fail(f"unsafe '{k.strip()}' hook in {iface}.conf (re-run with -force only if trusted)")
+                    if k_low in ("postup", "postdown"):
+                        segs = [s.strip() for s in v_clean.split(";") if s.strip()]
+                        idx = 0
+                        while idx < len(segs):
+                            seg = segs[idx]
+                            if SAFE_IPTABLES_WHILE_RE.match(seg):
+                                if idx + 2 < len(segs) and segs[idx + 1] == "do :" and segs[idx + 2] == "done":
+                                    idx += 3
+                                    continue
+                                fail(f"non-standard command in '{k.strip()}' hook of {iface}.conf (re-run with -force only if trusted)")
+                            if not SAFE_IPTABLES_CMD_RE.match(seg):
+                                fail(f"non-standard command in '{k.strip()}' hook of {iface}.conf (re-run with -force only if trusted)")
+                            idx += 1
+
+        # Safe byte-copy extraction into staging directory (no tar.extractall, O_NOFOLLOW + actual byte cap)
+        written_bytes = 0
+        for m, rel_parts in validated:
+            dest = os.path.join(stage_dir, *rel_parts)
+            dest_real = os.path.realpath(os.path.dirname(dest))
+            if dest_real != stage_real and not dest_real.startswith(stage_real + os.sep):
+                fail(f"destination escaped staging directory: '{dest}'")
+            if m.isdir():
+                os.makedirs(dest, mode=0o700, exist_ok=True)
+            else:
+                src = tf.extractfile(m)
+                if src is None:
+                    fail(f"failed to read '{m.name}' from archive")
+                fd = os.open(dest, open_flags, 0o600)
+                with os.fdopen(fd, "wb") as out:
+                    while True:
+                        chunk = src.read(65536)
+                        if not chunk:
+                            break
+                        written_bytes += len(chunk)
+                        if written_bytes > MAX_BYTES:
+                            fail(f"extracted data exceeds safety limit ({MAX_BYTES // (1024*1024)} MiB)")
+                        out.write(chunk)
+
+        write_staged_bytes(
+            os.path.join(stage_dir, ".restore_meta"),
+            b"ARCHIVE_TYPE=native\n",
+            stage_real, open_flags,
+        )
 PY
   then
     exit 1
+  fi
+
+  local archive_type="native" is_pivpn_import=0 stripped_hooks=0
+  local pivpn_subnet="" pivpn_port="" pivpn_mtu="" pivpn_inferred_host="" pivpn_inferred_dns1="" pivpn_inferred_dns2=""
+  if [[ -f "${stage_dir}/.restore_meta" ]]; then
+    local _mk _mv
+    while IFS='=' read -r _mk _mv; do
+      case "$_mk" in
+        ARCHIVE_TYPE)        archive_type="$_mv" ;;
+        STRIPPED_HOOKS)      stripped_hooks="$_mv" ;;
+        PIVPN_SUBNET)        pivpn_subnet="$_mv" ;;
+        PIVPN_PORT)          pivpn_port="$_mv" ;;
+        PIVPN_MTU)           pivpn_mtu="$_mv" ;;
+        PIVPN_INFERRED_HOST) pivpn_inferred_host="$_mv" ;;
+        PIVPN_INFERRED_DNS1) pivpn_inferred_dns1="$_mv" ;;
+        PIVPN_INFERRED_DNS2) pivpn_inferred_dns2="$_mv" ;;
+      esac
+    done < "${stage_dir}/.restore_meta"
+  fi
+  if [[ "$archive_type" == "pivpn" ]]; then
+    is_pivpn_import=1
   fi
 
   local old_iface_fp new_iface_fp
@@ -2565,7 +3368,7 @@ PY
     bk_subnet="${bk_addr:-(unknown)}"
   fi
 
-  if [[ -n "$bk_net_mode" && "$bk_net_mode" != "unknown" && "$cur_net_mode" != "unknown" && "$bk_net_mode" != "$cur_net_mode" && "$force_restore" -eq 0 ]]; then
+  if (( is_pivpn_import == 0 )) && [[ -n "$bk_net_mode" && "$bk_net_mode" != "unknown" && "$cur_net_mode" != "unknown" && "$bk_net_mode" != "$cur_net_mode" && "$force_restore" -eq 0 ]]; then
     rm -rf "$stage_dir"
     _unregister_cleanup "$stage_dir"
     err "Network Type mismatch — restore aborted before modifying any files!"
@@ -2595,15 +3398,35 @@ PY
     fi
   fi
 
+  if (( is_pivpn_import == 1 )); then
+    echo "::: Detected PiVPN WireGuard backup '${safe_chosen}' (will import as native WireGuard 'wg' profile)."
+  fi
+
   if (( auto_yes == 0 )); then
-    local confirm=""
-    if ! read -e -r -p "Restore '${safe_chosen}' into '${DIR}'? This overwrites current configs and keys. [y/N]: " confirm; then
+    local confirm="" prompt_verb="Restore"
+    if (( is_pivpn_import == 1 )); then
+      prompt_verb="Import PiVPN backup"
+    fi
+    if ! read -e -r -p "${prompt_verb} '${safe_chosen}' into '${DIR}'? This overwrites current configs and keys. [y/N]: " confirm; then
       echo ""
       confirm=""
     fi
     if [[ ! "$confirm" =~ ^[Yy]([Ee][Ss])?$ ]]; then
       echo "::: Restore cancelled."
       exit 0
+    fi
+  fi
+
+  # Automatic pre-restore safety backup (aborts by default on failure; -force overrides for disaster recovery)
+  if [[ -f "$CONF" ]]; then
+    echo "::: Creating pre-restore backup of current configuration..."
+    if ! _run_backup; then
+      if (( force_restore == 1 )); then
+        echo "::: WARNING: Pre-restore backup failed; continuing with restore due to -force." >&2
+      else
+        err "Pre-restore backup failed; aborting restore to protect live configuration (re-run with -force to override)."
+        exit 1
+      fi
     fi
   fi
 
@@ -2622,22 +3445,60 @@ PY
     cur_lan_bypass="$(extract_postup_lan_bypass "$CONF")"
   fi
   local -a env_diffs=()
-  if [[ -f "$PIAWG_SETUP_VARS" && -f "${stage_dir}/setupVars.conf" ]]; then
-    local ek ev_cur ev_bk
-    for ek in PIAWG_HOST PIAWG_PORT PIAWG_ENDPOINT_PORT PIAWG_MTU PIAWG_DNS1 PIAWG_DNS2 PIAWG_ALLOWED_IPS PIAWG_KEEPALIVE PIAWG_USE_PSK PIAWG_IPV6_BLOCK; do
-      ev_cur="$(sanitize_tty "$(read_setup_var_from_file "$PIAWG_SETUP_VARS" "$ek")")"
-      ev_bk="$(sanitize_tty "$(read_setup_var_from_file "${stage_dir}/setupVars.conf" "$ek")")"
-      if [[ "$ev_cur" != "$ev_bk" ]]; then
-        env_diffs+=("$(printf '%-20s: %s -> %s' "$ek" "${ev_cur:-(empty)}" "${ev_bk:-(empty)}")")
+  local -a pivpn_inferred_hints=()
+  if (( is_pivpn_import == 1 )); then
+    if [[ -f "$PIAWG_SETUP_VARS" ]]; then
+      local cur_sv_sub cur_sv_port cur_sv_mtu cur_sv_host cur_sv_dns1 cur_sv_dns2
+      cur_sv_sub="$(sanitize_tty "$(normalize_subnet "$(read_setup_var_from_file "$PIAWG_SETUP_VARS" "PIAWG_SUBNET")")")"
+      cur_sv_port="$(sanitize_tty "$(read_setup_var_from_file "$PIAWG_SETUP_VARS" "PIAWG_PORT")")"
+      cur_sv_mtu="$(sanitize_tty "$(read_setup_var_from_file "$PIAWG_SETUP_VARS" "PIAWG_MTU")")"
+      cur_sv_host="$(sanitize_tty "$(read_setup_var_from_file "$PIAWG_SETUP_VARS" "PIAWG_HOST")")"
+      cur_sv_dns1="$(sanitize_tty "$(read_setup_var_from_file "$PIAWG_SETUP_VARS" "PIAWG_DNS1")")"
+      cur_sv_dns2="$(sanitize_tty "$(read_setup_var_from_file "$PIAWG_SETUP_VARS" "PIAWG_DNS2")")"
+      local imp_sub imp_port imp_mtu imp_host imp_dns1 imp_dns2
+      imp_sub="$(sanitize_tty "$pivpn_subnet")"
+      imp_port="$(sanitize_tty "$pivpn_port")"
+      imp_mtu="$(sanitize_tty "$pivpn_mtu")"
+      imp_host="$(sanitize_tty "$pivpn_inferred_host")"
+      imp_dns1="$(sanitize_tty "$pivpn_inferred_dns1")"
+      imp_dns2="$(sanitize_tty "$pivpn_inferred_dns2")"
+      if [[ -n "$imp_sub" && "$cur_sv_sub" != "$imp_sub" ]]; then
+        env_diffs+=("$(printf '%-20s: %s -> %s' "PIAWG_SUBNET" "${cur_sv_sub:-(empty)}" "$imp_sub")")
       fi
-    done
-  fi
-  if [[ -f "$PIAWG_SETUP_VARS" || -f "$CONF" ]]; then
-    local safe_cur_lb safe_bk_lb
-    safe_cur_lb="$(sanitize_tty "$cur_lan_bypass")"
-    safe_bk_lb="$(sanitize_tty "$bk_lan_bypass")"
-    if [[ "$safe_cur_lb" != "$safe_bk_lb" ]]; then
-      env_diffs+=("$(printf '%-20s: %s -> %s' "PIAWG_LAN_BYPASS" "${safe_cur_lb:-(empty)}" "${safe_bk_lb:-(empty)}")")
+      if [[ -n "$imp_port" && "$cur_sv_port" != "$imp_port" ]]; then
+        env_diffs+=("$(printf '%-20s: %s -> %s' "PIAWG_PORT" "${cur_sv_port:-(empty)}" "$imp_port")")
+      fi
+      if [[ -n "$imp_mtu" && "$cur_sv_mtu" != "$imp_mtu" ]]; then
+        env_diffs+=("$(printf '%-20s: %s -> %s' "PIAWG_MTU" "${cur_sv_mtu:-(empty)}" "$imp_mtu")")
+      fi
+      if [[ -n "$imp_host" && "$cur_sv_host" != "$imp_host" ]]; then
+        pivpn_inferred_hints+=("$(printf '%-20s: %s (current: %s)' "PIAWG_HOST" "$imp_host" "${cur_sv_host:-(empty)}")")
+      fi
+      if [[ -n "$imp_dns1" && "$cur_sv_dns1" != "$imp_dns1" ]]; then
+        pivpn_inferred_hints+=("$(printf '%-20s: %s (current: %s)' "PIAWG_DNS1" "$imp_dns1" "${cur_sv_dns1:-(empty)}")")
+      fi
+      if [[ -n "$imp_dns2" && "$cur_sv_dns2" != "$imp_dns2" ]]; then
+        pivpn_inferred_hints+=("$(printf '%-20s: %s (current: %s)' "PIAWG_DNS2" "$imp_dns2" "${cur_sv_dns2:-(empty)}")")
+      fi
+    fi
+  else
+    if [[ -f "$PIAWG_SETUP_VARS" && -f "${stage_dir}/setupVars.conf" ]]; then
+      local ek ev_cur ev_bk
+      for ek in PIAWG_HOST PIAWG_PORT PIAWG_ENDPOINT_PORT PIAWG_MTU PIAWG_DNS1 PIAWG_DNS2 PIAWG_ALLOWED_IPS PIAWG_KEEPALIVE PIAWG_USE_PSK PIAWG_IPV6_BLOCK; do
+        ev_cur="$(sanitize_tty "$(read_setup_var_from_file "$PIAWG_SETUP_VARS" "$ek")")"
+        ev_bk="$(sanitize_tty "$(read_setup_var_from_file "${stage_dir}/setupVars.conf" "$ek")")"
+        if [[ "$ev_cur" != "$ev_bk" ]]; then
+          env_diffs+=("$(printf '%-20s: %s -> %s' "$ek" "${ev_cur:-(empty)}" "${ev_bk:-(empty)}")")
+        fi
+      done
+    fi
+    if [[ -f "$PIAWG_SETUP_VARS" || -f "$CONF" ]]; then
+      local safe_cur_lb safe_bk_lb
+      safe_cur_lb="$(sanitize_tty "$cur_lan_bypass")"
+      safe_bk_lb="$(sanitize_tty "$bk_lan_bypass")"
+      if [[ "$safe_cur_lb" != "$safe_bk_lb" ]]; then
+        env_diffs+=("$(printf '%-20s: %s -> %s' "PIAWG_LAN_BYPASS" "${safe_cur_lb:-(empty)}" "${safe_bk_lb:-(empty)}")")
+      fi
     fi
   fi
 
@@ -2690,7 +3551,13 @@ PY
     r_mtu="$(read_iface_key_from_file "$CONF" "MTU")"
     [[ "$r_port" =~ ^[0-9]+$ ]] && upsert_setup_var_file "$PIAWG_SETUP_VARS" "PIAWG_PORT" "$((10#$r_port))"
     [[ "$r_mtu" =~ ^[0-9]+$ ]] && upsert_setup_var_file "$PIAWG_SETUP_VARS" "PIAWG_MTU" "$((10#$r_mtu))"
-    upsert_setup_var_file "$PIAWG_SETUP_VARS" "PIAWG_LAN_BYPASS" "$bk_lan_bypass"
+    if (( is_pivpn_import == 1 )); then
+      if [[ -n "$pivpn_subnet" ]]; then
+        upsert_setup_var_file "$PIAWG_SETUP_VARS" "PIAWG_SUBNET" "$pivpn_subnet"
+      fi
+    else
+      upsert_setup_var_file "$PIAWG_SETUP_VARS" "PIAWG_LAN_BYPASS" "$bk_lan_bypass"
+    fi
     if [[ -n "$cur_net_mode" && "$cur_net_mode" != "unknown" ]]; then
       upsert_setup_var_file "$PIAWG_SETUP_VARS" "PIAWG_NET_MODE" "$cur_net_mode"
     fi
@@ -2734,6 +3601,17 @@ PY
     done
   fi
 
+  # Restore PiVPN client creation epochs from clients.txt onto matching .conf files
+  if (( is_pivpn_import == 1 )) && [[ -f "${CONFIGS_DIR}/clients.txt" ]]; then
+    local _c_name _c_pub _c_epoch
+    while read -r _c_name _c_pub _c_epoch _; do
+      [[ -n "$_c_name" && "$_c_epoch" =~ ^[0-9]+$ ]] || continue
+      if [[ -f "${CONFIGS_DIR}/${_c_name}.conf" && ! -L "${CONFIGS_DIR}/${_c_name}.conf" ]]; then
+        touch -d "@${_c_epoch}" "${CONFIGS_DIR}/${_c_name}.conf" 2>/dev/null || true
+      fi
+    done < "${CONFIGS_DIR}/clients.txt"
+  fi
+
   # Lock down directory and file permissions
   chmod 700 "$DIR" "$KEYS_DIR" "$CONFIGS_DIR" 2>/dev/null || true
   chmod 600 "$CONF" 2>/dev/null || true
@@ -2744,13 +3622,33 @@ PY
     find "$KEYS_DIR" "$CONFIGS_DIR" -maxdepth 1 -type f -exec chown 0:0 {} + -exec chmod 600 {} + 2>/dev/null || true
   fi
 
-  echo "::: Restored backup: ${chosen_name}"
+  if (( is_pivpn_import == 1 )); then
+    echo "::: Imported PiVPN WireGuard backup: ${chosen_name}"
+  else
+    echo "::: Restored backup: ${chosen_name}"
+  fi
+
+  if (( is_pivpn_import == 1 )) && [[ -s "${stage_dir}/.pivpn_renames" ]]; then
+    echo "::: Normalized client name(s) during PiVPN import (existing devices do NOT need to rescan QR codes):"
+    local _rn_line
+    while IFS= read -r _rn_line; do
+      if [[ -n "$_rn_line" ]]; then
+        echo "    $(sanitize_tty "$_rn_line")"
+      fi
+    done < "${stage_dir}/.pivpn_renames"
+  fi
+  if (( is_pivpn_import == 1 && stripped_hooks == 1 )); then
+    echo "::: Note: Existing PreUp/PostUp/PreDown/PostDown/SaveConfig hook(s) from wg0.conf were stripped and replaced with clean PiAWG NAT/TCPMSS rules. Set PIAWG_LAN_BYPASS in .env if LAN bypass is needed."
+  fi
 
   # Determine whether live syncconf is sufficient or a full restart is needed
   local need_restart=0
   local restart_reasons=()
 
-  if [[ "$old_iface_fp" != "$new_iface_fp" ]]; then
+  if (( is_pivpn_import == 1 )); then
+    need_restart=1
+    restart_reasons+=("Imported PiVPN WireGuard configuration (native 'wg' profile)")
+  elif [[ "$old_iface_fp" != "$new_iface_fp" ]]; then
     need_restart=1
     restart_reasons+=("[Interface] settings (ListenPort, MTU, obfuscation, or PostUp/NAT rules) changed")
   fi
@@ -2768,6 +3666,10 @@ PY
     sync_awg
   fi
 
+  local had_old_traffic_db=0
+  if [[ -f "${DIR}/traffic.db" || -e "${DIR}/traffic.db-wal" ]]; then
+    had_old_traffic_db=1
+  fi
   if [[ -f "${stage_dir}/traffic.db" ]]; then
     if [[ -x "$PIAWG_STAT_BIN" ]]; then
       "$PIAWG_STAT_BIN" --restore-from "${stage_dir}/traffic.db" --db "${DIR}/traffic.db" --dir "$DIR" --iface "$IFACE" --conf "$CONF" --awg "$REAL_AWG"
@@ -2784,6 +3686,9 @@ PY
       "$PIAWG_STAT_BIN" --clear-db --db "${DIR}/traffic.db" --dir "$DIR" 2>/dev/null || true
     fi
     rm -f "${DIR}/traffic.db" "${DIR}/traffic.db-wal" "${DIR}/traffic.db-shm"
+    if (( is_pivpn_import == 1 && had_old_traffic_db == 1 )); then
+      echo "::: Cleared previous traffic.db (old stats remain in the pre-restore backup)."
+    fi
   fi
 
   rm -rf "$stage_dir"
@@ -2804,6 +3709,20 @@ PY
       echo "    1. Re-detects this host/Network Type's egress interface and re-applies PostUp/NAT rules."
       echo "    2. Re-syncs container environment variables (PIAWG_HOST, PIAWG_PORT, PIAWG_ENDPOINT_PORT, PIAWG_LAN_BYPASS)."
       echo "::: If PIAWG_HOST or Endpoint port changed after migrating hosts/Network Type, also run 'piawg -sync' afterward."
+      local r_port_disp
+      r_port_disp="$(sanitize_tty "$(read_iface_key_from_file "$CONF" "ListenPort")")"
+      r_port_disp="${r_port_disp:-443}"
+      case "$cur_net_mode" in
+        host)
+          echo "::: Network Mode (host): Container shares the host network stack — ensure UDP port ${r_port_disp} is free on the host and forwarded on your router."
+          ;;
+        br0/macvlan|macvlan|ipvlan)
+          echo "::: Network Mode (${cur_net_mode}): Container uses its own LAN IP — ensure your router forwards UDP port ${r_port_disp} to this container's IP."
+          ;;
+        bridge)
+          echo "::: Network Mode (bridge): Ensure your container port mapping (-p ${r_port_disp}:${r_port_disp}/udp) and router port forwarding match PIAWG_PORT=${r_port_disp}."
+          ;;
+      esac
     else
       echo "::: Run 'sudo systemctl restart awg-quick@${IFACE}' to apply all restored [Interface] and NAT rules."
     fi
@@ -2820,6 +3739,21 @@ PY
     for diff_line in "${env_diffs[@]}"; do
       echo "    ${diff_line}"
     done
+  fi
+  if (( _IS_DOCKER == 1 && ${#pivpn_inferred_hints[@]} > 0 )); then
+    echo ""
+    echo "::: Inferred from imported PiVPN client configs (not written to setupVars.conf; update Docker GUI / .env if you want new clients to match):"
+    local hint_line
+    for hint_line in "${pivpn_inferred_hints[@]}"; do
+      echo "    ${hint_line}"
+    done
+  fi
+  if (( is_pivpn_import == 1 )); then
+    local pivpn_v4_only_count
+    pivpn_v4_only_count=$(list_ipv6_eligible_clients | wc -l)
+    if (( pivpn_v4_only_count > 0 )); then
+      echo "  [INFO] ${pivpn_v4_only_count} full-tunnel client(s) are IPv4-only (run 'piawg -sync -ipv6' to add IPv6 leak prevention)"
+    fi
   fi
 }
 
@@ -2949,35 +3883,602 @@ sync_client_confs() {
   SYNC_LAST_ENDPOINT="$new_endpoint"
 }
 
+get_peer_server_allowed_ips() {
+  local target="$1"
+  TARGET="$target" awk '
+    BEGIN { t = ENVIRON["TARGET"]; state = 0 }
+    state == 1 {
+      if ($0 ~ "^### end " t " ###[ \t]*$") { exit }
+      if ($0 ~ /^[ \t]*AllowedIPs[ \t]*=/) {
+        line = $0; sub(/[ \t]*#.*$/, "", line)
+        sub(/^[ \t]*AllowedIPs[ \t]*=[ \t]*/, "", line)
+        gsub(/[ \t\r]+$/, "", line)
+        print line; exit
+      }
+      next
+    }
+    state == 2 {
+      if ($0 ~ "^#\\[disabled\\] ### end " t " ###[ \t]*$") { exit }
+      if ($0 ~ /^#\[disabled\] [ \t]*AllowedIPs[ \t]*=/) {
+        line = $0; sub(/^#\[disabled\] /, "", line)
+        sub(/[ \t]*#.*$/, "", line)
+        sub(/^[ \t]*AllowedIPs[ \t]*=[ \t]*/, "", line)
+        gsub(/[ \t\r]+$/, "", line)
+        print line; exit
+      }
+      next
+    }
+    state == 3 {
+      if ($0 ~ /^\[Peer\][ \t]*$/) { state = 4; next }
+      state = 0
+    }
+    state == 4 {
+      if ($0 ~ /^[ \t]*$/ || $0 ~ /^#/ || $0 ~ /^\[/) { exit }
+      if ($0 ~ /^[ \t]*AllowedIPs[ \t]*=/) {
+        line = $0; sub(/[ \t]*#.*$/, "", line)
+        sub(/^[ \t]*AllowedIPs[ \t]*=[ \t]*/, "", line)
+        gsub(/[ \t\r]+$/, "", line)
+        print line; exit
+      }
+      next
+    }
+    state == 5 {
+      if ($0 ~ /^#DISABLED# \[Peer\][ \t]*$/) { state = 6; next }
+      state = 0
+    }
+    state == 6 {
+      if ($0 !~ /^#DISABLED# /) { exit }
+      if ($0 ~ /^#DISABLED# [ \t]*AllowedIPs[ \t]*=/) {
+        line = $0; sub(/^#DISABLED# /, "", line)
+        sub(/[ \t]*#.*$/, "", line)
+        sub(/^[ \t]*AllowedIPs[ \t]*=[ \t]*/, "", line)
+        gsub(/[ \t\r]+$/, "", line)
+        print line; exit
+      }
+      next
+    }
+    $0 ~ "^### begin " t " ###[ \t]*$" { state = 1; next }
+    $0 ~ "^#\\[disabled\\] ### begin " t " ###[ \t]*$" { state = 2; next }
+    $0 ~ "^# " t "[ \t]*$" { state = 3; next }
+    $0 ~ "^# \\[DISABLED\\] " t "[ \t]*$" { state = 5; next }
+  ' "$CONF"
+}
+
+# Prints two lines: line 1 = [Interface] Address, line 2 = [Peer] AllowedIPs
+read_client_conf_ipv6_fields() {
+  local conf_file="$1"
+  awk '
+    /^[ \t]*\[Interface\][ \t]*(#.*)?$/ { sec = "i"; next }
+    /^[ \t]*\[Peer\][ \t]*(#.*)?$/      { sec = "p"; next }
+    /^[ \t]*\[/                         { sec = ""; next }
+    {
+      line = $0
+      sub(/[ \t]*#.*$/, "", line)
+      if (sec == "i" && addr == "" && line ~ /^[ \t]*Address[ \t]*=/) {
+        sub(/^[ \t]*Address[ \t]*=[ \t]*/, "", line)
+        gsub(/[ \t\r]+$/, "", line)
+        addr = line
+      } else if (sec == "p" && allowed == "" && line ~ /^[ \t]*AllowedIPs[ \t]*=/) {
+        sub(/^[ \t]*AllowedIPs[ \t]*=[ \t]*/, "", line)
+        gsub(/[ \t\r]+$/, "", line)
+        allowed = line
+      }
+    }
+    END {
+      print addr
+      print allowed
+    }
+  ' "$conf_file"
+}
+
+allowed_ips_has_full_tunnel_v4() {
+  local allowed="$1" tok
+  local -a parts=()
+  IFS=',' read -ra parts <<< "$allowed"
+  for tok in "${parts[@]}"; do
+    tok="${tok//[[:space:]]/}"
+    if [[ "$tok" == "0.0.0.0/0" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+classify_client_ipv6_peer() {
+  local name="$1" ip="$2"
+  _IPV6_ELIG_STATUS=""
+  _IPV6_ELIG_CONF=""
+  _IPV6_ELIG_ADDR=""
+  _IPV6_ELIG_ALLOWED=""
+  _IPV6_ELIG_OCTET=""
+
+  local conf_file
+  conf_file="$(resolve_client_conf "$name")"
+  if [[ -z "$conf_file" ]]; then
+    _IPV6_ELIG_STATUS="missing"
+    return 0
+  fi
+  if [[ -L "$conf_file" ]]; then
+    _IPV6_ELIG_STATUS="symlink"
+    _IPV6_ELIG_CONF="$conf_file"
+    return 0
+  fi
+  _IPV6_ELIG_CONF="$conf_file"
+
+  local cur_addr="" cur_allowed="" srv_allowed=""
+  {
+    IFS= read -r cur_addr || true
+    IFS= read -r cur_allowed || true
+  } < <(read_client_conf_ipv6_fields "$conf_file")
+  srv_allowed="$(get_peer_server_allowed_ips "$name")"
+
+  _IPV6_ELIG_ADDR="$cur_addr"
+  _IPV6_ELIG_ALLOWED="$cur_allowed"
+
+  if [[ "$cur_addr" == *:* || "$srv_allowed" == *:* ]]; then
+    _IPV6_ELIG_STATUS="has_ipv6"
+    return 0
+  fi
+
+  if ! allowed_ips_has_full_tunnel_v4 "$cur_allowed"; then
+    _IPV6_ELIG_STATUS="split_tunnel"
+    return 0
+  fi
+
+  if [[ -z "$cur_addr" ]] || [[ ! "$ip" =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.([0-9]{1,3})$ ]]; then
+    _IPV6_ELIG_STATUS="invalid_ip"
+    return 0
+  fi
+  local last_octet="$((10#${BASH_REMATCH[1]}))"
+  if (( last_octet < 1 || last_octet > 254 )); then
+    _IPV6_ELIG_STATUS="invalid_ip"
+    return 0
+  fi
+  _IPV6_ELIG_OCTET="$last_octet"
+  _IPV6_ELIG_STATUS="eligible"
+}
+
+# Outputs tab-separated rows for eligible IPv4-only full-tunnel peers:
+# status(enabled|disabled) \t name \t ip
+list_ipv6_eligible_clients() {
+  local status name pub ip
+  while IFS=$'\t' read -r status name pub ip; do
+    [[ -n "$name" ]] || continue
+    classify_client_ipv6_peer "$name" "$ip"
+    if [[ "$_IPV6_ELIG_STATUS" == "eligible" ]]; then
+      printf '%s\t%s\t%s\n' "$status" "$name" "$ip"
+    fi
+  done < <(parse_peers_sorted)
+}
+
+server_conf_has_ipv6_collision() {
+  local candidate_v6="$1"
+  local cand_bare="${candidate_v6%%/*}"
+  cand_bare="${cand_bare,,}"
+  CAND="$cand_bare" awk '
+    BEGIN { cand = ENVIRON["CAND"]; found = 0 }
+    {
+      line = $0
+      sub(/^(#\[disabled\] |#DISABLED# )/, "", line)
+      sub(/[ \t]*#.*$/, "", line)
+      if (line ~ /^[ \t]*(AllowedIPs|Address)[ \t]*=/) {
+        sub(/^[ \t]*(AllowedIPs|Address)[ \t]*=[ \t]*/, "", line)
+        n = split(line, arr, ",")
+        for (i = 1; i <= n; i++) {
+          tok = arr[i]
+          gsub(/^[ \t]+|[ \t\r]+$/, "", tok)
+          sub(/\/.*$/, "", tok)
+          if (tolower(tok) == cand) {
+            found = 1
+            exit
+          }
+        }
+      }
+    }
+    END { exit (found ? 0 : 1) }
+  ' "$CONF"
+}
+
+update_peer_server_allowed_ips() {
+  local target="$1"
+  local client_v6="$2"
+  local tmp_file
+  tmp_file=$(mktemp "${DIR}/.${IFACE}.conf.XXXXXX")
+  _register_cleanup "$tmp_file"
+
+  local rc=0
+  TARGET="$target" CLIENT_V6="$client_v6" awk '
+    function append_v6(raw, pfx,   rest, comment, cpos) {
+      rest = raw
+      if (pfx != "") {
+        rest = substr(rest, length(pfx) + 1)
+      }
+      comment = ""
+      cpos = index(rest, "#")
+      if (cpos > 0) {
+        comment = substr(rest, cpos)
+        rest = substr(rest, 1, cpos - 1)
+      }
+      sub(/[ \t\r]+$/, "", rest)
+      if (comment != "") {
+        return pfx rest ", " v6 " " comment
+      }
+      return pfx rest ", " v6
+    }
+    BEGIN {
+      t = ENVIRON["TARGET"]
+      v6 = ENVIRON["CLIENT_V6"]
+      state = 0
+      updated = 0
+    }
+    state == 1 {
+      if ($0 ~ "^### end " t " ###[ \t]*$") {
+        state = 0; print; next
+      }
+      if (!updated && $0 ~ /^[ \t]*AllowedIPs[ \t]*=/) {
+        print append_v6($0, "")
+        updated = 1
+        next
+      }
+      print; next
+    }
+    state == 2 {
+      if ($0 ~ "^#\\[disabled\\] ### end " t " ###[ \t]*$") {
+        state = 0; print; next
+      }
+      if (!updated && $0 ~ /^#\[disabled\] [ \t]*AllowedIPs[ \t]*=/) {
+        print append_v6($0, "#[disabled] ")
+        updated = 1
+        next
+      }
+      print; next
+    }
+    state == 3 {
+      if ($0 ~ /^\[Peer\][ \t]*$/) {
+        state = 4; print; next
+      }
+      state = 0
+    }
+    state == 4 {
+      if ($0 ~ /^[ \t]*$/ || $0 ~ /^#/ || $0 ~ /^\[/) {
+        state = 0
+      } else if (!updated && $0 ~ /^[ \t]*AllowedIPs[ \t]*=/) {
+        print append_v6($0, "")
+        updated = 1
+        next
+      } else {
+        print; next
+      }
+    }
+    state == 5 {
+      if ($0 ~ /^#DISABLED# \[Peer\][ \t]*$/) {
+        state = 6; print; next
+      }
+      state = 0
+    }
+    state == 6 {
+      if ($0 !~ /^#DISABLED# /) {
+        state = 0
+      } else if (!updated && $0 ~ /^#DISABLED# [ \t]*AllowedIPs[ \t]*=/) {
+        print append_v6($0, "#DISABLED# ")
+        updated = 1
+        next
+      } else {
+        print; next
+      }
+    }
+    $0 ~ "^### begin " t " ###[ \t]*$" { state = 1; print; next }
+    $0 ~ "^#\\[disabled\\] ### begin " t " ###[ \t]*$" { state = 2; print; next }
+    $0 ~ "^# " t "[ \t]*$" { state = 3; print; next }
+    $0 ~ "^# \\[DISABLED\\] " t "[ \t]*$" { state = 5; print; next }
+    { print }
+    END { exit (updated ? 0 : 1) }
+  ' "$CONF" > "$tmp_file" || rc=$?
+  if (( rc != 0 )); then
+    rm -f "$tmp_file"
+    _unregister_cleanup "$tmp_file"
+    return 1
+  fi
+  atomic_replace_conf "$tmp_file"
+  _unregister_cleanup "$tmp_file"
+}
+
+update_client_conf_ipv6() {
+  local name="$1"
+  local conf_file="$2"
+  local new_addr="$3"
+  local new_allowed="$4"
+  local tmp_file
+  tmp_file=$(mktemp "$(dirname "$conf_file")/.${name}.conf.XXXXXX")
+  _register_cleanup "$tmp_file"
+
+  local rc=0
+  NEW_ADDR="$new_addr" NEW_ALLOWED="$new_allowed" awk '
+    BEGIN {
+      sec = ""
+      addr_done = 0
+      allowed_done = 0
+      new_addr = ENVIRON["NEW_ADDR"]
+      new_allowed = ENVIRON["NEW_ALLOWED"]
+    }
+    /^[ \t]*\[Interface\][ \t]*(#.*)?$/ { sec = "i"; print; next }
+    /^[ \t]*\[Peer\][ \t]*(#.*)?$/      { sec = "p"; print; next }
+    /^[ \t]*\[/                         { sec = ""; print; next }
+    sec == "i" && !addr_done && /^[ \t]*Address[ \t]*=/ {
+      print "Address = " new_addr
+      addr_done = 1
+      next
+    }
+    sec == "p" && !allowed_done && /^[ \t]*AllowedIPs[ \t]*=/ {
+      print "AllowedIPs = " new_allowed
+      allowed_done = 1
+      next
+    }
+    { print }
+    END { exit ((addr_done && allowed_done) ? 0 : 1) }
+  ' "$conf_file" > "$tmp_file" || rc=$?
+  if (( rc != 0 )); then
+    rm -f "$tmp_file"
+    _unregister_cleanup "$tmp_file"
+    return 1
+  fi
+  chmod 600 "$tmp_file"
+  touch -r "$conf_file" "$tmp_file"
+  mv "$tmp_file" "$conf_file"
+  _unregister_cleanup "$tmp_file"
+  export_client_conf "$conf_file" "$name" >/dev/null
+}
+
+sync_client_ipv6() {
+  local dry_run="${1:-0}"
+  local target_client="${2:-}"
+
+  local server_ula_prefix
+  server_ula_prefix="$(get_server_ula_prefix)"
+  if [[ -z "$server_ula_prefix" ]]; then
+    err "Server IPv6 leak prevention is inactive (no IPv6 ULA prefix found in ${CONF})."
+    err "Check PIAWG_IPV6_BLOCK=1 and net.ipv6.conf.all.forwarding=1, then restart the server/container."
+    return 1
+  fi
+
+  (( dry_run == 0 )) && acquire_lock
+
+  local updated=0 skipped=0 found_target=0
+  local status name pub ip client_v6 new_addr new_allowed
+  while IFS=$'\t' read -r status name pub ip; do
+    [[ -n "$name" ]] || continue
+    if [[ -n "$target_client" ]]; then
+      [[ "$name" == "$target_client" ]] || continue
+      found_target=1
+    fi
+
+    classify_client_ipv6_peer "$name" "$ip"
+    case "$_IPV6_ELIG_STATUS" in
+      missing)
+        echo "::: [SKIP] ${name} (config file not found)"
+        skipped=$((skipped + 1))
+        continue
+        ;;
+      symlink)
+        err "Skipping '${name}': '${_IPV6_ELIG_CONF}' is a symlink."
+        skipped=$((skipped + 1))
+        continue
+        ;;
+      has_ipv6)
+        echo "::: [SKIP] ${name} (already has IPv6)"
+        skipped=$((skipped + 1))
+        continue
+        ;;
+      split_tunnel)
+        echo "::: [SKIP] ${name} (split-tunnel)"
+        skipped=$((skipped + 1))
+        continue
+        ;;
+      invalid_ip)
+        echo "::: [SKIP] ${name} (missing or invalid IPv4 address)"
+        skipped=$((skipped + 1))
+        continue
+        ;;
+      eligible)
+        client_v6="${server_ula_prefix}::${_IPV6_ELIG_OCTET}/128"
+        if server_conf_has_ipv6_collision "$client_v6"; then
+          echo "::: [SKIP] ${name} (IPv6 collision: ${client_v6} already assigned)"
+          skipped=$((skipped + 1))
+          continue
+        fi
+        new_addr="${_IPV6_ELIG_ADDR}, ${client_v6}"
+        new_allowed="$(build_client_allowed_ips "$_IPV6_ELIG_ALLOWED" 1)"
+
+        if (( dry_run == 1 )); then
+          echo "::: [dry-run] Would add IPv6 (${client_v6}, ::/0) to ${name} (${status}) -> ${_IPV6_ELIG_CONF} & ${CONF}"
+          updated=$((updated + 1))
+          continue
+        fi
+
+        local client_bak
+        client_bak=$(mktemp "$(dirname "$_IPV6_ELIG_CONF")/.${name}.conf.bak.XXXXXX")
+        _register_cleanup "$client_bak"
+        cp -p "$_IPV6_ELIG_CONF" "$client_bak"
+
+        if ! update_client_conf_ipv6 "$name" "$_IPV6_ELIG_CONF" "$new_addr" "$new_allowed"; then
+          mv -f "$client_bak" "$_IPV6_ELIG_CONF"
+          _unregister_cleanup "$client_bak"
+          err "Failed to update '${_IPV6_ELIG_CONF}' for '${name}'."
+          skipped=$((skipped + 1))
+          continue
+        fi
+        if ! update_peer_server_allowed_ips "$name" "$client_v6"; then
+          mv -f "$client_bak" "$_IPV6_ELIG_CONF"
+          _unregister_cleanup "$client_bak"
+          export_client_conf "$_IPV6_ELIG_CONF" "$name" >/dev/null || true
+          err "Failed to update AllowedIPs for '${name}' in ${CONF}."
+          skipped=$((skipped + 1))
+          continue
+        fi
+        rm -f "$client_bak"
+        _unregister_cleanup "$client_bak"
+        sync_awg
+        echo "::: Updated ${name} (${status}): added ${client_v6} & ::/0 (${_IPV6_ELIG_CONF})"
+        updated=$((updated + 1))
+        ;;
+    esac
+  done < <(parse_peers_sorted)
+
+  if [[ -n "$target_client" ]] && (( found_target == 0 )); then
+    err "Client '${target_client}' not found in ${CONF}."
+    return 1
+  fi
+
+  if (( dry_run == 1 )); then
+    echo "::: Dry-run complete: ${updated} client(s) would be updated, ${skipped} skipped."
+  else
+    echo "::: IPv6 backfill complete: ${updated} client(s) updated, ${skipped} skipped."
+    if (( updated > 0 )); then
+      echo "::: Note: Existing devices continue working on IPv4 until re-importing their updated config (e.g. via 'piawg -qr <client>')."
+    fi
+  fi
+}
+
 cmd_sync() {
   require_conf
-  local dry_run=0
+  local dry_run=0 ipv6_mode=0 sync_all=0 assume_yes=0
+  local target_client=""
   while [[ $# -gt 0 ]]; do
     case "$1" in
+      -ipv6) ipv6_mode=1; shift ;;
+      -all) sync_all=1; shift ;;
+      -y) assume_yes=1; shift ;;
       -dry-run) dry_run=1; shift ;;
       -h)
         echo "::: Usage: piawg -sync [-dry-run]"
-        echo "::: Syncs active Endpoint, MTU, and obfuscation params (AWG 1.5/2.0/3.1) from server config to all client .conf files."
+        echo ":::        piawg -sync -ipv6 [-all | <client>] [-dry-run] [-y]"
+        echo "::: Syncs active Endpoint, MTU, and obfuscation params (AWG 1.5/2.0/3.1/wg) from server config to all client .conf files."
+        echo "::: With -ipv6, backfills IPv6 ULA leak-prevention addresses and ::/0 onto IPv4-only full-tunnel clients."
         exit 0
         ;;
-      *)
+      -*)
         err "Unknown option '$1' for -sync."
         echo "" >&2
         ( cmd_sync -h ) >&2 || true
         exit 1
         ;;
+      *)
+        if [[ -n "$target_client" ]]; then
+          err "Unexpected extra argument '$1' for -sync."
+          echo "" >&2
+          ( cmd_sync -h ) >&2 || true
+          exit 1
+        fi
+        target_client="$1"
+        shift
+        ;;
     esac
   done
 
-  (( dry_run == 0 )) && acquire_lock
-  sync_client_confs "$dry_run"
+  if (( ipv6_mode == 0 )); then
+    if (( sync_all == 1 || assume_yes == 1 )) || [[ -n "$target_client" ]]; then
+      err "Options -all, -y, and <client> require -ipv6."
+      echo "" >&2
+      ( cmd_sync -h ) >&2 || true
+      exit 1
+    fi
+    (( dry_run == 0 )) && acquire_lock
+    sync_client_confs "$dry_run"
 
-  if (( dry_run == 1 )); then
-    echo "::: Dry-run complete: ${SYNC_UPDATED_COUNT} client config(s) would be updated."
-  else
-    sync_awg
-    echo "::: Synced ${SYNC_LAST_ENDPOINT:+Endpoint (${SYNC_LAST_ENDPOINT}), }MTU (${SYNC_LAST_MTU}) & Obfuscation to ${SYNC_UPDATED_COUNT} client config(s)."
+    if (( dry_run == 1 )); then
+      echo "::: Dry-run complete: ${SYNC_UPDATED_COUNT} client config(s) would be updated."
+    else
+      sync_awg
+      echo "::: Synced ${SYNC_LAST_ENDPOINT:+Endpoint (${SYNC_LAST_ENDPOINT}), }MTU (${SYNC_LAST_MTU}) & Obfuscation to ${SYNC_UPDATED_COUNT} client config(s)."
+    fi
+    return 0
   fi
+
+  if (( sync_all == 1 )) && [[ -n "$target_client" ]]; then
+    err "Cannot combine -all with a specific client name ('${target_client}')."
+    echo "" >&2
+    ( cmd_sync -h ) >&2 || true
+    exit 1
+  fi
+
+  if (( assume_yes == 1 && sync_all == 0 )) && [[ -z "$target_client" ]]; then
+    err "Option -y requires -all or a specific <client> target."
+    echo "" >&2
+    ( cmd_sync -h ) >&2 || true
+    exit 1
+  fi
+
+  if [[ -n "$target_client" ]]; then
+    validate_client_name "$target_client" || exit 1
+  fi
+
+  local server_ula_prefix
+  server_ula_prefix="$(get_server_ula_prefix)"
+  if [[ -z "$server_ula_prefix" ]]; then
+    err "Server IPv6 leak prevention is inactive (no IPv6 ULA prefix found in ${CONF})."
+    err "Check PIAWG_IPV6_BLOCK=1 and net.ipv6.conf.all.forwarding=1, then restart the server/container."
+    exit 1
+  fi
+
+  if (( sync_all == 0 )) && [[ -z "$target_client" ]]; then
+    local -a elig_statuses=() elig_names=() elig_ips=()
+    local st nm ip_addr
+    while IFS=$'\t' read -r st nm ip_addr; do
+      [[ -n "$nm" ]] || continue
+      elig_statuses+=("$st")
+      elig_names+=("$nm")
+      elig_ips+=("$ip_addr")
+    done < <(list_ipv6_eligible_clients)
+
+    local total="${#elig_names[@]}"
+    if (( total == 0 )); then
+      echo "::: No eligible IPv4-only full-tunnel clients found."
+      return 0
+    fi
+
+    echo "::: Eligible IPv4-only full-tunnel clients :::"
+    echo "  0) All eligible clients (${total})"
+    local idx
+    for (( idx = 0; idx < total; idx++ )); do
+      if [[ "${elig_statuses[idx]}" == "disabled" ]]; then
+        echo "  $((idx + 1))) ${elig_names[idx]} (${elig_ips[idx]}, disabled)"
+      else
+        echo "  $((idx + 1))) ${elig_names[idx]} (${elig_ips[idx]})"
+      fi
+    done
+
+    local choice=""
+    read -erp "Select client number (0 for all, Enter to cancel): " choice || choice=""
+    choice="${choice//[[:space:]]/}"
+    if [[ -z "$choice" ]]; then
+      echo "::: Cancelled."
+      return 0
+    fi
+    if [[ ! "$choice" =~ ^[0-9]+$ ]] || (( 10#$choice > total )); then
+      err "Invalid selection '${choice}'."
+      exit 1
+    fi
+    if (( 10#$choice == 0 )); then
+      sync_all=1
+    else
+      target_client="${elig_names[$((10#$choice - 1))]}"
+    fi
+  fi
+
+  if (( sync_all == 1 && dry_run == 0 && assume_yes == 0 )); then
+    local elig_count
+    elig_count=$(list_ipv6_eligible_clients | wc -l)
+    if (( elig_count > 0 )); then
+      local confirm=""
+      read -erp "Backfill IPv6 leak prevention for ${elig_count} eligible client(s)? [y/N]: " confirm || confirm=""
+      if [[ ! "$confirm" =~ ^[Yy]$ ]]; then
+        echo "::: Cancelled."
+        return 0
+      fi
+    fi
+  fi
+
+  sync_client_ipv6 "$dry_run" "$target_client"
 }
 
 mark_obfs_initialized() {
@@ -2999,27 +4500,39 @@ detect_obfs_profile() {
   local file="${1:-$CONF}"
   [[ -f "$file" ]] || { echo "2.0"; return 0; }
   awk '
-    /^[ \t]*\[Interface\][ \t]*(#.*)?$/ { in_i=1; next }
+    {
+      low_hdr = tolower($0)
+    }
+    low_hdr ~ /^[ \t]*\[interface\][ \t]*(#.*)?$/ { in_i=1; next }
     /^[ \t]*\[/ { in_i=0; next }
     in_i {
       line = $0
       sub(/[ \t]*#.*$/, "", line)
-      if (line ~ /^[ \t]*(HeaderProtectionKey|RandomTrailers|ContentPaddingAddition|DisableCookies|RekeyAfterTime|RekeyTimeout|RejectAfterTime|KeepaliveTimeout|MaxHandshakeAttempts)[ \t]*=/) {
+      eq = index(line, "=")
+      if (eq == 0) next
+      key = tolower(substr(line, 1, eq - 1))
+      gsub(/^[ \t]+|[ \t]+$/, "", key)
+      val = substr(line, eq + 1)
+      gsub(/^[ \t]+|[ \t\r]+$/, "", val)
+      if (key ~ /^(headerprotectionkey|randomtrailers|contentpaddingaddition|disablecookies|rekeyaftertime|rekeytimeout|rejectaftertime|keepalivetimeout|maxhandshakeattempts)$/) {
         has_31 = 1
-      } else if (line ~ /^[ \t]*S[34][ \t]*=/) {
+        has_obfs = 1
+      } else if (key ~ /^s[34]$/) {
         has_s34 = 1
-      } else if (line ~ /^[ \t]*H[1-4][ \t]*=/) {
-        val = line
-        sub(/^[ \t]*H[1-4][ \t]*=[ \t]*/, "", val)
-        gsub(/[ \t\r]+$/, "", val)
+        has_obfs = 1
+      } else if (key ~ /^h[1-4]$/) {
+        has_obfs = 1
         if (index(val, "-") > 0) has_h_range = 1
+      } else if (key ~ /^(jc|jmin|jmax|s[12]|i[1-5])$/) {
+        has_obfs = 1
       }
     }
     END {
       if (has_31) print "3.1"
       else if (has_s34 && has_h_range) print "2.0"
       else if (has_s34) print "utr"
-      else print "1.5"
+      else if (has_obfs) print "1.5"
+      else print "wg"
     }
   ' "$file"
 }
@@ -3030,12 +4543,16 @@ format_profile_label() {
     3.1) echo "Pure AWG 3.1" ;;
     utr) echo "UniFi Travel Router Compat (2.0 w/ Single H1-H4)" ;;
     1.5) echo "Strict AWG 1.5 (Legacy)" ;;
+    wg)  echo "Native WireGuard (No Obfuscation)" ;;
     *)   echo "${1:-unknown}" ;;
   esac
 }
 
 generate_profile_obfs_params() {
   local profile="$1"
+  if [[ "$profile" == "wg" ]]; then
+    return 0
+  fi
   local hpk=""
   if [[ "$profile" == "3.1" ]]; then
     hpk=$("$REAL_AWG" genkey)
@@ -3192,7 +4709,7 @@ rewrite_server_obfs_params() {
       print
       next
     }
-    /^[ \t]*\[/ {
+    /^[ \t]*(\[|### begin |#\[disabled\] ### begin |# \[DISABLED\] )/ {
       if (in_iface) {
         emit_obfs()
         in_iface = 0
@@ -3264,24 +4781,40 @@ verify_awg_reload() {
         verify_fail=1
       fi
     fi
+    if [[ "$target_profile" == "wg" ]]; then
+      if printf '%s\n' "$show_out" | grep -qiE "^[[:space:]]*(jc|jmin|jmax|s[1-4]|h[1-4]|i[1-5]|rekey[[:space:]]*after[[:space:]]*time|rekey[[:space:]]*timeout|reject[[:space:]]*after[[:space:]]*time|keepalive[[:space:]]*timeout|max[[:space:]]*handshake[[:space:]]*attempts)[[:space:]]*:"; then
+        err "Post-reload check failed: stale AmneziaWG obfuscation parameter still active in '${IFACE}' memory for wg profile."
+        verify_fail=1
+      fi
+    fi
   fi
 
-  local nat_ok=0 mss_ok=0 ipt_bin
+  local reload_vpn_cidr nat_ok=0 mss_in_ok=0 mss_out_ok=0 ipt_bin nat_out fwd_out
+  reload_vpn_cidr="$(get_server_ipv4_cidr)"
   for ipt_bin in iptables iptables-legacy; do
     command -v "$ipt_bin" &>/dev/null || continue
-    if (( nat_ok == 0 )) && "$ipt_bin" -t nat -S 2>/dev/null | grep -qE "MASQUERADE|SNAT"; then
-      nat_ok=1
+    if (( nat_ok == 0 )); then
+      nat_out=$("$ipt_bin" -t nat -S 2>/dev/null || true)
+      if grep -qE -- "-A POSTROUTING .*-s ${reload_vpn_cidr//./\\.}[[:space:]].*-j (MASQUERADE|SNAT)" <<< "$nat_out"; then
+        nat_ok=1
+      fi
     fi
-    if (( mss_ok == 0 )) && "$ipt_bin" -t filter -S 2>/dev/null | grep -q -- "--clamp-mss-to-pmtu"; then
-      mss_ok=1
+    if (( mss_in_ok == 0 || mss_out_ok == 0 )); then
+      fwd_out=$("$ipt_bin" -t filter -S FORWARD 2>/dev/null || "$ipt_bin" -t filter -S 2>/dev/null || true)
+      if (( mss_in_ok == 0 )) && grep -qE -- "-i ${IFACE}([[:space:]]|$).*--clamp-mss-to-pmtu" <<< "$fwd_out"; then
+        mss_in_ok=1
+      fi
+      if (( mss_out_ok == 0 )) && grep -qE -- "-o ${IFACE}([[:space:]]|$).*--clamp-mss-to-pmtu" <<< "$fwd_out"; then
+        mss_out_ok=1
+      fi
     fi
   done
   if (( nat_ok == 0 )); then
-    err "Post-reload check failed: iptables NAT MASQUERADE rule is missing."
+    err "Post-reload check failed: scoped iptables NAT MASQUERADE rule (${reload_vpn_cidr}) is missing."
     verify_fail=1
   fi
-  if (( mss_ok == 0 )); then
-    err "Post-reload check failed: iptables TCPMSS --clamp-mss-to-pmtu rule is missing."
+  if (( mss_in_ok == 0 || mss_out_ok == 0 )); then
+    err "Post-reload check failed: scoped bidirectional iptables TCPMSS --clamp-mss-to-pmtu rules (${IFACE}) are missing."
     verify_fail=1
   fi
 
@@ -3464,7 +4997,7 @@ cmd_obfs() {
 
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      2.0|3.1|utr|1.5|rotate)
+      2.0|3.1|utr|1.5|wg|rotate)
         if [[ -n "$mode" ]]; then
           err "Multiple modes specified ('$mode' and '$1')."
           exit 1
@@ -3480,13 +5013,14 @@ cmd_obfs() {
         cat << 'OBFS_HELP'
 ::: Switch AmneziaWG obfuscation profile or rotate obfuscation parameters
 :::
-::: Usage: piawg -obfs [2.0|3.1|utr|1.5|rotate] [-y]
+::: Usage: piawg -obfs [2.0|3.1|utr|1.5|wg|rotate] [-y]
 :::
 ::: Profiles:
 :::   2.0     AmneziaWG 2.0 (default; official apps & UniFi Travel Router 6.6.123+, H1-H4 ranges + S1-S4)
 :::   3.1     AmneziaWG 3.1 (strongest anti-DPI; official AWG 3.1 apps only, HeaderProtectionKey + RandomTrailers)
 :::   utr     CLI-only legacy fallback (2.0 S1-S4 + single-value H1-H4 for older UTR < 6.6.123 / single-H routers)
 :::   1.5     CLI-only legacy fallback (Strict AWG 1.5, S1-S2 + single-value H1-H4)
+:::   wg      CLI-only native WireGuard mode (no obfuscation; compatible with official WireGuard clients)
 :::   rotate  Keep current profile and regenerate all obfuscation parameters
 :::
 ::: Options:
@@ -3496,7 +5030,7 @@ OBFS_HELP
         exit 0
         ;;
       *)
-        err "Unknown argument '$1' for -obfs. Expected one of: 2.0, 3.1, utr, 1.5, rotate."
+        err "Unknown argument '$1' for -obfs. Expected one of: 2.0, 3.1, utr, 1.5, wg, rotate."
         echo "" >&2
         ( cmd_obfs -h ) >&2 || true
         exit 1
@@ -3512,7 +5046,7 @@ OBFS_HELP
 
   if [[ -z "$mode" ]]; then
     if [[ ! -t 0 ]]; then
-      err "No profile specified in non-interactive mode. Usage: piawg -obfs <2.0|3.1|utr|1.5|rotate> [-y]"
+      err "No profile specified in non-interactive mode. Usage: piawg -obfs <2.0|3.1|utr|1.5|wg|rotate> [-y]"
       exit 1
     fi
     echo "::: AmneziaWG Obfuscation Profile Manager :::"
@@ -3520,31 +5054,59 @@ OBFS_HELP
     echo ""
     echo "  1) 2.0     — AmneziaWG 2.0 (default; official apps & UniFi Travel Router firmware 6.6.123+, H1-H4 ranges + S1-S4)"
     echo "  2) 3.1     — AmneziaWG 3.1 (strongest anti-DPI; official AWG 3.1 apps only; incompatible with UTR)"
-    echo "  3) rotate  — Keep current profile (${current_profile}), regenerate all obfuscation parameters"
+    if [[ "$current_profile" != "wg" ]]; then
+      echo "  3) rotate  — Keep current profile (${current_profile}), regenerate all obfuscation parameters"
+    fi
     echo ""
-    local choice=""
-    if ! read -e -r -p "Select option [1-3, or q to cancel]: " choice; then
+    local choice="" prompt_range="1-3"
+    if [[ "$current_profile" == "wg" ]]; then
+      prompt_range="1-2"
+    fi
+    if ! read -e -r -p "Select option [${prompt_range}, Enter to cancel]: " choice; then
       echo ""
       echo "::: Operation cancelled."
       exit 0
     fi
     choice="${choice//[[:space:]]/}"
-    case "$choice" in
-      1|2.0)    mode="2.0" ;;
-      2|3.1)    mode="3.1" ;;
-      3|rotate) mode="rotate" ;;
-      ""|q|Q)
-        echo "::: Operation cancelled."
-        exit 0
-        ;;
-      *)
-        err "Invalid selection '${choice}'. Choose 1-3 (2.0, 3.1, rotate)."
-        exit 1
-        ;;
-    esac
+    if [[ "$current_profile" == "wg" ]]; then
+      case "$choice" in
+        1|2.0)  mode="2.0" ;;
+        2|3.1)  mode="3.1" ;;
+        rotate)
+          err "Cannot rotate obfuscation parameters in 'wg' (Native WireGuard) mode — there are no obfuscation parameters to rotate. Switch to '2.0' or '3.1' first."
+          exit 1
+          ;;
+        "")
+          echo "::: Operation cancelled."
+          exit 0
+          ;;
+        *)
+          err "Invalid selection '${choice}'. Choose 1-2 (2.0, 3.1)."
+          exit 1
+          ;;
+      esac
+    else
+      case "$choice" in
+        1|2.0)    mode="2.0" ;;
+        2|3.1)    mode="3.1" ;;
+        3|rotate) mode="rotate" ;;
+        "")
+          echo "::: Operation cancelled."
+          exit 0
+          ;;
+        *)
+          err "Invalid selection '${choice}'. Choose 1-3 (2.0, 3.1, rotate)."
+          exit 1
+          ;;
+      esac
+    fi
   fi
 
   if [[ "$mode" == "rotate" ]]; then
+    if [[ "$current_profile" == "wg" ]]; then
+      err "Cannot rotate obfuscation parameters in 'wg' (Native WireGuard) mode — there are no obfuscation parameters to rotate. Switch to '2.0' or '3.1' first."
+      exit 1
+    fi
     target_profile="$current_profile"
   else
     target_profile="$mode"
@@ -3577,12 +5139,12 @@ OBFS_HELP
     fi
   elif (( client_count == 0 && assume_yes == 0 )) && [[ -t 0 ]]; then
     local confirm=""
-    if ! read -e -r -p "No existing clients found. Proceed to apply '${target_profile}'? [Y/n]: " confirm; then
+    if ! read -e -r -p "No existing clients found. Proceed to apply '${target_profile}'? [y/N]: " confirm; then
       echo ""
       echo "::: Operation cancelled."
       exit 0
     fi
-    if [[ "$confirm" =~ ^[Nn]$ ]]; then
+    if [[ ! "$confirm" =~ ^[Yy]([Ee][Ss])?$ ]]; then
       echo "::: Operation cancelled."
       exit 0
     fi
@@ -3616,7 +5178,7 @@ cmd_list() {
   echo "::: Clients Summary :::"
   {
     printf "\e[4mClient\e[0m\t\e[4mPublic\e[0m \e[4mkey\e[0m\t\e[4mCreation\e[0m \e[4mdate\e[0m\n"
-    parse_peers | awk -F'\t' '$1 == "enabled" { print $4 "\t" $2 "\t" $3 }' | sort -t$'\t' -k1,1V | while IFS=$'\t' read -r ip name pub; do
+    parse_peers_sorted | awk -F'\t' '$1 == "enabled" { print $2 "\t" $3 }' | while IFS=$'\t' read -r name pub; do
       conf_file=$(resolve_client_conf "$name")
       if [[ -n "$conf_file" ]]; then
         created=$(date -r "$conf_file" "+%d %b %Y, %H:%M, %Z")
@@ -3633,7 +5195,7 @@ cmd_list() {
   while IFS= read -r dname; do
     [[ -n "$dname" ]] || continue
     format_client_label "$dname"
-  done < <(parse_peers | awk -F'\t' '$1 == "disabled" { print $2 }')
+  done < <(get_client_list "disabled")
 }
 
 cmd_off() {
@@ -3664,20 +5226,20 @@ cmd_off() {
   done
 
   if (( show_disabled_only == 1 )); then
-    parse_peers | awk -F'\t' '$1 == "disabled" { print $2 }'
+    get_client_list "disabled"
     exit 0
   fi
 
   if [[ ${#targets[@]} -eq 0 ]]; then
     echo "::: Enabled clients :::"
     local rc=0
-    prompt_select_clients targets "enabled" "Please enter the index/name of the client(s) to disable: " || rc=$?
+    prompt_select_clients targets "enabled" "Please enter the index/name of the client(s) to disable (Enter to cancel): " || rc=$?
     if (( rc == 1 )); then
       echo "::: No enabled clients found."
       exit 0
     elif (( rc == 2 || ${#targets[@]} == 0 )); then
-      err "You cannot leave this blank."
-      exit 1
+      echo "::: Cancelled."
+      exit 0
     fi
   fi
 
@@ -3703,25 +5265,25 @@ cmd_off() {
     fi
 
     if (( assume_yes == 0 )); then
-      read -erp "Confirm you want to disable ${dev}? [Y/n] " confirm
-      if [[ "$confirm" =~ ^[Nn]$ ]]; then
+      confirm=""
+      if ! read -erp "Confirm you want to disable ${dev}? [y/N] " confirm && [[ -z "$confirm" ]]; then
+        [[ -t 0 ]] && echo ""
+      fi
+      if [[ ! "$confirm" =~ ^[Yy]$ ]]; then
         echo "::: Skipped ${dev}."
         continue
       fi
     fi
 
-    modify_peer_block "disable" "$dev"
-    echo "::: Updated server config"
-    echo "::: Successfully disabled ${dev}"
-    changed=$((changed + 1))
-  done
-
-  if (( changed > 0 )); then
     if [[ -x "$PIAWG_STAT_BIN" ]] && [[ -f "${DIR}/traffic.db" || -e "${DIR}/traffic.db-wal" ]]; then
       "$PIAWG_STAT_BIN" --flush-daemon --db "${DIR}/traffic.db" --dir "$DIR" --iface "$IFACE" --conf "$CONF" --awg "$REAL_AWG" 2>/dev/null || true
     fi
+    modify_peer_block "disable" "$dev"
+    echo "::: Updated server config"
     sync_awg
-  fi
+    echo "::: Successfully disabled ${dev}"
+    changed=$((changed + 1))
+  done
 }
 
 cmd_on() {
@@ -3752,20 +5314,20 @@ cmd_on() {
   done
 
   if (( show_disabled_only == 1 )); then
-    parse_peers | awk -F'\t' '$1 == "disabled" { print $2 }'
+    get_client_list "disabled"
     exit 0
   fi
 
   if [[ ${#targets[@]} -eq 0 ]]; then
     echo "::: Disabled clients :::"
     local rc=0
-    prompt_select_clients targets "disabled" "Please enter the index/name of the client(s) to enable: " || rc=$?
+    prompt_select_clients targets "disabled" "Please enter the index/name of the client(s) to enable (Enter to cancel): " || rc=$?
     if (( rc == 1 )); then
       echo "::: No disabled clients found."
       exit 0
     elif (( rc == 2 || ${#targets[@]} == 0 )); then
-      err "You cannot leave this blank."
-      exit 1
+      echo "::: Cancelled."
+      exit 0
     fi
   fi
 
@@ -3791,8 +5353,11 @@ cmd_on() {
     fi
 
     if (( assume_yes == 0 )); then
-      read -erp "Confirm you want to enable ${dev}? [Y/n] " confirm
-      if [[ "$confirm" =~ ^[Nn]$ ]]; then
+      confirm=""
+      if ! read -erp "Confirm you want to enable ${dev}? [y/N] " confirm && [[ -z "$confirm" ]]; then
+        [[ -t 0 ]] && echo ""
+      fi
+      if [[ ! "$confirm" =~ ^[Yy]$ ]]; then
         echo "::: Skipped ${dev}."
         continue
       fi
@@ -3800,16 +5365,13 @@ cmd_on() {
 
     modify_peer_block "enable" "$dev"
     echo "::: Updated server config"
-    echo "::: Successfully enabled ${dev}"
-    changed=$((changed + 1))
-  done
-
-  if (( changed > 0 )); then
     if [[ -x "$PIAWG_STAT_BIN" ]] && [[ -f "${DIR}/traffic.db" || -e "${DIR}/traffic.db-wal" ]]; then
       "$PIAWG_STAT_BIN" --flush-daemon --db "${DIR}/traffic.db" --dir "$DIR" --iface "$IFACE" --conf "$CONF" --awg "$REAL_AWG" 2>/dev/null || true
     fi
     sync_awg
-  fi
+    echo "::: Successfully enabled ${dev}"
+    changed=$((changed + 1))
+  done
 }
 
 cmd_stat() {
@@ -3857,13 +5419,13 @@ cmd_remove() {
   if [[ ${#targets[@]} -eq 0 ]]; then
     echo "::: Available clients :::"
     local rc=0
-    prompt_select_clients targets "all" "Please enter the index/name of the client(s) to remove: " || rc=$?
+    prompt_select_clients targets "all" "Please enter the index/name of the client(s) to remove (Enter to cancel): " || rc=$?
     if (( rc == 1 )); then
       echo "::: No clients found."
       exit 0
     elif (( rc == 2 || ${#targets[@]} == 0 )); then
-      err "You cannot leave this blank."
-      exit 1
+      echo "::: Cancelled."
+      exit 0
     fi
   fi
 
@@ -3877,10 +5439,6 @@ cmd_remove() {
     resolved_devs+=("$dev")
   done
 
-  if [[ -x "$PIAWG_STAT_BIN" ]] && [[ -f "${DIR}/traffic.db" || -e "${DIR}/traffic.db-wal" ]]; then
-    "$PIAWG_STAT_BIN" --flush-daemon --db "${DIR}/traffic.db" --dir "$DIR" --iface "$IFACE" --conf "$CONF" --awg "$REAL_AWG" 2>/dev/null || true
-  fi
-
   local deleted=0 st confirm
   for dev in "${resolved_devs[@]}"; do
     st=$(client_status "$dev")
@@ -3890,13 +5448,19 @@ cmd_remove() {
     fi
 
     if (( assume_yes == 0 )); then
-      read -erp "Do you really want to delete ${dev}? [y/N] " confirm
+      confirm=""
+      if ! read -erp "Do you really want to delete ${dev}? [y/N] " confirm && [[ -z "$confirm" ]]; then
+        [[ -t 0 ]] && echo ""
+      fi
       if [[ ! "$confirm" =~ ^[Yy]$ ]]; then
         echo "::: Skipped ${dev}."
         continue
       fi
     fi
 
+    if [[ -x "$PIAWG_STAT_BIN" ]] && [[ -f "${DIR}/traffic.db" || -e "${DIR}/traffic.db-wal" ]]; then
+      "$PIAWG_STAT_BIN" --flush-daemon --db "${DIR}/traffic.db" --dir "$DIR" --iface "$IFACE" --conf "$CONF" --awg "$REAL_AWG" 2>/dev/null || true
+    fi
     modify_peer_block "remove" "$dev"
     rm -f \
       "$CONFIGS_DIR/${dev}.conf" \
@@ -3911,90 +5475,252 @@ cmd_remove() {
     remove_exported_conf "$dev"
     echo "::: Updated server config"
     echo "::: Client config and keys for ${dev} removed"
-    echo "::: Successfully deleted ${dev}"
-    deleted=$((deleted + 1))
-  done
-
-  if (( deleted > 0 )); then
     if [[ ! -f "$OBFS_INIT_MARKER" ]]; then
       mark_obfs_initialized || true
     fi
     sync_awg
+    echo "::: Successfully deleted ${dev}"
+    deleted=$((deleted + 1))
+  done
+}
+
+cmd_menu_stat_graphs() {
+  local -n _out_args="$1"
+  local -a clients=()
+  local status name pub ip tag pick idx
+  _out_args=()
+
+  echo ""
+  echo "::: Traffic Graphs Target :::"
+  echo "  0) Server total (${IFACE})"
+  if [[ -f "$CONF" ]]; then
+    while IFS=$'\t' read -r status name pub ip; do
+      [[ -z "$name" ]] && continue
+      clients+=("$name")
+      idx=${#clients[@]}
+      tag=""
+      [[ "$status" == "disabled" ]] && tag=" [disabled]"
+      if [[ -n "$ip" ]]; then
+        echo "  ${idx}) ${name} (${ip})${tag}"
+      else
+        echo "  ${idx}) ${name}${tag}"
+      fi
+    done < <(parse_peers_sorted)
+  fi
+  echo ""
+
+  while true; do
+    pick=""
+    if ! read -e -r -p "Select target (0 for ${IFACE}, Enter to cancel): " pick; then
+      echo ""
+      echo "::: Cancelled."
+      return 1
+    fi
+    pick="${pick//[[:space:]]/}"
+    if [[ -z "$pick" ]]; then
+      echo "::: Cancelled."
+      return 1
+    fi
+    if [[ "$pick" =~ ^[0-9]+$ ]]; then
+      idx=$((10#$pick))
+      if (( idx == 0 )); then
+        _out_args=(-stat "$IFACE")
+        return 0
+      elif (( idx >= 1 && idx <= ${#clients[@]} )); then
+        _out_args=(-stat "${clients[$((idx - 1))]}")
+        return 0
+      fi
+    fi
+    err "Invalid selection."
+  done
+}
+
+cmd_menu() {
+  local choice="" pause=""
+  local -a action_args=()
+  local need_pause=1
+
+  while true; do
+    cat << MENU
+::: PiAWG Interactive Menu :::
+
+[Clients]
+  1) Add client                     (-a)
+  2) List clients                   (-l)
+  3) Show QR code                   (-qr)
+  4) Show client config             (-s)
+  5) Disable client                 (-off)
+  6) Enable client                  (-on)
+  7) Remove client                  (-r)
+
+[Monitor & Debug]
+  8) List connected clients         (-c)
+  9) View traffic summary           (-stat)
+ 10) View traffic graphs            (-stat ${IFACE}|<client>)
+ 11) Monitor live bandwidth         (-stat -live)
+ 12) Run diagnostics                (-d)
+
+[Maintenance]
+ 13) Sync client configs            (-sync)
+ 14) Backfill client IPv6           (-sync -ipv6)
+ 15) Switch protocol / obfuscation  (-obfs)
+ 16) Backup configs                 (-bk)
+ 17) Restore backup / import PiVPN  (-rs)
+
+MENU
+
+    while true; do
+      choice=""
+      if ! read -e -r -p "Select action (1-17, Enter to exit): " choice; then
+        echo ""
+        return 0
+      fi
+      choice="${choice//[[:space:]]/}"
+      if [[ -z "$choice" ]]; then
+        return 0
+      fi
+
+      action_args=()
+      need_pause=1
+      case "$choice" in
+        1)  action_args=(-a) ;;
+        2)  action_args=(-l) ;;
+        3)  action_args=(-qr) ;;
+        4)  action_args=(-s) ;;
+        5)  action_args=(-off) ;;
+        6)  action_args=(-on) ;;
+        7)  action_args=(-r) ;;
+        8)  action_args=(-c) ;;
+        9)  action_args=(-stat) ;;
+        10)
+          if ! cmd_menu_stat_graphs action_args; then
+            echo ""
+            continue 2
+          fi
+          ;;
+        11) action_args=(-stat -live); need_pause=0 ;;
+        12) action_args=(-d) ;;
+        13) action_args=(-sync) ;;
+        14) action_args=(-sync -ipv6) ;;
+        15) action_args=(-obfs) ;;
+        16) action_args=(-bk) ;;
+        17) action_args=(-rs) ;;
+        *)
+          err "Invalid selection. Enter 1-17 (or Enter to exit)."
+          continue
+          ;;
+      esac
+      break
+    done
+
+    echo ""
+    trap ':' INT
+    "$0" "${action_args[@]}" || true
+    trap 'exit 130' INT
+
+    if (( need_pause == 1 )); then
+      echo ""
+      if ! read -e -r -p "Press Enter to return to menu..." pause; then
+        echo ""
+        return 0
+      fi
+    fi
+    echo ""
+  done
+}
+
+require_root_or_sudo() {
+  if [[ $EUID -ne 0 && "${PIAWG_NO_SUDO:-0}" != "1" ]]; then
+    if ! command -v sudo >/dev/null 2>&1; then
+      err "Root privileges are required and 'sudo' was not found. Re-run as root."
+      exit 1
+    fi
+    exec sudo "$0" "$@"
   fi
 }
 
+if [[ $# -eq 0 ]]; then
+  if [[ -t 0 && -t 1 ]]; then
+    require_root_or_sudo
+    cmd_menu
+    exit 0
+  fi
+  cmd_help
+  exit 0
+fi
+
 case "${1:-}" in
   -c)
-    [[ $EUID -ne 0 && "${PIAWG_NO_SUDO:-0}" != "1" ]] && exec sudo "$0" "$@"
+    require_root_or_sudo "$@"
     shift
     cmd_connected "$@"
     ;;
   -a)
-    [[ $EUID -ne 0 && "${PIAWG_NO_SUDO:-0}" != "1" ]] && exec sudo "$0" "$@"
+    require_root_or_sudo "$@"
     shift
     cmd_add "$@"
     ;;
   -d)
-    [[ $EUID -ne 0 && "${PIAWG_NO_SUDO:-0}" != "1" ]] && exec sudo "$0" "$@"
+    require_root_or_sudo "$@"
     shift
     cmd_debug "$@"
     ;;
   -qr)
-    [[ $EUID -ne 0 && "${PIAWG_NO_SUDO:-0}" != "1" ]] && exec sudo "$0" "$@"
+    require_root_or_sudo "$@"
     shift
     cmd_qr "$@"
     ;;
   -s)
-    [[ $EUID -ne 0 && "${PIAWG_NO_SUDO:-0}" != "1" ]] && exec sudo "$0" "$@"
+    require_root_or_sudo "$@"
     shift
     cmd_show "$@"
     ;;
   -l)
-    [[ $EUID -ne 0 && "${PIAWG_NO_SUDO:-0}" != "1" ]] && exec sudo "$0" "$@"
+    require_root_or_sudo "$@"
     shift
     cmd_list "$@"
     ;;
   -off)
-    [[ $EUID -ne 0 && "${PIAWG_NO_SUDO:-0}" != "1" ]] && exec sudo "$0" "$@"
+    require_root_or_sudo "$@"
     shift
     cmd_off "$@"
     ;;
   -on)
-    [[ $EUID -ne 0 && "${PIAWG_NO_SUDO:-0}" != "1" ]] && exec sudo "$0" "$@"
+    require_root_or_sudo "$@"
     shift
     cmd_on "$@"
     ;;
   -r)
-    [[ $EUID -ne 0 && "${PIAWG_NO_SUDO:-0}" != "1" ]] && exec sudo "$0" "$@"
+    require_root_or_sudo "$@"
     shift
     cmd_remove "$@"
     ;;
   -bk)
-    [[ $EUID -ne 0 && "${PIAWG_NO_SUDO:-0}" != "1" ]] && exec sudo "$0" "$@"
+    require_root_or_sudo "$@"
     shift
     cmd_backup "$@"
     ;;
   -rs)
-    [[ $EUID -ne 0 && "${PIAWG_NO_SUDO:-0}" != "1" ]] && exec sudo "$0" "$@"
+    require_root_or_sudo "$@"
     shift
     cmd_restore "$@"
     ;;
   -sync)
-    [[ $EUID -ne 0 && "${PIAWG_NO_SUDO:-0}" != "1" ]] && exec sudo "$0" "$@"
+    require_root_or_sudo "$@"
     shift
     cmd_sync "$@"
     ;;
   -obfs)
-    [[ $EUID -ne 0 && "${PIAWG_NO_SUDO:-0}" != "1" ]] && exec sudo "$0" "$@"
+    require_root_or_sudo "$@"
     shift
     cmd_obfs "$@"
     ;;
   -stat)
-    [[ $EUID -ne 0 && "${PIAWG_NO_SUDO:-0}" != "1" ]] && exec sudo "$0" "$@"
+    require_root_or_sudo "$@"
     shift
     cmd_stat "$@"
     ;;
-  -h|"")
+  -h)
     cmd_help
     ;;
   *)

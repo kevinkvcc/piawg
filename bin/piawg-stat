@@ -21,6 +21,7 @@ import json
 import math
 import os
 import re
+import select
 import signal
 import sqlite3
 import subprocess
@@ -285,6 +286,20 @@ def parse_peers(conf_path: str):
 
     flush_peer()
     return peers
+
+
+def _ipv4_sort_key(ip: str, name: str = ""):
+    if ip:
+        parts = ip.split(".")
+        if len(parts) == 4 and all(part.isdigit() for part in parts):
+            octets = tuple(int(part) for part in parts)
+            if all(0 <= o <= 255 for o in octets):
+                return (0, octets, name)
+    return (1, (), name)
+
+
+def sort_peers_by_ipv4(peers):
+    return sorted(peers, key=lambda p: _ipv4_sort_key(p.get("ip", ""), p.get("name", "")))
 
 
 def read_awg_transfer(awg_bin: str, iface: str):
@@ -1427,7 +1442,7 @@ def render_summary(db_path: str, conf_path: str, awg_bin: str, iface: str, now_t
     if now_ts is None:
         now_ts = int(time.time())
     pal = Palette(use_color())
-    peers = parse_peers(conf_path)
+    peers = sort_peers_by_ipv4(parse_peers(conf_path))
     transfer = read_awg_transfer(awg_bin, iface)
 
     conn = open_db_ro(db_path)
@@ -2083,47 +2098,85 @@ def render_live(
     pal = Palette(use_color())
     is_tty = sys.stdout.isatty()
     stop_event = threading.Event()
+    wakeup_r = None
+    wakeup_w = None
+    try:
+        wakeup_r, wakeup_w = os.pipe()
+        os.set_blocking(wakeup_r, False)
+        os.set_blocking(wakeup_w, False)
+    except OSError:
+        for _fd in (wakeup_r, wakeup_w):
+            if _fd is not None:
+                try:
+                    os.close(_fd)
+                except OSError:
+                    pass
+        wakeup_r = None
+        wakeup_w = None
+
+    _stop_sigs = {int(signal.SIGINT), int(signal.SIGTERM)}
+    if hasattr(signal, "SIGHUP"):
+        _stop_sigs.add(int(signal.SIGHUP))
 
     def _handle_sig(_signum, _frame):
         stop_event.set()
+        fd = wakeup_w
+        if fd is not None:
+            try:
+                os.write(fd, bytes((_signum & 0xFF,)))
+            except OSError:
+                pass
 
-    signal.signal(signal.SIGINT, _handle_sig)
-    signal.signal(signal.SIGTERM, _handle_sig)
-    if hasattr(signal, "SIGHUP"):
-        signal.signal(signal.SIGHUP, _handle_sig)
-
+    prev_sigint = signal.getsignal(signal.SIGINT)
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+    prev_sighup = signal.getsignal(signal.SIGHUP) if hasattr(signal, "SIGHUP") else None
+    prev_wakeup_fd = None
     orig_attrs = None
     stdin_fd = None
-    if termios is not None:
-        try:
-            if sys.stdin.isatty():
-                stdin_fd = sys.stdin.fileno()
-                orig_attrs = termios.tcgetattr(stdin_fd)
-                new_attrs = list(orig_attrs)
-                mask = termios.ECHO | termios.ICANON
-                if hasattr(termios, "ECHONL"):
-                    mask |= termios.ECHONL
-                if hasattr(termios, "ECHOCTL"):
-                    mask |= termios.ECHOCTL
-                new_attrs[3] = new_attrs[3] & ~mask
-                termios.tcsetattr(stdin_fd, termios.TCSADRAIN, new_attrs)
-        except Exception:
-            orig_attrs = None
-            stdin_fd = None
-
-    prev_transfer = None
-    prev_mono = None
-    prev_lines = 0
-    frame = 0
-
-    if is_tty:
-        sys.stdout.write("\033[?25l")
-        sys.stdout.flush()
+    cursor_hidden = False
 
     try:
+        if wakeup_w is not None and hasattr(signal, "set_wakeup_fd"):
+            try:
+                prev_wakeup_fd = signal.set_wakeup_fd(wakeup_w, warn_on_full_buffer=False)
+            except (ValueError, OSError):
+                prev_wakeup_fd = None
+        signal.signal(signal.SIGINT, _handle_sig)
+        signal.signal(signal.SIGTERM, _handle_sig)
+        if hasattr(signal, "SIGHUP"):
+            signal.signal(signal.SIGHUP, _handle_sig)
+
+        if termios is not None:
+            try:
+                if sys.stdin.isatty():
+                    stdin_fd = sys.stdin.fileno()
+                    orig_attrs = termios.tcgetattr(stdin_fd)
+                    new_attrs = list(orig_attrs)
+                    mask = termios.ECHO | termios.ICANON
+                    if hasattr(termios, "ECHONL"):
+                        mask |= termios.ECHONL
+                    if hasattr(termios, "ECHOCTL"):
+                        mask |= termios.ECHOCTL
+                    new_attrs[3] = new_attrs[3] & ~mask
+                    termios.tcsetattr(stdin_fd, termios.TCSADRAIN, new_attrs)
+                    termios.tcflush(stdin_fd, termios.TCIFLUSH)
+            except Exception:
+                orig_attrs = None
+                stdin_fd = None
+
+        prev_transfer = None
+        prev_mono = None
+        prev_lines = 0
+        frame = 0
+
+        if is_tty:
+            cursor_hidden = True
+            sys.stdout.write("\033[?25l")
+            sys.stdout.flush()
+
         while not stop_event.is_set():
             now_ts = int(time.time())
-            peers = parse_peers(conf_path)
+            peers = sort_peers_by_ipv4(parse_peers(conf_path))
             transfer = read_awg_transfer(awg_bin, iface)
             now_mono = time.monotonic()
             handshakes = read_awg_handshakes(awg_bin, iface)
@@ -2147,7 +2200,7 @@ def render_live(
                 iv_label = f"every {iv_int} second" if iv_int == 1 else f"every {iv_int} seconds"
             else:
                 iv_label = f"every {interval:g}s"
-            title_txt = f"::: PiAWG Live Bandwidth Monitor ({iv_label} | Ctrl+C to exit) {ts_hms}"
+            title_txt = f"::: PiAWG Live Bandwidth Monitor ({iv_label} | Enter to exit) {ts_hms}"
             lines.append(pal.wrap(pal.TITLE, title_txt))
             lines.append("")
 
@@ -2242,25 +2295,75 @@ def render_live(
             frame += 1
             if max_frames > 0 and frame >= max_frames:
                 break
-            if orig_attrs is not None and stdin_fd is not None and termios is not None:
+            wait_until = max(now_mono + interval, time.monotonic() + 0.05)
+            watch_fds = []
+            if wakeup_r is not None:
+                watch_fds.append(wakeup_r)
+            if orig_attrs is not None and stdin_fd is not None:
+                watch_fds.append(stdin_fd)
+            while not stop_event.is_set():
+                remaining = wait_until - time.monotonic()
+                if remaining <= 0:
+                    break
+                if not watch_fds:
+                    stop_event.wait(timeout=remaining)
+                    break
                 try:
-                    termios.tcflush(stdin_fd, termios.TCIFLUSH)
-                except Exception:
-                    pass
-            frame_elapsed = time.monotonic() - now_mono
-            stop_event.wait(timeout=max(0.05, interval - frame_elapsed))
+                    readable, _, _ = select.select(watch_fds, [], [], remaining)
+                except (OSError, ValueError):
+                    break
+                if not readable:
+                    break
+                if wakeup_r is not None and wakeup_r in readable:
+                    try:
+                        sig_bytes = os.read(wakeup_r, 64)
+                    except OSError:
+                        sig_bytes = b""
+                    if stop_event.is_set() or any(b in _stop_sigs for b in sig_bytes):
+                        stop_event.set()
+                        break
+                if orig_attrs is not None and stdin_fd is not None and stdin_fd in readable:
+                    try:
+                        data = os.read(stdin_fd, 64)
+                    except OSError:
+                        stop_event.set()
+                        break
+                    if not data or b"\r" in data or b"\n" in data:
+                        stop_event.set()
+                        break
     except (KeyboardInterrupt, BrokenPipeError):
         pass
     except OSError as exc:
         if exc.errno not in (errno.EPIPE, errno.EIO):
             raise
     finally:
+        if prev_wakeup_fd is not None and hasattr(signal, "set_wakeup_fd"):
+            try:
+                signal.set_wakeup_fd(prev_wakeup_fd)
+            except (ValueError, OSError):
+                pass
+        try:
+            signal.signal(signal.SIGINT, prev_sigint)
+            signal.signal(signal.SIGTERM, prev_sigterm)
+            if hasattr(signal, "SIGHUP") and prev_sighup is not None:
+                signal.signal(signal.SIGHUP, prev_sighup)
+        except Exception:
+            pass
+        _r, _w = wakeup_r, wakeup_w
+        wakeup_r = None
+        wakeup_w = None
+        for _fd in (_r, _w):
+            if _fd is not None:
+                try:
+                    os.close(_fd)
+                except OSError:
+                    pass
         if orig_attrs is not None and stdin_fd is not None and termios is not None:
             try:
                 termios.tcsetattr(stdin_fd, termios.TCSAFLUSH, orig_attrs)
             except Exception:
                 pass
-        if is_tty:
+        if is_tty and cursor_hidden:
             try:
                 sys.stdout.write("\033[?25h")
                 sys.stdout.flush()

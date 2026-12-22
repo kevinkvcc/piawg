@@ -111,6 +111,43 @@ is_valid_ipv4_cidr() {
   (( 10#$o1 <= 255 && 10#$o2 <= 255 && 10#$o3 <= 255 && 10#$o4 <= 255 ))
 }
 
+canonical_ipv4_cidr() {
+  local input="$1" o1 o2 o3 o4 pfx ip_int mask_int net_int
+  input="${input//[[:space:]]/}"
+  if [[ "$input" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]]; then
+    o1=$((10#${BASH_REMATCH[1]}))
+    o2=$((10#${BASH_REMATCH[2]}))
+    o3=$((10#${BASH_REMATCH[3]}))
+    (( o1 <= 255 && o2 <= 255 && o3 <= 255 )) || return 1
+    printf '%d.%d.%d.0/24\n' "$o1" "$o2" "$o3"
+    return 0
+  fi
+  if [[ "$input" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})(/([0-9]{1,2}))?$ ]]; then
+    o1=$((10#${BASH_REMATCH[1]}))
+    o2=$((10#${BASH_REMATCH[2]}))
+    o3=$((10#${BASH_REMATCH[3]}))
+    o4=$((10#${BASH_REMATCH[4]}))
+    pfx="${BASH_REMATCH[6]:-24}"
+    pfx=$((10#$pfx))
+    (( o1 <= 255 && o2 <= 255 && o3 <= 255 && o4 <= 255 && pfx <= 32 )) || return 1
+    ip_int=$(( (o1 << 24) | (o2 << 16) | (o3 << 8) | o4 ))
+    if (( pfx == 0 )); then
+      mask_int=0
+    else
+      mask_int=$(( (0xFFFFFFFF << (32 - pfx)) & 0xFFFFFFFF ))
+    fi
+    net_int=$(( ip_int & mask_int ))
+    printf '%d.%d.%d.%d/%d\n' \
+      "$(( (net_int >> 24) & 255 ))" \
+      "$(( (net_int >> 16) & 255 ))" \
+      "$(( (net_int >> 8) & 255 ))" \
+      "$(( net_int & 255 ))" \
+      "$pfx"
+    return 0
+  fi
+  return 1
+}
+
 detect_egress_dev() {
   local dev="${PIAWG_EGRESS_DEV:-}"
   if [[ -z "$dev" ]]; then
@@ -492,9 +529,13 @@ fi
 
 build_nat_rules() {
   local sub="$1" egress_dev="$2" bypass_list="$3"
-  local up down cidr
-  up="iptables -I FORWARD -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT; iptables -I FORWARD -i %i -j ACCEPT"
-  down="iptables -D FORWARD -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT; iptables -D FORWARD -i %i -j ACCEPT"
+  local vpn_cidr up down cidr norm_cidr
+  vpn_cidr="$(canonical_ipv4_cidr "$sub")"
+
+  up="iptables -C FORWARD -o %i -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || iptables -I FORWARD -o %i -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT"
+  up="${up}; iptables -C FORWARD -i %i -j ACCEPT 2>/dev/null || iptables -I FORWARD -i %i -j ACCEPT"
+  down="while iptables -D FORWARD -o %i -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null; do :; done"
+  down="${down}; while iptables -D FORWARD -i %i -j ACCEPT 2>/dev/null; do :; done"
 
   if [[ -n "$bypass_list" ]]; then
     local -a cidrs=()
@@ -506,16 +547,24 @@ build_nat_rules() {
         log "WARNING: Skipping invalid CIDR '${cidr}' in PIAWG_LAN_BYPASS"
         continue
       fi
-      up="${up}; iptables -t nat -I POSTROUTING -s ${sub}.0/24 -d ${cidr} -j RETURN"
-      down="${down}; iptables -t nat -D POSTROUTING -s ${sub}.0/24 -d ${cidr} -j RETURN"
+      if [[ "$cidr" == */* ]]; then
+        norm_cidr="$(canonical_ipv4_cidr "$cidr")"
+      else
+        norm_cidr="${cidr}/32"
+      fi
+      up="${up}; iptables -t nat -C POSTROUTING -s ${vpn_cidr} -d ${norm_cidr} -j RETURN 2>/dev/null || iptables -t nat -I POSTROUTING -s ${vpn_cidr} -d ${norm_cidr} -j RETURN"
+      down="${down}; while iptables -t nat -D POSTROUTING -s ${vpn_cidr} -d ${norm_cidr} -j RETURN 2>/dev/null; do :; done"
     done
   fi
 
-  up="${up}; iptables -t nat -A POSTROUTING -o ${egress_dev} -j MASQUERADE"
-  down="${down}; iptables -t nat -D POSTROUTING -o ${egress_dev} -j MASQUERADE"
+  up="${up}; iptables -t nat -C POSTROUTING -s ${vpn_cidr} -o ${egress_dev} -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -s ${vpn_cidr} -o ${egress_dev} -j MASQUERADE"
+  down="${down}; while iptables -t nat -D POSTROUTING -s ${vpn_cidr} -o ${egress_dev} -j MASQUERADE 2>/dev/null; do :; done"
   POST_UP_RULE="$up"
   POST_DOWN_RULE="$down"
 }
+
+TCPMSS_POST_UP_RULE="iptables -C FORWARD -o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || iptables -I FORWARD 1 -o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu; iptables -C FORWARD -i %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || iptables -I FORWARD 1 -i %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu"
+TCPMSS_POST_DOWN_RULE="while iptables -D FORWARD -i %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do :; done; while iptables -D FORWARD -o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do :; done"
 
 IPV6_BLOCK_ACTIVE=0
 IPV6_ULA_PREFIX=""
@@ -586,7 +635,7 @@ probe_ipv6_block() {
   if (( need_fwd_hint == 1 || ${#other_failures[@]} > 0 )); then
     if (( need_fwd_hint == 1 && ${#other_failures[@]} == 0 )); then
       log "WARNING: IPv6 leak protection is off — clients with IPv6 may leak their real IP."
-      log "HINT: Add '--sysctl net.ipv6.conf.all.forwarding=1' to fix this."
+      log "HINT: For bridge/ipvlan containers add '--sysctl net.ipv6.conf.all.forwarding=1'; for network_mode: host set 'net.ipv6.conf.all.forwarding=1' on the host OS (e.g. /etc/sysctl.d/)."
     else
       local reason_str="" f
       if (( need_fwd_hint == 1 )); then
@@ -597,7 +646,7 @@ probe_ipv6_block() {
       done
       log "WARNING: IPv6 leak protection is off — clients with IPv6 may leak their real IP (${reason_str})."
       if (( need_fwd_hint == 1 )); then
-        log "HINT: Add '--sysctl net.ipv6.conf.all.forwarding=1' to fix this."
+        log "HINT: For bridge/ipvlan containers add '--sysctl net.ipv6.conf.all.forwarding=1'; for network_mode: host set 'net.ipv6.conf.all.forwarding=1' on the host OS (e.g. /etc/sysctl.d/)."
       fi
       if (( need_mtu_hint == 1 )); then
         log "HINT: Set PIAWG_MTU=1280 (minimum required for IPv6) to enable it."
@@ -650,12 +699,12 @@ sync_ipv6_block_conf() {
     if [[ -n "$cur_addr" && "$cur_addr" != *:* ]]; then
       upsert_iface_key "$file" "Address" "${cur_addr}, ${ula_addr}"
     fi
-    if ! awk '/^[ \t]*\[Interface\][ \t]*(#.*)?$/{i=1;next}/^[ \t]*\[/{i=0} i && /^[ \t]*PostUp[ \t]*=.*ip6tables.*icmp6-adm-prohibited/{f=1} END{exit !f}' "$file"; then
+    if ! awk '/^[ \t]*\[Interface\][ \t]*(#.*)?$/{i=1;next}/^[ \t]*(\[|### begin |#\[disabled\] ### begin |# \[DISABLED\] )/{i=0} i && /^[ \t]*PostUp[ \t]*=.*ip6tables.*icmp6-adm-prohibited/{f=1} END{exit !f}' "$file"; then
       tmp_conf=$(mktemp "${DIR}/.${IFACE}.conf.XXXXXX")
       V6_UP="$IPV6_POST_UP_RULE" V6_DOWN="$IPV6_POST_DOWN_RULE" awk '
         BEGIN { up = ENVIRON["V6_UP"]; down = ENVIRON["V6_DOWN"]; in_i = 0; inserted = 0 }
         /^[ \t]*\[Interface\][ \t]*(#.*)?$/ { in_i = 1; print; next }
-        /^[ \t]*\[/ {
+        /^[ \t]*(\[|### begin |#\[disabled\] ### begin |# \[DISABLED\] )/ {
           if (in_i && !inserted) {
             print "PostUp = " up
             print "PostDown = " down
@@ -946,8 +995,8 @@ upsert_iface_key() {
   tmp_conf=$(mktemp "${DIR}/.${IFACE}.conf.XXXXXX")
   KEY="$key" VAL="$val" awk '
     BEGIN { k = ENVIRON["KEY"]; v = ENVIRON["VAL"]; in_i = 0; replaced = 0 }
-    /^\[Interface\][ \t]*(#.*)?$/ { in_i = 1; print; next }
-    /^\[/ {
+    /^[ \t]*\[Interface\][ \t]*(#.*)?$/ { in_i = 1; print; next }
+    /^[ \t]*(\[|### begin |#\[disabled\] ### begin |# \[DISABLED\] )/ {
       if (in_i && !replaced) { print k " = " v; replaced = 1 }
       in_i = 0; print; next
     }
@@ -1085,6 +1134,8 @@ check_outdated_clients() {
   fi
 }
 
+EFFECTIVE_SUBNET="$SUBNET"
+
 sync_existing_server_conf() {
   local egress_dev cur_port cur_mtu cur_addr cur_sub tmp_conf
   cur_port="$(read_iface_key "$CONF" "ListenPort")"
@@ -1098,9 +1149,14 @@ sync_existing_server_conf() {
     cur_sub=""
   fi
   cur_sub="${cur_sub:-$SUBNET}"
+  EFFECTIVE_SUBNET="$cur_sub"
 
   if [[ "$HAS_ENV_SUBNET" == "1" && -n "${PIAWG_SUBNET:-}" && "$SUBNET" != "$cur_sub" ]]; then
-    log "WARNING: PIAWG_SUBNET (${SUBNET}.0/24) differs from existing ${CONF} (${cur_sub}.0/24); keeping ${cur_sub}.0/24 so existing peers stay reachable."
+    if [[ "$SUBNET" == "10.8.1" ]]; then
+      log "INFO: PIAWG_SUBNET (${SUBNET}.0/24, default) differs from existing ${CONF} (${cur_sub}.0/24); keeping ${cur_sub}.0/24 so existing peers stay reachable."
+    else
+      log "WARNING: PIAWG_SUBNET (${SUBNET}.0/24) differs from existing ${CONF} (${cur_sub}.0/24); keeping ${cur_sub}.0/24 so existing peers stay reachable."
+    fi
   fi
 
   if [[ "$HAS_ENV_PORT" == "1" && -n "${PIAWG_PORT:-}" && "$PORT" != "$cur_port" ]]; then
@@ -1127,83 +1183,154 @@ sync_existing_server_conf() {
   sync_ipv6_block_conf "$CONF" "$cur_sub"
 
   egress_dev="$(detect_egress_dev)"
-  if [[ "$HAS_ENV_LAN_BYPASS" == "1" ]]; then
-    POST_UP_RULE=""
-    POST_DOWN_RULE=""
-    build_nat_rules "$cur_sub" "$egress_dev" "$LAN_BYPASS"
-    local cur_postup
-    cur_postup=$(awk '/^[ \t]*\[Interface\][ \t]*(#.*)?$/{i=1;next}/^[ \t]*\[/{i=0} i && /^[ \t]*PostUp[ \t]*=.*MASQUERADE/{sub(/^[ \t]*PostUp[ \t]*=[ \t]*/,""); gsub(/[ \t\r]+$/,""); print; exit}' "$CONF")
-    if [[ -n "$cur_postup" && "$cur_postup" != "$POST_UP_RULE" ]]; then
-      tmp_conf=$(mktemp "${DIR}/.${IFACE}.conf.XXXXXX")
-      NEW_UP="$POST_UP_RULE" NEW_DOWN="$POST_DOWN_RULE" awk '
-        BEGIN { up = ENVIRON["NEW_UP"]; down = ENVIRON["NEW_DOWN"] }
-        /^[ \t]*\[Interface\][ \t]*(#.*)?$/ { in_i=1; print; next }
-        /^[ \t]*\[/ { in_i=0; print; next }
-        in_i && /^[ \t]*PostUp[ \t]*=.*MASQUERADE/ { print "PostUp = " up; next }
-        in_i && /^[ \t]*PostDown[ \t]*=.*MASQUERADE/ { print "PostDown = " down; next }
-        { print }
-      ' "$CONF" > "$tmp_conf"
-      chmod 600 "$tmp_conf" 2>/dev/null || true
-      mv -f "$tmp_conf" "$CONF"
-      log "Updated NAT / egress (${egress_dev}) rules in ${CONF}"
-    fi
-  else
-    local cur_egress
-    cur_egress=$(awk '
-      /^[ \t]*\[Interface\][ \t]*(#.*)?$/ { in_i=1; next }
-      /^[ \t]*\[/ { in_i=0; next }
-      in_i && /^[ \t]*PostUp[ \t]*=.*MASQUERADE/ {
-        n = split($0, cmds, ";")
-        for (c = 1; c <= n; c++) {
-          if (cmds[c] ~ /MASQUERADE/) {
-            m = split(cmds[c], tok, /[ \t]+/)
-            for (j = 1; j < m; j++) {
-              if (tok[j] == "-o") { print tok[j+1]; exit }
-            }
-          }
-        }
-      }
-    ' "$CONF")
-    if [[ -n "$cur_egress" && "$cur_egress" != "$egress_dev" ]]; then
-      tmp_conf=$(mktemp "${DIR}/.${IFACE}.conf.XXXXXX")
-      OLD_DEV="$cur_egress" NEW_DEV="$egress_dev" awk '
-        BEGIN { old_d = ENVIRON["OLD_DEV"]; new_d = ENVIRON["NEW_DEV"] }
-        /^[ \t]*\[Interface\][ \t]*(#.*)?$/ { in_i=1; print; next }
-        /^[ \t]*\[/ { in_i=0; print; next }
-        in_i && /^[ \t]*Post(Up|Down)[ \t]*=.*MASQUERADE/ {
+  local cur_v4_addr="${cur_addr%%,*}"
+  cur_v4_addr="${cur_v4_addr//[[:space:]]/}"
+  local cur_vpn_cidr
+  cur_vpn_cidr="$(canonical_ipv4_cidr "$cur_v4_addr" 2>/dev/null || canonical_ipv4_cidr "$cur_sub")"
+
+  local eff_lan_bypass="$LAN_BYPASS"
+  if [[ "$HAS_ENV_LAN_BYPASS" != "1" ]]; then
+    if [[ -f "$SETUP_VARS" ]] && grep -q '^PIAWG_LAN_BYPASS=' "$SETUP_VARS" 2>/dev/null; then
+      eff_lan_bypass="$(read_setup_var "$SETUP_VARS" "PIAWG_LAN_BYPASS")"
+    else
+      eff_lan_bypass=$(awk '
+        /^[ \t]*\[Interface\][ \t]*(#.*)?$/ { in_i=1; next }
+        /^[ \t]*(\[|### begin |#\[disabled\] ### begin |# \[DISABLED\] )/ { in_i=0; next }
+        in_i && /^[ \t]*PostUp[ \t]*=.*-j[ \t]+RETURN/ {
           n = split($0, cmds, ";")
           out = ""
           for (c = 1; c <= n; c++) {
-            seg = cmds[c]
-            if (seg ~ /MASQUERADE/) {
-              lead = ""
-              if (match(seg, /^[ \t]+/)) lead = substr(seg, 1, RLENGTH)
-              m = split(seg, tok, /[ \t]+/)
-              rebuilt = ""
-              k = 1
-              for (j = 1; j <= m; j++) {
-                if (tok[j] == "") continue
-                if (j < m && tok[j] == "-o" && tok[j+1] == old_d) tok[j+1] = new_d
-                rebuilt = (k == 1 ? tok[j] : rebuilt " " tok[j])
-                k++
+            if (cmds[c] ~ /-j[ \t]+RETURN/) {
+              m = split(cmds[c], tok, /[ \t]+/)
+              for (j = 1; j < m; j++) {
+                if (tok[j] == "-d") {
+                  out = (out == "" ? tok[j+1] : out "," tok[j+1])
+                  break
+                }
               }
-              seg = lead rebuilt
             }
-            out = (c == 1 ? seg : out ";" seg)
           }
-          print out
-          next
+          if (out != "") { print out; exit }
         }
-        { print }
-      ' "$CONF" > "$tmp_conf"
-      chmod 600 "$tmp_conf" 2>/dev/null || true
-      mv -f "$tmp_conf" "$CONF"
-      log "Updated NAT egress interface in ${CONF}: ${cur_egress} -> ${egress_dev}"
+      ' "$CONF")
     fi
+  fi
+
+  POST_UP_RULE=""
+  POST_DOWN_RULE=""
+  build_nat_rules "$cur_vpn_cidr" "$egress_dev" "$eff_lan_bypass"
+
+  local cur_nat_postup cur_nat_postdown
+  cur_nat_postup=$(awk '/^[ \t]*\[Interface\][ \t]*(#.*)?$/{i=1;next}/^[ \t]*(\[|### begin |#\[disabled\] ### begin |# \[DISABLED\] )/{i=0} i && /^[ \t]*PostUp[ \t]*=.*MASQUERADE/{sub(/^[ \t]*PostUp[ \t]*=[ \t]*/,""); gsub(/[ \t\r]+$/,""); print; exit}' "$CONF")
+  cur_nat_postdown=$(awk '/^[ \t]*\[Interface\][ \t]*(#.*)?$/{i=1;next}/^[ \t]*(\[|### begin |#\[disabled\] ### begin |# \[DISABLED\] )/{i=0} i && /^[ \t]*PostDown[ \t]*=.*MASQUERADE/{sub(/^[ \t]*PostDown[ \t]*=[ \t]*/,""); gsub(/[ \t\r]+$/,""); print; exit}' "$CONF")
+
+  if [[ -z "$cur_nat_postup" ]]; then
+    tmp_conf=$(mktemp "${DIR}/.${IFACE}.conf.XXXXXX")
+    NEW_UP="$POST_UP_RULE" NEW_DOWN="$POST_DOWN_RULE" awk '
+      BEGIN { up = ENVIRON["NEW_UP"]; down = ENVIRON["NEW_DOWN"]; in_i = 0; inserted = 0 }
+      /^[ \t]*\[Interface\][ \t]*(#.*)?$/ { in_i = 1; print; next }
+      /^[ \t]*(\[|### begin |#\[disabled\] ### begin |# \[DISABLED\] )/ {
+        if (in_i && !inserted) {
+          print "PostUp = " up
+          print "PostDown = " down
+          inserted = 1
+        }
+        in_i = 0; print; next
+      }
+      in_i && /^[ \t]*PostDown[ \t]*=.*MASQUERADE/ { next }
+      { print }
+      END {
+        if (in_i && !inserted) {
+          print "PostUp = " up
+          print "PostDown = " down
+        }
+      }
+    ' "$CONF" > "$tmp_conf"
+    chmod 600 "$tmp_conf" 2>/dev/null || true
+    mv -f "$tmp_conf" "$CONF"
+    log "Inserted missing NAT / egress (${egress_dev}) rules into ${CONF}"
+  elif [[ "$cur_nat_postup" != "$POST_UP_RULE" || "$cur_nat_postdown" != "$POST_DOWN_RULE" ]]; then
+    tmp_conf=$(mktemp "${DIR}/.${IFACE}.conf.XXXXXX")
+    NEW_UP="$POST_UP_RULE" NEW_DOWN="$POST_DOWN_RULE" awk '
+      BEGIN { up = ENVIRON["NEW_UP"]; down = ENVIRON["NEW_DOWN"]; in_i = 0; replaced = 0 }
+      /^[ \t]*\[Interface\][ \t]*(#.*)?$/ { in_i=1; print; next }
+      /^[ \t]*(\[|### begin |#\[disabled\] ### begin |# \[DISABLED\] )/ { in_i=0; print; next }
+      in_i && /^[ \t]*PostUp[ \t]*=.*MASQUERADE/ {
+        if (!replaced) {
+          print "PostUp = " up
+          print "PostDown = " down
+          replaced = 1
+        }
+        next
+      }
+      in_i && /^[ \t]*PostDown[ \t]*=.*MASQUERADE/ { next }
+      { print }
+    ' "$CONF" > "$tmp_conf"
+    chmod 600 "$tmp_conf" 2>/dev/null || true
+    mv -f "$tmp_conf" "$CONF"
+    log "Updated NAT / egress (${egress_dev}) rules in ${CONF}"
+  fi
+
+  # Independently verify scoped bidirectional TCPMSS clamp rules; upgrade legacy/orphan lines cleanly
+  local cur_mss_postup cur_mss_postdown
+  cur_mss_postup=$(awk '/^[ \t]*\[Interface\][ \t]*(#.*)?$/{i=1;next}/^[ \t]*(\[|### begin |#\[disabled\] ### begin |# \[DISABLED\] )/{i=0} i && /^[ \t]*PostUp[ \t]*=.*--clamp-mss-to-pmtu/{sub(/^[ \t]*PostUp[ \t]*=[ \t]*/,""); gsub(/[ \t\r]+$/,""); print; exit}' "$CONF")
+  cur_mss_postdown=$(awk '/^[ \t]*\[Interface\][ \t]*(#.*)?$/{i=1;next}/^[ \t]*(\[|### begin |#\[disabled\] ### begin |# \[DISABLED\] )/{i=0} i && /^[ \t]*PostDown[ \t]*=.*--clamp-mss-to-pmtu/{sub(/^[ \t]*PostDown[ \t]*=[ \t]*/,""); gsub(/[ \t\r]+$/,""); print; exit}' "$CONF")
+
+  if [[ -z "$cur_mss_postup" ]]; then
+    tmp_conf=$(mktemp "${DIR}/.${IFACE}.conf.XXXXXX")
+    NEW_UP="$TCPMSS_POST_UP_RULE" NEW_DOWN="$TCPMSS_POST_DOWN_RULE" awk '
+      BEGIN {
+        up = ENVIRON["NEW_UP"]
+        down = ENVIRON["NEW_DOWN"]
+        in_i = 0; inserted = 0
+      }
+      /^[ \t]*\[Interface\][ \t]*(#.*)?$/ { in_i = 1; print; next }
+      /^[ \t]*(\[|### begin |#\[disabled\] ### begin |# \[DISABLED\] )/ {
+        if (in_i && !inserted) {
+          print "PostUp = " up
+          print "PostDown = " down
+          inserted = 1
+        }
+        in_i = 0; print; next
+      }
+      in_i && /^[ \t]*PostDown[ \t]*=.*--clamp-mss-to-pmtu/ { next }
+      { print }
+      END {
+        if (in_i && !inserted) {
+          print "PostUp = " up
+          print "PostDown = " down
+        }
+      }
+    ' "$CONF" > "$tmp_conf"
+    chmod 600 "$tmp_conf" 2>/dev/null || true
+    mv -f "$tmp_conf" "$CONF"
+    log "Inserted missing TCPMSS clamp rules into ${CONF}"
+  elif [[ "$cur_mss_postup" != "$TCPMSS_POST_UP_RULE" || "$cur_mss_postdown" != "$TCPMSS_POST_DOWN_RULE" ]]; then
+    tmp_conf=$(mktemp "${DIR}/.${IFACE}.conf.XXXXXX")
+    NEW_UP="$TCPMSS_POST_UP_RULE" NEW_DOWN="$TCPMSS_POST_DOWN_RULE" awk '
+      BEGIN { up = ENVIRON["NEW_UP"]; down = ENVIRON["NEW_DOWN"]; in_i = 0; replaced = 0 }
+      /^[ \t]*\[Interface\][ \t]*(#.*)?$/ { in_i=1; print; next }
+      /^[ \t]*(\[|### begin |#\[disabled\] ### begin |# \[DISABLED\] )/ { in_i=0; print; next }
+      in_i && /^[ \t]*PostUp[ \t]*=.*--clamp-mss-to-pmtu/ {
+        if (!replaced) {
+          print "PostUp = " up
+          print "PostDown = " down
+          replaced = 1
+        }
+        next
+      }
+      in_i && /^[ \t]*PostDown[ \t]*=.*--clamp-mss-to-pmtu/ { next }
+      { print }
+    ' "$CONF" > "$tmp_conf"
+    chmod 600 "$tmp_conf" 2>/dev/null || true
+    mv -f "$tmp_conf" "$CONF"
+    log "Updated TCPMSS clamp rules in ${CONF}"
   fi
 }
 
 sync_existing_setup_vars() {
+  local eff_sub="${1:-$EFFECTIVE_SUBNET}"
+  upsert_setup_var "$SETUP_VARS" "PIAWG_SUBNET" "$eff_sub"
   if [[ "$HAS_ENV_HOST" == "1" && -n "$HOST" ]]; then upsert_setup_var "$SETUP_VARS" "PIAWG_HOST" "$HOST"; fi
   if [[ "$HAS_ENV_PORT" == "1" && -n "${PIAWG_PORT:-}" ]]; then upsert_setup_var "$SETUP_VARS" "PIAWG_PORT" "$PORT"; fi
   if [[ "$HAS_ENV_ENDPOINT_PORT" == "1" ]]; then upsert_setup_var "$SETUP_VARS" "PIAWG_ENDPOINT_PORT" "$ENDPOINT_PORT"; fi
@@ -1375,8 +1502,8 @@ ${obfs_block}
 
 PostUp = ${POST_UP_RULE}
 PostDown = ${POST_DOWN_RULE}
-PostUp = iptables -I FORWARD 1 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
-PostDown = iptables -D FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+PostUp = ${TCPMSS_POST_UP_RULE}
+PostDown = ${TCPMSS_POST_DOWN_RULE}
 EOF
       if (( IPV6_BLOCK_ACTIVE == 1 )); then
         cat << EOF >> "$CONF"
@@ -1406,7 +1533,7 @@ PIAWG_PORT="$(escape_dq "$PORT")"
 PIAWG_ENDPOINT_PORT="$(escape_dq "$ENDPOINT_PORT")"
 PIAWG_DNS1="$(escape_dq "$DNS1")"
 PIAWG_DNS2="$(escape_dq "$DNS2")"
-PIAWG_SUBNET="$(escape_dq "$SUBNET")"
+PIAWG_SUBNET="$(escape_dq "$EFFECTIVE_SUBNET")"
 PIAWG_MTU="$(escape_dq "$MTU")"
 PIAWG_ALLOWED_IPS="$(escape_dq "$ALLOWED_IPS")"
 PIAWG_KEEPALIVE="$(escape_dq "$KEEPALIVE")"
@@ -1425,7 +1552,7 @@ EOF
       log "WARNING: PIAWG_HOST is empty! Set PIAWG_HOST in container environment or edit ${SETUP_VARS} before running 'piawg -a'."
     fi
   else
-    sync_existing_setup_vars
+    sync_existing_setup_vars "$EFFECTIVE_SUBNET"
   fi
 
   if (( had_existing == 1 )) && [[ -n "$old_endpoint" ]]; then

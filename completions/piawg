@@ -136,14 +136,31 @@ _piawg() {
       return 0
       ;;
     -sync)
-      mapfile -t COMPREPLY < <(compgen -W "-dry-run -h" -- "$cur")
+      local has_ipv6=0 i
+      for (( i = 2; i < COMP_CWORD; i++ )); do
+        if [[ "${COMP_WORDS[i]}" == "-ipv6" ]]; then
+          has_ipv6=1
+          break
+        fi
+      done
+      if (( has_ipv6 == 1 )); then
+        if [[ "$cur" == -* ]]; then
+          mapfile -t COMPREPLY < <(compgen -W "-all -y -dry-run -h" -- "$cur")
+        else
+          local clients
+          clients=$(_piawg_list_clients)
+          mapfile -t COMPREPLY < <(compgen -W "$clients" -- "$cur")
+        fi
+      else
+        mapfile -t COMPREPLY < <(compgen -W "-ipv6 -dry-run -h" -- "$cur")
+      fi
       return 0
       ;;
     -obfs)
       if [[ "$cur" == -* ]]; then
         mapfile -t COMPREPLY < <(compgen -W "-y -h" -- "$cur")
       else
-        mapfile -t COMPREPLY < <(compgen -W "2.0 3.1 utr 1.5 rotate" -- "$cur")
+        mapfile -t COMPREPLY < <(compgen -W "2.0 3.1 utr 1.5 wg rotate" -- "$cur")
       fi
       return 0
       ;;

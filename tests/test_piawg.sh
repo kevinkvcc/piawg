@@ -538,7 +538,7 @@ echo "$rs_out" | grep -q "Restore complete (live reload applied)" || fail "piawg
 [[ "$(stat -c '%a' "$RS_DIR/keys")" == "700" ]] || fail "restored keys dir permissions not 700"
 
 # Mismatched Network Type with explicit -force succeeds and updates PIAWG_NET_MODE to current mode
-force_out=$(TEST_NET_MODE="bridge" run_rs_piawg -rs 1 -y -force)
+force_out=$(TEST_NET_MODE="bridge" run_rs_piawg -rs "$(basename "$bk_file")" -y -force)
 echo "$force_out" | grep -q "Restored backup:" || fail "piawg -rs -force did not restore across mismatched Network Type"
 grep -q '^PIAWG_NET_MODE="bridge"' "$RS_DIR/setupVars.conf" || fail "-force restore did not update PIAWG_NET_MODE to bridge"
 
@@ -1098,11 +1098,14 @@ EOF
 cat > "$OBFS_BIN/iptables" << 'EOF'
 #!/bin/bash
 if [[ "$*" == *"-t nat -S"* ]]; then
-  echo "-A POSTROUTING -o eth0 -j MASQUERADE"
+  echo "-A POSTROUTING -s 10.8.1.0/24 -o eth0 -j MASQUERADE"
   exit 0
 fi
 if [[ "$*" == *"-t filter -S"* || "$*" == *"-S"* ]]; then
-  echo "-A FORWARD -p tcp -m tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu"
+  echo "-A FORWARD -i awg0 -p tcp -m tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu"
+  echo "-A FORWARD -o awg0 -p tcp -m tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu"
+  echo "-A FORWARD -i awg0 -j ACCEPT"
+  echo "-A FORWARD -o awg0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT"
   exit 0
 fi
 exit 0
@@ -1467,11 +1470,20 @@ grep -q "^HeaderProtectionKey = MOCK_HPK_" "$P2_AFTER_OBFS_DIR/configs/after31.c
 # 22e. Real-TTY interactive piawg -obfs menu hides utr & 1.5, notes UTR 6.6.123+ on 2.0, warns on existing clients, and switches cleanly
 obfs_cancel_out=$(
   PIAWG_DIR="$P2_PTY20_DIR" PIAWG_SKIP_SYNC=1 REAL_AWG="$OBFS_BIN/awg" \
-  run_pty 10 "q" "$PIAWG_BIN" -obfs
+  run_pty 10 "" "$PIAWG_BIN" -obfs
 )
 echo "$obfs_cancel_out" | grep -q "1) 2.0" && echo "$obfs_cancel_out" | grep -q "2) 3.1" && echo "$obfs_cancel_out" | grep -q "3) rotate" || fail "interactive piawg -obfs menu missing expected 3 options"
 echo "$obfs_cancel_out" | grep -q "6.6.123+" || fail "interactive piawg -obfs menu missing 6.6.123+ UTR note"
+echo "$obfs_cancel_out" | grep -q "Enter to cancel" || fail "interactive piawg -obfs menu missing 'Enter to cancel' prompt"
+echo "$obfs_cancel_out" | grep -q "Operation cancelled" || fail "interactive piawg -obfs empty Enter did not cancel cleanly"
 ! echo "$obfs_cancel_out" | grep -qE "3\) utr|1\.5" || fail "interactive piawg -obfs menu leaked hidden utr or 1.5 option"
+obfs_q_rc=0
+obfs_q_out=$(
+  PIAWG_DIR="$P2_PTY20_DIR" PIAWG_SKIP_SYNC=1 REAL_AWG="$OBFS_BIN/awg" \
+  run_pty 10 "q" "$PIAWG_BIN" -obfs 2>&1
+) || obfs_q_rc=$?
+(( obfs_q_rc != 0 )) || fail "interactive piawg -obfs accepted 'q' as cancel instead of rejecting it"
+echo "$obfs_q_out" | grep -q "Invalid selection" || fail "interactive piawg -obfs 'q' did not report Invalid selection"
 
 obfs_31_out=$(
   PIAWG_TEST_DOCKER=1 PIAWG_DIR="$P2_PTY20_DIR" PIAWG_SKIP_SYNC=1 REAL_AWG="$OBFS_BIN/awg" \
@@ -1794,7 +1806,7 @@ fb_fwd_out=$(
     "$ENTRYPOINT_BIN" 2>&1
 )
 echo "$fb_fwd_out" | grep -q "WARNING: IPv6 leak protection is off — clients with IPv6 may leak their real IP\." || fail "forwarding=0 warning mismatch (got: $fb_fwd_out)"
-echo "$fb_fwd_out" | grep -q "HINT: Add '--sysctl net.ipv6.conf.all.forwarding=1' to fix this." || fail "forwarding=0 hint mismatch (got: $fb_fwd_out)"
+echo "$fb_fwd_out" | grep -q "HINT: For bridge/ipvlan containers add '--sysctl net.ipv6.conf.all.forwarding=1'; for network_mode: host set 'net.ipv6.conf.all.forwarding=1' on the host OS (e.g. /etc/sysctl.d/)." || fail "forwarding=0 hint mismatch (got: $fb_fwd_out)"
 echo "1" > "$V6_PROC/forwarding"
 
 echo "1" > "$V6_PROC/disable_ipv6"
@@ -1986,7 +1998,7 @@ for label, text in [("summary", sum_out), ("iphone", ip_out), ("laptop", lap_out
 assert "(Down + Up)" not in sum_out, "Summary should not show combined (Down + Up)"
 assert "or 'piawg -stat awg0'" in sum_out, "Summary tip missing 'piawg -stat awg0'"
 assert "(every 1 second)" in sum_out, "Summary tip missing '(every 1 second)'"
-assert "(every 1 second | Ctrl+C to exit)" in live_out, "Live header missing '(every 1 second | Ctrl+C to exit)'"
+assert "(every 1 second | Enter to exit)" in live_out, "Live header missing '(every 1 second | Enter to exit)'"
 assert "every 2 seconds" not in sum_out and "every 2 seconds" not in live_out, "Stale 'every 2 seconds' reference found"
 assert "iphone" in sum_out and "laptop" in sum_out and "TOTAL" in sum_out
 sum_lines = sum_out.splitlines()
@@ -2473,7 +2485,7 @@ elapsed = time.monotonic() - t0
 out = proc.stdout
 
 assert 0.7 <= elapsed <= 1.8, f"Expected ~1.0s between 2 live frames (default 1s interval), got {elapsed:.3f}s"
-assert "(every 1 second | Ctrl+C to exit)" in out, f"Live header missing 1-second label:\n{out}"
+assert "(every 1 second | Enter to exit)" in out, f"Live header missing 1-second label:\n{out}"
 iphone_rows = [l for l in out.splitlines() if l.startswith("iphone")]
 assert len(iphone_rows) == 2, f"Expected 2 frames for iphone, got {len(iphone_rows)}"
 # Second frame should show ~8.0 Mbps Down and ~2.0 Mbps Up (not halved by a hardcoded 2s divisor)
@@ -3158,6 +3170,2257 @@ rm -f "$SYM_RL_LOCK" "$SYM_RL_TARGET"
 
 [[ ! -d "$ROOT_DIR/bin/__pycache__" ]] || fail "L4/Batch2: bin/__pycache__ was created during test suite execution"
 pass "Batch 2 audit fixes (H2, M2, M3, M5, M6)"
+
+# ------------------------------------------------------------------------------
+# 34. v1.8.0: Native WireGuard (wg) profile, transitions, verify_awg_reload & PTY menu
+# ------------------------------------------------------------------------------
+WG_DIR="$TMP_ROOT/wg_profile_test"
+WG_BIN="$TMP_ROOT/wg_mock_bin"
+mkdir -p "$WG_DIR/keys" "$WG_DIR/configs" "$WG_DIR/backups" "$WG_BIN"
+
+cat << 'EOF' > "$WG_BIN/awg"
+#!/bin/bash
+case "$1" in
+  genkey) echo "cPRIVATEKEYWG000000000000000000000000000000=" ;;
+  pubkey) echo "cPUBLICKEYWG0000000000000000000000000000000=" ;;
+  genpsk) echo "cPSKKEYWG0000000000000000000000000000000000=" ;;
+  show)
+    if [[ -n "${MOCK_AWG_SHOW_FILE:-}" && -f "$MOCK_AWG_SHOW_FILE" ]]; then
+      cat "$MOCK_AWG_SHOW_FILE"
+    else
+      printf 'interface: awg0\n  listening port: 51820\n  header protection key: (none)\n  random trailers: off\n  disable cookies: off\n  content padding addition: 0\n'
+    fi
+    ;;
+  syncconf|strip) exit 0 ;;
+esac
+EOF
+cat << 'EOF' > "$WG_BIN/awg-quick"
+#!/bin/bash
+exit 0
+EOF
+cat << 'EOF' > "$WG_BIN/ip"
+#!/bin/bash
+if [[ "$1" == "link" && "$2" == "show" ]]; then
+  echo "9: awg0: <POINTOPOINT,NOARP,UP,LOWER_UP> mtu 1280"
+  exit 0
+fi
+if [[ "$1" == "route" && "$2" == "show" ]]; then
+  echo "default via 172.17.0.1 dev eth0"
+  exit 0
+fi
+exit 0
+EOF
+cat << 'EOF' > "$WG_BIN/iptables"
+#!/bin/bash
+if [[ "$1" == "-t" && "$2" == "nat" && "$3" == "-S" ]]; then
+  echo "-A POSTROUTING -s 10.8.1.0/24 -o eth0 -j MASQUERADE"
+  exit 0
+fi
+if [[ "$1" == "-t" && "$2" == "filter" && "$3" == "-S" ]]; then
+  echo "-A FORWARD -i awg0 -p tcp -m tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu"
+  echo "-A FORWARD -o awg0 -p tcp -m tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu"
+  echo "-A FORWARD -i awg0 -j ACCEPT"
+  echo "-A FORWARD -o awg0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT"
+  exit 0
+fi
+exit 0
+EOF
+cat << 'EOF' > "$WG_BIN/ss"
+#!/bin/bash
+echo "UNCONN 0 0 0.0.0.0:51820 0.0.0.0:*"
+EOF
+cat << 'EOF' > "$WG_BIN/qrencode"
+#!/bin/bash
+cat >/dev/null
+echo "[MOCK-QR]"
+EOF
+chmod +x "$WG_BIN"/*
+
+cat << EOF > "$WG_DIR/setupVars.conf"
+PIAWG_IFACE="awg0"
+PIAWG_DIR="$WG_DIR"
+PIAWG_HOST="wg.example.com"
+PIAWG_PORT="51820"
+PIAWG_DNS1="1.1.1.1"
+PIAWG_SUBNET="10.8.1"
+PIAWG_MTU="1280"
+PIAWG_ALLOWED_IPS="0.0.0.0/0"
+PIAWG_KEEPALIVE="25"
+PIAWG_USE_PSK="1"
+PIAWG_IPV6_BLOCK="0"
+PIAWG_LAN_BYPASS=""
+PIAWG_BACKUP_DIR="$WG_DIR/backups"
+PIAWG_NET_MODE="host"
+EOF
+echo "sPRIVATEKEY0000000000000000000000000000000=" > "$WG_DIR/keys/server_priv"
+echo "sPUBLICKEY00000000000000000000000000000000=" > "$WG_DIR/keys/server_pub"
+cat << 'EOF' > "$WG_DIR/awg0.conf"
+[Interface]
+Address = 10.8.1.1/24
+ListenPort = 51820
+MTU = 1280
+PrivateKey = sPRIVATEKEY0000000000000000000000000000000=
+Jc = 4
+Jmin = 20
+Jmax = 60
+S1 = 16
+S2 = 16
+S3 = 16
+S4 = 16
+H1 = 1
+H2 = 2
+H3 = 3
+H4 = 4
+I1 = <b 0x0001000c2112a442><r 12><b 0x00260008><r 8>
+HeaderProtectionKey = hpkKEY0000000000000000000000000000000000000=
+RandomTrailers = on
+ContentPaddingAddition = 10-100
+DisableCookies = on
+
+PostUp = iptables -C FORWARD -o %i -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || iptables -I FORWARD -o %i -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT; iptables -C FORWARD -i %i -j ACCEPT 2>/dev/null || iptables -I FORWARD -i %i -j ACCEPT; iptables -t nat -C POSTROUTING -s 10.8.1.0/24 -o eth0 -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -s 10.8.1.0/24 -o eth0 -j MASQUERADE
+PostDown = while iptables -D FORWARD -o %i -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null; do :; done; while iptables -D FORWARD -i %i -j ACCEPT 2>/dev/null; do :; done; while iptables -t nat -D POSTROUTING -s 10.8.1.0/24 -o eth0 -j MASQUERADE 2>/dev/null; do :; done
+PostUp = iptables -C FORWARD -o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || iptables -I FORWARD 1 -o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu; iptables -C FORWARD -i %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || iptables -I FORWARD 1 -i %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+PostDown = while iptables -D FORWARD -i %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do :; done; while iptables -D FORWARD -o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do :; done
+EOF
+chmod 600 "$WG_DIR/awg0.conf" "$WG_DIR/setupVars.conf" "$WG_DIR/keys/"*
+touch "$WG_DIR/.obfs_initialized"
+
+run_wg_piawg() {
+  PATH="$WG_BIN:$PATH" PIAWG_DIR="$WG_DIR" REAL_AWG="$WG_BIN/awg" AWG_QUICK="$WG_BIN/awg-quick" \
+    PIAWG_NO_SUDO=1 PIAWG_SKIP_SYNC="${WG_SKIP_SYNC:-0}" PIAWG_TEST_NET_MODE="host" "$PIAWG_BIN" "$@"
+}
+
+# Add a client in 3.1 mode, then switch 3.1 -> wg
+WG_SKIP_SYNC=1 run_wg_piawg -a wgclient -y >/dev/null
+grep -q '^HeaderProtectionKey =' "$WG_DIR/configs/wgclient.conf" || fail "wg test: expected 3.1 params before switch"
+
+wg_sw_out=$(run_wg_piawg -obfs wg -y 2>&1) || fail "wg test: 3.1 -> wg switch failed: $wg_sw_out"
+echo "$wg_sw_out" | grep -q "Native WireGuard (No Obfuscation)" || fail "wg test: missing Native WireGuard label"
+! grep -qE '^(Jc|Jmin|Jmax|S[1-4]|H[1-4]|I[1-5]|HeaderProtectionKey|RandomTrailers|ContentPaddingAddition|DisableCookies|RekeyAfterTime|KeepaliveTimeout)[[:space:]]*=' "$WG_DIR/awg0.conf" || fail "wg test: awg0.conf still has AWG keys after switching to wg"
+! grep -qE '^(Jc|Jmin|Jmax|S[1-4]|H[1-4]|I[1-5]|HeaderProtectionKey|RandomTrailers|ContentPaddingAddition|DisableCookies|RekeyAfterTime|KeepaliveTimeout)[[:space:]]*=' "$WG_DIR/configs/wgclient.conf" || fail "wg test: client conf still has AWG keys after switching to wg"
+
+# New client added in wg mode, -l, -qr, and -d all emit zero AWG keys and show wg profile
+WG_SKIP_SYNC=1 run_wg_piawg -a wgclient2 -y >/dev/null
+! grep -qE '^(Jc|Jmin|Jmax|S[1-4]|H[1-4]|I[1-5]|HeaderProtectionKey)[[:space:]]*=' "$WG_DIR/configs/wgclient2.conf" || fail "wg test: newly added client in wg mode has AWG keys"
+wg_list_out=$(run_wg_piawg -l)
+echo "$wg_list_out" | grep -q "wgclient2" || fail "wg test: -l missing wgclient2"
+wg_qr_out=$(run_wg_piawg -qr wgclient2)
+echo "$wg_qr_out" | grep -q "MOCK-QR" || fail "wg test: -qr failed in wg mode"
+wg_dbg_out=$(run_wg_piawg -d 2>&1 || true)
+echo "$wg_dbg_out" | grep -q "Active Profile: Native WireGuard (No Obfuscation)" || fail "wg test: -d missing Native WireGuard profile label"
+echo "$wg_dbg_out" | grep -q "Native WireGuard mode active" || fail "wg test: -d missing wg [INFO] branch"
+echo "$wg_dbg_out" | grep -q "piawg -obfs 2.0" || fail "wg test: -d missing switch hint"
+
+# CLI rotate in wg mode must fail
+if wg_rot_err=$(run_wg_piawg -obfs rotate -y 2>&1); then
+  fail "wg test: CLI 'piawg -obfs rotate' unexpectedly succeeded in wg mode"
+fi
+echo "$wg_rot_err" | grep -qi "Cannot rotate.*wg" || fail "wg test: unexpected error for rotate in wg mode: $wg_rot_err"
+
+# Interactive PTY menu in wg mode: hides 3) rotate, rejects '3' as invalid [1-2], rejects 'rotate' with wg-mode error
+python3 - "$PIAWG_BIN" "$WG_DIR" "$WG_BIN" << 'PY' || fail "wg test: interactive PTY menu checks failed"
+import os, pty, select, subprocess, sys, time
+
+piawg, wg_dir, wg_bin = sys.argv[1:4]
+env = os.environ.copy()
+env["PATH"] = f"{wg_bin}:{env.get('PATH', '')}"
+env["PIAWG_DIR"] = wg_dir
+env["REAL_AWG"] = f"{wg_bin}/awg"
+env["AWG_QUICK"] = f"{wg_bin}/awg-quick"
+env["PIAWG_NO_SUDO"] = "1"
+env["PIAWG_SKIP_SYNC"] = "1"
+
+def run_pty(send_text):
+    m_fd, s_fd = pty.openpty()
+    proc = subprocess.Popen(
+        [piawg, "-obfs"],
+        stdin=s_fd, stdout=s_fd, stderr=s_fd,
+        env=env, close_fds=True, start_new_session=True,
+    )
+    os.close(s_fd)
+    buf = b""
+    sent = False
+    deadline = time.monotonic() + 8.0
+    try:
+        while time.monotonic() < deadline:
+            r, _, _ = select.select([m_fd], [], [], 0.1)
+            if r:
+                try:
+                    chunk = os.read(m_fd, 4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                buf += chunk
+                if not sent and b"Select option" in buf:
+                    os.write(m_fd, (send_text + "\n").encode())
+                    sent = True
+            if proc.poll() is not None:
+                while True:
+                    r2, _, _ = select.select([m_fd], [], [], 0.05)
+                    if not r2:
+                        break
+                    try:
+                        c2 = os.read(m_fd, 4096)
+                        if not c2:
+                            break
+                        buf += c2
+                    except OSError:
+                        break
+                break
+        try:
+            rc = proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=2)
+            raise AssertionError(f"PTY menu timed out waiting for exit (sent={sent}): {buf.decode('utf-8', errors='replace')}")
+        return rc, buf.decode("utf-8", errors="replace")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=2)
+        os.close(m_fd)
+
+rc3, out3 = run_pty("3")
+assert rc3 != 0, f"Expected exit!=0 for '3' in wg menu, got {rc3}"
+assert "3) rotate" not in out3, f"wg menu should hide '3) rotate': {out3}"
+assert "[1-2" in out3, f"wg menu should prompt [1-2]: {out3}"
+assert "Choose 1-2" in out3, f"Typing '3' in wg menu should fail as invalid 1-2 choice: {out3}"
+
+rc_rot, out_rot = run_pty("rotate")
+assert rc_rot != 0, f"Expected exit!=0 for 'rotate' in wg menu, got {rc_rot}"
+assert "Cannot rotate" in out_rot and "wg" in out_rot, f"Typing 'rotate' in wg menu should print wg-mode error: {out_rot}"
+PY
+
+# verify_awg_reload rejects stale jc / rekey after time in wg mode
+STALE_SHOW="$TMP_ROOT/wg_stale_show.txt"
+printf 'interface: awg0\n  listening port: 51820\n  jc: 4\n' > "$STALE_SHOW"
+stale_out=""
+if stale_out=$(MOCK_AWG_SHOW_FILE="$STALE_SHOW" run_wg_piawg -obfs wg -y 2>&1); then
+  fail "wg test: verify_awg_reload did not reject stale jc in wg mode"
+fi
+echo "$stale_out" | grep -q "stale AmneziaWG obfuscation parameter" || fail "wg test: missing expected stale AmneziaWG error for jc: $stale_out"
+printf 'interface: awg0\n  listening port: 51820\n  rekey after time: 100-120\n' > "$STALE_SHOW"
+stale_out=""
+if stale_out=$(MOCK_AWG_SHOW_FILE="$STALE_SHOW" run_wg_piawg -obfs wg -y 2>&1); then
+  fail "wg test: verify_awg_reload did not reject stale rekey after time in wg mode"
+fi
+echo "$stale_out" | grep -q "stale AmneziaWG obfuscation parameter" || fail "wg test: missing expected stale AmneziaWG error for rekey after time: $stale_out"
+rm -f "$STALE_SHOW"
+
+# Transition wg -> 2.0 -> wg cleanly
+run_wg_piawg -obfs 2.0 -y >/dev/null || fail "wg test: wg -> 2.0 transition failed"
+grep -q '^S4 =' "$WG_DIR/awg0.conf" || fail "wg test: awg0.conf missing S4 after wg -> 2.0"
+run_wg_piawg -obfs wg -y >/dev/null || fail "wg test: 2.0 -> wg transition failed"
+! grep -q '^S4 =' "$WG_DIR/awg0.conf" || fail "wg test: awg0.conf still has S4 after 2.0 -> wg"
+
+# Completions include wg
+grep -q '2.0 3.1 utr 1.5 wg rotate' "$ROOT_DIR/completions/piawg" || fail "wg test: completions/piawg missing wg"
+pass "v1.8.0 native WireGuard (wg) profile, transitions, reload verify, PTY menu & completions"
+
+# ------------------------------------------------------------------------------
+# 35. v1.8.0: Pre-restore _run_backup & failure propagation (non-blocking)
+# ------------------------------------------------------------------------------
+PRB_DIR="$TMP_ROOT/pre_restore_bk_test"
+mkdir -p "$PRB_DIR/keys" "$PRB_DIR/configs" "$PRB_DIR/backups"
+cp "$WG_DIR/setupVars.conf" "$PRB_DIR/setupVars.conf"
+sed -i "s|$WG_DIR|$PRB_DIR|g" "$PRB_DIR/setupVars.conf"
+cp "$WG_DIR/awg0.conf" "$PRB_DIR/awg0.conf"
+cp "$WG_DIR/keys/server_priv" "$PRB_DIR/keys/server_priv"
+cp "$WG_DIR/keys/server_pub" "$PRB_DIR/keys/server_pub"
+chmod 600 "$PRB_DIR/awg0.conf" "$PRB_DIR/setupVars.conf" "$PRB_DIR/keys/"*
+
+# Create initial backup
+PATH="$WG_BIN:$PATH" PIAWG_DIR="$PRB_DIR" REAL_AWG="$WG_BIN/awg" PIAWG_NO_SUDO=1 PIAWG_TEST_DOCKER=1 PIAWG_TEST_NET_MODE="host" PIAWG_SKIP_SYNC=1 \
+  "$PIAWG_BIN" -bk >/dev/null
+prb_init_bk=$(ls -1 "$PRB_DIR/backups"/*.tgz | head -n 1)
+prb_count_before=$(ls -1 "$PRB_DIR/backups"/*.tgz | wc -l)
+
+# Native restore should create a pre-restore backup (count increases by 1)
+sleep 1
+prb_out=$(PATH="$WG_BIN:$PATH" PIAWG_DIR="$PRB_DIR" REAL_AWG="$WG_BIN/awg" PIAWG_NO_SUDO=1 PIAWG_TEST_DOCKER=1 PIAWG_TEST_NET_MODE="host" PIAWG_SKIP_SYNC=1 \
+  "$PIAWG_BIN" -rs "$(basename "$prb_init_bk")" -y 2>&1)
+echo "$prb_out" | grep -q "Creating pre-restore backup" || fail "pre-restore backup message missing"
+prb_count_after=$(ls -1 "$PRB_DIR/backups"/*.tgz | wc -l)
+(( prb_count_after == prb_count_before + 1 )) || fail "pre-restore backup was not created (before=$prb_count_before, after=$prb_count_after)"
+
+# Failure policy: mock gzip to exit 1 so _run_backup fails under `if ! _run_backup`.
+# Default must abort without modifying live configs or leaving truncated .tgz files;
+# -force must override with a warning and complete restore.
+PRB_FAIL_BIN="$TMP_ROOT/prb_fail_bin"
+PRB_TMPDIR="$TMP_ROOT/prb_tmpdir"
+mkdir -p "$PRB_FAIL_BIN" "$PRB_TMPDIR"
+printf '#!/bin/bash\nexit 1\n' > "$PRB_FAIL_BIN/gzip"
+chmod +x "$PRB_FAIL_BIN/gzip"
+echo "# LIVE_SENTINEL_MARKER" >> "$PRB_DIR/awg0.conf"
+echo "dummy-db-for-tmp-cleanup" > "$PRB_DIR/traffic.db"
+chmod 600 "$PRB_DIR/traffic.db"
+prb_count_pre_fail=$(ls -1 "$PRB_DIR/backups"/*.tgz | wc -l)
+sleep 1
+if prb_abort_out=$(TMPDIR="$PRB_TMPDIR" PATH="$PRB_FAIL_BIN:$WG_BIN:$PATH" PIAWG_DIR="$PRB_DIR" REAL_AWG="$WG_BIN/awg" PIAWG_NO_SUDO=1 PIAWG_TEST_DOCKER=1 PIAWG_TEST_NET_MODE="host" PIAWG_SKIP_SYNC=1 \
+  "$PIAWG_BIN" -rs "$(basename "$prb_init_bk")" -y 2>&1); then
+  fail "cmd_restore did not abort by default when pre-restore backup failed: $prb_abort_out"
+fi
+echo "$prb_abort_out" | grep -q "Pre-restore backup failed; aborting restore" || fail "cmd_restore abort message missing: $prb_abort_out"
+echo "$prb_abort_out" | grep -q -- "-force" || fail "cmd_restore abort message should mention -force: $prb_abort_out"
+grep -q "# LIVE_SENTINEL_MARKER" "$PRB_DIR/awg0.conf" || fail "cmd_restore modified live config despite pre-restore backup abort"
+prb_count_post_abort=$(ls -1 "$PRB_DIR/backups"/*.tgz | wc -l)
+(( prb_count_post_abort == prb_count_pre_fail )) || fail "failed _run_backup left behind a truncated archive (before=$prb_count_pre_fail, after=$prb_count_post_abort)"
+[[ -z "$(find "$PRB_DIR/backups" -maxdepth 1 -name '*.tgz' -size 0)" ]] || fail "failed _run_backup left a 0-byte .tgz file"
+[[ -z "$(ls -A "$PRB_TMPDIR")" ]] || fail "failed _run_backup (abort) left temp files in TMPDIR: $(ls -la "$PRB_TMPDIR")"
+[[ -z "$(find "$PRB_DIR/backups" -maxdepth 1 -name '.piawg-bk.*')" ]] || fail "failed _run_backup (abort) left hidden .piawg-bk.* temp files"
+
+# -force overrides failed pre-restore backup with warning and completes restore
+prb_force_out=$(TMPDIR="$PRB_TMPDIR" PATH="$PRB_FAIL_BIN:$WG_BIN:$PATH" PIAWG_DIR="$PRB_DIR" REAL_AWG="$WG_BIN/awg" PIAWG_NO_SUDO=1 PIAWG_TEST_DOCKER=1 PIAWG_TEST_NET_MODE="host" PIAWG_SKIP_SYNC=1 \
+  "$PIAWG_BIN" -rs "$(basename "$prb_init_bk")" -y -force 2>&1) || fail "cmd_restore -force failed when pre-restore backup failed: $prb_force_out"
+echo "$prb_force_out" | grep -q "WARNING: Pre-restore backup failed; continuing with restore due to -force" || fail "cmd_restore -force did not warn: $prb_force_out"
+echo "$prb_force_out" | grep -q "Restored backup:" || fail "cmd_restore -force did not complete restore: $prb_force_out"
+! grep -q "# LIVE_SENTINEL_MARKER" "$PRB_DIR/awg0.conf" || fail "cmd_restore -force did not overwrite live config"
+prb_count_post_force=$(ls -1 "$PRB_DIR/backups"/*.tgz | wc -l)
+(( prb_count_post_force == prb_count_pre_fail )) || fail "failed _run_backup under -force left behind a truncated archive"
+[[ -z "$(ls -A "$PRB_TMPDIR")" ]] || fail "failed _run_backup (-force) left temp files in TMPDIR: $(ls -la "$PRB_TMPDIR")"
+[[ -z "$(find "$PRB_DIR/backups" -maxdepth 1 -name '.piawg-bk.*')" ]] || fail "failed _run_backup (-force) left hidden .piawg-bk.* temp files"
+pass "v1.8.0 pre-restore _run_backup, atomic cleanup, default abort & -force override"
+
+# ------------------------------------------------------------------------------
+# 36. v1.8.0: PiVPN WireGuard import, 2-pass sanitization, hooks, epochs & security
+# ------------------------------------------------------------------------------
+PIVPN_DIR="$TMP_ROOT/pivpn_import_test"
+mkdir -p "$PIVPN_DIR/keys" "$PIVPN_DIR/configs" "$PIVPN_DIR/backups"
+cat << EOF > "$PIVPN_DIR/setupVars.conf"
+PIAWG_IFACE="awg0"
+PIAWG_DIR="$PIVPN_DIR"
+PIAWG_HOST="old.example.com"
+PIAWG_PORT="443"
+PIAWG_DNS1="9.9.9.9"
+PIAWG_DNS2=""
+PIAWG_SUBNET="10.8.1"
+PIAWG_MTU="1280"
+PIAWG_ALLOWED_IPS="0.0.0.0/0"
+PIAWG_KEEPALIVE="25"
+PIAWG_USE_PSK="1"
+PIAWG_IPV6_BLOCK="0"
+PIAWG_LAN_BYPASS="192.168.1.0/24"
+PIAWG_BACKUP_DIR="$PIVPN_DIR/backups"
+PIAWG_NET_MODE="bridge"
+EOF
+cp "$WG_DIR/awg0.conf" "$PIVPN_DIR/awg0.conf"
+cp "$WG_DIR/keys/server_priv" "$PIVPN_DIR/keys/server_priv"
+cp "$WG_DIR/keys/server_pub" "$PIVPN_DIR/keys/server_pub"
+echo "dummy-old-db" > "$PIVPN_DIR/traffic.db"
+chmod 600 "$PIVPN_DIR/awg0.conf" "$PIVPN_DIR/setupVars.conf" "$PIVPN_DIR/traffic.db" "$PIVPN_DIR/keys/"*
+
+# Build rich PiVPN test archives (etc/-only, full with home/+root/, OpenVPN, empty stems, malicious)
+python3 - "$PIVPN_DIR/backups" << 'PY'
+import io, os, sys, tarfile
+
+bdir = sys.argv[1]
+
+def make_tgz(name, entries):
+    path = os.path.join(bdir, name)
+    with tarfile.open(path, "w:gz") as tf:
+        for item in entries:
+            arcname, content = item[0], item[1]
+            mtype = item[2] if len(item) > 2 else "file"
+            ti = tarfile.TarInfo(arcname)
+            if mtype == "dir":
+                ti.type = tarfile.DIRTYPE
+                ti.mode = 0o700
+                tf.addfile(ti)
+            elif mtype == "symlink":
+                ti.type = tarfile.SYMTYPE
+                ti.linkname = content
+                tf.addfile(ti)
+            else:
+                data = content.encode("utf-8") if isinstance(content, str) else content
+                ti.size = len(data)
+                ti.mode = 0o600
+                tf.addfile(ti, io.BytesIO(data))
+
+long_name_1 = "a" * 123
+long_name_2 = "a" * 122 + "b"
+long_name_125 = "b" * 125
+
+wg0_crlf = (
+    "[Interface]\r\n"
+    "PrivateKey = pivpnSRVPRIV0000000000000000000000000000000=\r\n"
+    "Address = 10.6.0.1/24\r\n"
+    "ListenPort = 51820\r\n"
+    "SaveConfig = true\r\n"
+    "PreUp = echo evil\r\n"
+    "PostUp = iptables -A FORWARD -i wg0 -j ACCEPT; echo custom\r\n"
+    "PostDown = iptables -D FORWARD -i wg0 -j ACCEPT\r\n"
+    "\r\n"
+    "### begin alice ###\r\n"
+    "  PostUp = echo pwned\r\n"
+    "[Peer]\r\n"
+    "PublicKey = pubAlice00000000000000000000000000000000000=\r\n"
+    "AllowedIPs = 10.6.0.2/32\r\n"
+    "### end alice ###\r\n"
+    "\r\n"
+    "### begin Alice ###\r\n"
+    "[Peer]\r\n"
+    "PublicKey = pubAliceCap00000000000000000000000000000000=\r\n"
+    "AllowedIPs = 10.6.0.3/32\r\n"
+    "### end Alice ###\r\n"
+    "\r\n"
+    "#[disabled] ### begin user@host.com ###\r\n"
+    "#[disabled] [Peer]\r\n"
+    "#[disabled] PublicKey = pubUser000000000000000000000000000000000000=\r\n"
+    "#[disabled] AllowedIPs = 10.6.0.4/32\r\n"
+    "#[disabled] ### end user@host.com ###\r\n"
+    "\r\n"
+    "### begin .dotclient ###\r\n"
+    "[Peer]\r\n"
+    "PublicKey = pubDot0000000000000000000000000000000000000=\r\n"
+    "AllowedIPs = 10.6.0.5/32\r\n"
+    "### end .dotclient ###\r\n"
+    "\r\n"
+    "### begin 123 ###\r\n"
+    "[Peer]\r\n"
+    "PublicKey = pubNum0000000000000000000000000000000000000=\r\n"
+    "AllowedIPs = 10.6.0.6/32\r\n"
+    "### end 123 ###\r\n"
+    "\r\n"
+    "### begin Server ###\r\n"
+    "[Peer]\r\n"
+    "PublicKey = pubSrvC000000000000000000000000000000000000=\r\n"
+    "AllowedIPs = 10.6.0.7/32\r\n"
+    "### end Server ###\r\n"
+    "\r\n"
+    f"### begin {long_name_1} ###\r\n"
+    "[Peer]\r\n"
+    "PublicKey = pubLong100000000000000000000000000000000000=\r\n"
+    "AllowedIPs = 10.6.0.8/32\r\n"
+    f"### end {long_name_1} ###\r\n"
+    "\r\n"
+    f"### begin {long_name_2} ###\r\n"
+    "[Peer]\r\n"
+    "PublicKey = pubLong200000000000000000000000000000000000=\r\n"
+    "AllowedIPs = 10.6.0.9/32\r\n"
+    f"### end {long_name_2} ###\r\n"
+    "\r\n"
+    f"### begin {long_name_125} ###\r\n"
+    "[Peer]\r\n"
+    "PublicKey = pubLong125000000000000000000000000000000000=\r\n"
+    "AllowedIPs = 10.6.0.10/32\r\n"
+    f"### end {long_name_125} ###\r\n"
+)
+
+alice_conf_crlf = (
+    "[Interface]\r\n"
+    "PrivateKey = privAlice0000000000000000000000000000000000=\r\n"
+    "Address = 10.6.0.2/24\r\n"
+    "DNS = 1.1.1.1, 8.8.8.8\r\n"
+    "\r\n"
+    "[Peer]\r\n"
+    "PublicKey = srvPub0000000000000000000000000000000000000=\r\n"
+    "Endpoint = [2001:db8::42]:51820\r\n"
+    "AllowedIPs = 0.0.0.0/0\r\n"
+)
+
+dot_conf_with_mtu = (
+    "[Interface]\r\n"
+    "PrivateKey = privDot000000000000000000000000000000000000=\r\n"
+    "Address = 10.6.0.5/32\r\n"
+    "MTU = 1420\r\n"
+    "DNS = 1.1.1.1\r\n"
+    "\r\n"
+    "[Peer]\r\n"
+    "PublicKey = srvPub0000000000000000000000000000000000000=\r\n"
+    "Endpoint = [2001:db8::42]:51820\r\n"
+    "AllowedIPs = 0.0.0.0/0\r\n"
+)
+
+clients_txt_crlf = (
+    "alice pubAlice00000000000000000000000000000000000= 1700000000\r\n"
+    ".dotclient pubDot0000000000000000000000000000000000000= 1700000100\r\n"
+    "user@host.com pubUser000000000000000000000000000000000000= notanepoch\r\n"
+    "missingclient pubMiss000000000000000000000000000000000000= 1700000200\r\n"
+)
+
+# 1. Full PiVPN archive (including home/pi/configs + root/configs duplicates)
+make_tgz("pivpn-full.tgz", [
+    ("etc/wireguard/wg0.conf", wg0_crlf),
+    ("etc/wireguard/keys/alice_priv", "privAlice\r\n"),
+    ("etc/wireguard/keys/alice_pub", "pubAlice\r\n"),
+    ("etc/wireguard/keys/user@host.com_priv", "privUser\r\n"),
+    ("etc/wireguard/keys/.dotclient_priv", "privDot\r\n"),
+    ("etc/wireguard/keys/123_priv", "privNum\r\n"),
+    ("etc/wireguard/keys/Server_priv", "privSrvC\r\n"),
+    (f"etc/wireguard/keys/{long_name_1}_priv", "privLong1\r\n"),
+    (f"etc/wireguard/keys/{long_name_2}_priv", "privLong2\r\n"),
+    ("etc/wireguard/configs/alice.conf", alice_conf_crlf),
+    ("etc/wireguard/configs/.dotclient.conf", dot_conf_with_mtu),
+    ("etc/wireguard/configs/user@host.com.conf", alice_conf_crlf),
+    ("etc/wireguard/configs/clients.txt", clients_txt_crlf),
+    ("home/pi/configs/alice.conf", "DUPLICATE_HOME_SHOULD_BE_SKIPPED"),
+    ("root/configs/alice.conf", "DUPLICATE_ROOT_SHOULD_BE_SKIPPED"),
+])
+
+# 2. etc/-only PiVPN archive (no home/ or root/) -> must NOT trigger strip_prefix on etc
+# Also includes invalid MTU = 99999 and a PostUp hook placed AFTER ### begin bob ### before [Peer]
+make_tgz("pivpn-etc-only.tgz", [
+    ("etc/wireguard/wg0.conf",
+     "[Interface]\n"
+     "PrivateKey = k000000000000000000000000000000000000000000=\n"
+     "Address = 10.6.0.1/24\n"
+     "ListenPort = 51820\n"
+     "MTU = 99999\n"
+     "\n"
+     "### begin bob ###\n"
+     "PostUp = echo pwned\n"
+     "[Peer]\n"
+     "PublicKey = pubBob0000000000000000000000000000000000000=\n"
+     "AllowedIPs = 10.6.0.2/32\n"
+     "### end bob ###\n"),
+    ("etc/wireguard/configs/bob.conf", alice_conf_crlf),
+])
+
+# 3. OpenVPN archive -> must abort
+make_tgz("pivpn-ovpn.tgz", [
+    ("etc/openvpn/server.conf", "port 1194\n"),
+    ("home/pi/ovpns/client.ovpn", "client\n"),
+])
+
+# 4. Empty stem archives -> must abort
+make_tgz("pivpn-empty-conf.tgz", [
+    ("etc/wireguard/wg0.conf", "[Interface]\nPrivateKey = k=\nAddress = 10.6.0.1/24\nListenPort = 51820\n"),
+    ("etc/wireguard/configs/.conf", "bad"),
+])
+make_tgz("pivpn-empty-key.tgz", [
+    ("etc/wireguard/wg0.conf", "[Interface]\nPrivateKey = k=\nAddress = 10.6.0.1/24\nListenPort = 51820\n"),
+    ("etc/wireguard/keys/_priv", "bad"),
+])
+
+# 5. Malicious PiVPN archive (unexpected etc/passwd) -> must abort
+make_tgz("pivpn-evil.tgz", [
+    ("etc/wireguard/wg0.conf", "[Interface]\nPrivateKey = k=\nAddress = 10.6.0.1/24\nListenPort = 51820\n"),
+    ("etc/passwd", "root:x:0:0::/root:/bin/bash\n"),
+])
+PY
+
+run_pivpn_rs() {
+  PATH="$WG_BIN:$PATH" PIAWG_DIR="$PIVPN_DIR" REAL_AWG="$WG_BIN/awg" PIAWG_NO_SUDO=1 PIAWG_TEST_DOCKER=1 PIAWG_SKIP_SYNC=1 "$@" "$PIAWG_BIN" -rs "${@:2}"
+}
+
+# Reject OpenVPN, empty stems, and malicious archives without touching live files
+for bad_arc in pivpn-ovpn.tgz pivpn-empty-conf.tgz pivpn-empty-key.tgz pivpn-evil.tgz; do
+  if PATH="$WG_BIN:$PATH" PIAWG_DIR="$PIVPN_DIR" REAL_AWG="$WG_BIN/awg" PIAWG_NO_SUDO=1 PIAWG_TEST_DOCKER=1 PIAWG_TEST_NET_MODE="bridge" PIAWG_SKIP_SYNC=1 \
+     "$PIAWG_BIN" -rs "$bad_arc" -y >/dev/null 2>&1; then
+    fail "PiVPN security: '$bad_arc' was unexpectedly accepted"
+  fi
+done
+[[ -f "$PIVPN_DIR/traffic.db" ]] || fail "PiVPN security: rejected archive modified live traffic.db"
+
+# Import etc/-only archive first to verify strip_prefix does NOT strip 'etc',
+# PostUp placed after ### begin bob ### before [Peer] is stripped & triggers notice,
+# and invalid MTU = 99999 is dropped (no duplicate MTU lines).
+etc_out=$(PATH="$WG_BIN:$PATH" PIAWG_DIR="$PIVPN_DIR" REAL_AWG="$WG_BIN/awg" PIAWG_NO_SUDO=1 PIAWG_TEST_DOCKER=1 PIAWG_TEST_NET_MODE="br0/macvlan" PIAWG_SKIP_SYNC=1 \
+  "$PIAWG_BIN" -rs pivpn-etc-only.tgz -y 2>&1) || fail "PiVPN etc/-only import failed: $etc_out"
+[[ -f "$PIVPN_DIR/configs/bob.conf" ]] || fail "PiVPN etc/-only import missing bob.conf"
+echo "$etc_out" | grep -q "Network Mode (br0/macvlan)" || fail "PiVPN etc/-only missing static br0/macvlan guidance"
+! grep -q 'echo pwned' "$PIVPN_DIR/awg0.conf" || fail "PiVPN hook stripper bypass: PostUp after peer marker was not stripped"
+echo "$etc_out" | grep -q "hook(s) from wg0.conf were stripped" || fail "PiVPN hook stripper: PostUp after peer marker did not trigger stripped-hooks notice"
+[[ "$(grep -ciE '^[[:space:]]*MTU[[:space:]]*=' "$PIVPN_DIR/awg0.conf")" == "1" ]] || fail "PiVPN invalid MTU was not dropped (duplicate MTU lines)"
+grep -q '^MTU = 1280$' "$PIVPN_DIR/awg0.conf" || fail "PiVPN invalid MTU was not replaced with default 1280"
+
+# Restore traffic.db & setupVars for full PiVPN import test
+echo "dummy-old-db" > "$PIVPN_DIR/traffic.db"
+sed -i 's/^PIAWG_SUBNET=.*/PIAWG_SUBNET="10.8.1"/' "$PIVPN_DIR/setupVars.conf"
+sed -i 's/^PIAWG_PORT=.*/PIAWG_PORT="443"/' "$PIVPN_DIR/setupVars.conf"
+
+# Full PiVPN import (without -force despite custom PreUp/PostUp hooks!)
+full_out=$(PATH="$WG_BIN:$PATH" PIAWG_DIR="$PIVPN_DIR" REAL_AWG="$WG_BIN/awg" PIAWG_NO_SUDO=1 PIAWG_TEST_DOCKER=1 PIAWG_TEST_NET_MODE="bridge" PIAWG_SKIP_SYNC=1 \
+  "$PIAWG_BIN" -rs pivpn-full.tgz -y 2>&1) || fail "PiVPN full import failed: $full_out"
+
+# Verify CRLF stripped, hooks stripped (including post-marker PostUp) + neutral notice, traffic.db removed
+! grep -q $'\r' "$PIVPN_DIR/awg0.conf" "$PIVPN_DIR/configs/alice_2.conf" "$PIVPN_DIR/configs/clients.txt" || fail "PiVPN import left CRLF line endings"
+! grep -qiE '^(PreUp|SaveConfig)[[:space:]]*=' "$PIVPN_DIR/awg0.conf" || fail "PiVPN import did not strip PreUp/SaveConfig"
+! grep -q 'echo custom' "$PIVPN_DIR/awg0.conf" || fail "PiVPN import did not strip custom PostUp hook"
+! grep -q 'echo pwned' "$PIVPN_DIR/awg0.conf" || fail "PiVPN import did not strip PostUp placed after peer marker"
+grep -q 'MASQUERADE' "$PIVPN_DIR/awg0.conf" || fail "PiVPN import missing clean NAT rule"
+grep -q 'iptables -t nat -I POSTROUTING -s 10.6.0.0/24 -d 192.168.1.0/24 -j RETURN' "$PIVPN_DIR/awg0.conf" || fail "PiVPN import missing preserved PIAWG_LAN_BYPASS PostUp -j RETURN rule"
+grep -q 'iptables -t nat -D POSTROUTING -s 10.6.0.0/24 -d 192.168.1.0/24 -j RETURN' "$PIVPN_DIR/awg0.conf" || fail "PiVPN import missing preserved PIAWG_LAN_BYPASS PostDown -j RETURN rule"
+grep -q -- '--clamp-mss-to-pmtu' "$PIVPN_DIR/awg0.conf" || fail "PiVPN import missing TCPMSS rule"
+echo "$full_out" | grep -q "PIAWG_LAN_BYPASS" || fail "PiVPN import missing neutral PIAWG_LAN_BYPASS notice"
+echo "$full_out" | grep -q "do NOT need to rescan QR codes" || fail "PiVPN import missing rename summary notice"
+[[ ! -f "$PIVPN_DIR/traffic.db" ]] || fail "PiVPN import did not remove old traffic.db"
+[[ -f "$PIVPN_DIR/.obfs_initialized" ]] || fail "PiVPN import did not create .obfs_initialized"
+[[ -f "$PIVPN_DIR/keys/server_priv" && -f "$PIVPN_DIR/keys/server_pub" ]] || fail "PiVPN import did not reconstruct server keys"
+
+# Verify 2-pass sanitization & 4-location consistency (ASCII sort locks 'Alice' first, 'alice' -> 'alice_2')
+grep -q '^### begin Alice ###' "$PIVPN_DIR/awg0.conf" || fail "PiVPN rename: Alice not locked verbatim"
+grep -q '^### begin alice_2 ###' "$PIVPN_DIR/awg0.conf" || fail "PiVPN rename: alice case collision not suffixed _2"
+grep -q '^#\[disabled\] ### begin user_host_com ###' "$PIVPN_DIR/awg0.conf" || fail "PiVPN rename: #[disabled] user@host.com not normalized"
+grep -q '^### begin c__dotclient ###' "$PIVPN_DIR/awg0.conf" || fail "PiVPN rename: .dotclient not normalized to c__dotclient"
+grep -q '^### begin c_123 ###' "$PIVPN_DIR/awg0.conf" || fail "PiVPN rename: 123 not normalized to c_123"
+grep -q '^### begin c_Server ###' "$PIVPN_DIR/awg0.conf" || fail "PiVPN rename: Server not normalized to c_Server"
+[[ -f "$PIVPN_DIR/keys/user_host_com_priv" && -f "$PIVPN_DIR/configs/user_host_com.conf" ]] || fail "PiVPN rename: keys/configs mismatch for user_host_com"
+[[ -f "$PIVPN_DIR/keys/c__dotclient_priv" && -f "$PIVPN_DIR/configs/c__dotclient.conf" ]] || fail "PiVPN rename: keys/configs mismatch for c__dotclient"
+grep -q '^c__dotclient ' "$PIVPN_DIR/configs/clients.txt" || fail "PiVPN rename: clients.txt not updated for c__dotclient"
+
+# Verify 123-char collision & 125-char names truncated to <= 120 chars with _2 collision suffix
+long1_norm=$(printf 'a%.0s' {1..120})
+long2_norm="$(printf 'a%.0s' {1..118})_2"
+long125_norm=$(printf 'b%.0s' {1..120})
+[[ -f "$PIVPN_DIR/keys/${long1_norm}_priv" && -f "$PIVPN_DIR/keys/${long2_norm}_priv" ]] || fail "PiVPN rename: 123-char collision cap (<=120) failed"
+grep -q "^### begin ${long125_norm} ###$" "$PIVPN_DIR/awg0.conf" || fail "PiVPN rename: 125-char name was not truncated to 120 chars"
+
+# Verify clients.txt epoch restore & MTU handling (missing gets 1280, existing 1420 preserved)
+[[ "$(stat -c '%Y' "$PIVPN_DIR/configs/alice_2.conf")" == "1700000000" ]] || fail "PiVPN epoch restore failed for alice_2.conf"
+[[ "$(stat -c '%Y' "$PIVPN_DIR/configs/c__dotclient.conf")" == "1700000100" ]] || fail "PiVPN epoch restore failed for c__dotclient.conf"
+grep -q '^MTU = 1280$' "$PIVPN_DIR/configs/alice_2.conf" || fail "PiVPN missing MTU was not injected as 1280"
+grep -q '^MTU = 1420$' "$PIVPN_DIR/configs/c__dotclient.conf" || fail "PiVPN existing MTU = 1420 was overwritten"
+
+# Verify setupVars.conf: PIAWG_LAN_BYPASS preserved, PIAWG_SUBNET/PORT/MTU updated, env_diffs with IPv6 [host]:port & bridge guidance
+grep -q '^PIAWG_LAN_BYPASS="192.168.1.0/24"$' "$PIVPN_DIR/setupVars.conf" || fail "PiVPN import overwrote PIAWG_LAN_BYPASS"
+grep -q '^PIAWG_SUBNET="10.6.0"$' "$PIVPN_DIR/setupVars.conf" || fail "PiVPN import did not update PIAWG_SUBNET to 10.6.0"
+grep -q '^PIAWG_PORT="51820"$' "$PIVPN_DIR/setupVars.conf" || fail "PiVPN import did not update PIAWG_PORT to 51820"
+echo "$full_out" | grep -q "PIAWG_SUBNET        : 10.8.1 -> 10.6.0" || fail "PiVPN env_diffs missing PIAWG_SUBNET"
+echo "$full_out" | grep -q "PIAWG_PORT          : 443 -> 51820" || fail "PiVPN env_diffs missing PIAWG_PORT"
+echo "$full_out" | grep -q "Inferred from imported PiVPN client configs (not written to setupVars.conf" || fail "PiVPN import missing separate inferred hints header"
+echo "$full_out" | grep -q "PIAWG_HOST          : 2001:db8::42 (current: old.example.com)" || fail "PiVPN inferred hints missing IPv6 [host]:port PIAWG_HOST"
+echo "$full_out" | grep -q "PIAWG_DNS1          : 1.1.1.1 (current: 9.9.9.9)" || fail "PiVPN inferred hints missing PIAWG_DNS1"
+echo "$full_out" | grep -q "PIAWG_DNS2          : 8.8.8.8 (current: (empty))" || fail "PiVPN inferred hints missing PIAWG_DNS2"
+echo "$full_out" | grep -q "Network Mode (bridge)" || fail "PiVPN import missing static bridge guidance"
+
+# Converter -> entrypoint.sh idempotency: run entrypoint.sh twice against converter-produced awg0.conf
+# and assert PostUp, PostDown, and -j RETURN rule counts remain identical across both runs
+pivpn_ep_run1=$(PATH="$WG_BIN:$PATH" PIAWG_ENTRYPOINT_INIT_ONLY=1 PIAWG_DIR="$PIVPN_DIR" REAL_AWG="$WG_BIN/awg" AWG_QUICK="$WG_BIN/awg-quick" \
+  PIAWG_HOST="old.example.com" PIAWG_SUBNET="10.8.1" PIAWG_PORT="51820" PIAWG_MTU="1280" PIAWG_IPV6_BLOCK="0" PIAWG_LAN_BYPASS="192.168.1.0/24" \
+  "$ENTRYPOINT_BIN" 2>&1) || fail "PiVPN converter -> entrypoint.sh run 1 failed: $pivpn_ep_run1"
+pivpn_pu_1=$(grep -cE '^PostUp[[:space:]]*=' "$PIVPN_DIR/awg0.conf")
+pivpn_pd_1=$(grep -cE '^PostDown[[:space:]]*=' "$PIVPN_DIR/awg0.conf")
+pivpn_ret_1=$(grep -c -- '-j RETURN' "$PIVPN_DIR/awg0.conf")
+(( pivpn_pu_1 == 2 && pivpn_pd_1 == 2 && pivpn_ret_1 == 2 )) || \
+  fail "PiVPN converter -> entrypoint.sh run 1 unexpected rule counts (PostUp=$pivpn_pu_1, PostDown=$pivpn_pd_1, RETURN=$pivpn_ret_1)"
+
+pivpn_ep_run2=$(PATH="$WG_BIN:$PATH" PIAWG_ENTRYPOINT_INIT_ONLY=1 PIAWG_DIR="$PIVPN_DIR" REAL_AWG="$WG_BIN/awg" AWG_QUICK="$WG_BIN/awg-quick" \
+  PIAWG_HOST="old.example.com" PIAWG_SUBNET="10.8.1" PIAWG_PORT="51820" PIAWG_MTU="1280" PIAWG_IPV6_BLOCK="0" PIAWG_LAN_BYPASS="192.168.1.0/24" \
+  "$ENTRYPOINT_BIN" 2>&1) || fail "PiVPN converter -> entrypoint.sh run 2 failed: $pivpn_ep_run2"
+pivpn_pu_2=$(grep -cE '^PostUp[[:space:]]*=' "$PIVPN_DIR/awg0.conf")
+pivpn_pd_2=$(grep -cE '^PostDown[[:space:]]*=' "$PIVPN_DIR/awg0.conf")
+pivpn_ret_2=$(grep -c -- '-j RETURN' "$PIVPN_DIR/awg0.conf")
+(( pivpn_pu_2 == pivpn_pu_1 && pivpn_pd_2 == pivpn_pd_1 && pivpn_ret_2 == pivpn_ret_1 )) || \
+  fail "PiVPN converter -> entrypoint.sh idempotency failed (PostUp $pivpn_pu_1->$pivpn_pu_2, PostDown $pivpn_pd_1->$pivpn_pd_2, RETURN $pivpn_ret_1->$pivpn_ret_2)"
+
+pass "v1.8.0 PiVPN WireGuard import, 2-pass sanitization, epochs, hooks, env_diffs, idempotency & security"
+
+# ------------------------------------------------------------------------------
+# 37. v1.8.0: entrypoint.sh subnet precedence, INFO/WARNING split, NAT/TCPMSS repair & peer-marker guards
+# ------------------------------------------------------------------------------
+EP18_DIR="$TMP_ROOT/ep18_test"
+mkdir -p "$EP18_DIR/keys" "$EP18_DIR/configs" "$EP18_DIR/backups"
+echo "ep18PRIV00000000000000000000000000000000000=" > "$EP18_DIR/keys/server_priv"
+echo "ep18PUB000000000000000000000000000000000000=" > "$EP18_DIR/keys/server_pub"
+# Craft awg0.conf with 10.6.0.1/24, missing MTU, missing NAT PostUp (with orphan NAT PostDown),
+# missing TCPMSS PostUp (with orphan TCPMSS PostDown), and peer markers immediately after [Interface]
+cat << 'EOF' > "$EP18_DIR/awg0.conf"
+[Interface]
+Address = 10.6.0.1/24
+ListenPort = 51820
+PrivateKey = ep18PRIV00000000000000000000000000000000000=
+PostDown = iptables -D FORWARD -i %i -j ACCEPT; iptables -t nat -D POSTROUTING -o old0 -j MASQUERADE
+PostDown = iptables -D FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+#[disabled] ### begin disabledpeer ###
+#[disabled] [Peer]
+#[disabled] PublicKey = pubDis0000000000000000000000000000000000000=
+#[disabled] AllowedIPs = 10.6.0.2/32
+#[disabled] ### end disabledpeer ###
+### begin activepeer ###
+[Peer]
+PublicKey = pubAct0000000000000000000000000000000000000=
+AllowedIPs = 10.6.0.3/32
+### end activepeer ###
+EOF
+chmod 600 "$EP18_DIR/awg0.conf" "$EP18_DIR/keys/"*
+
+# Case A: Fresh setupVars.conf creation when awg0.conf exists -> cur_sub (10.6.0) synced, default PIAWG_SUBNET=10.8.1 logs INFO (not WARNING),
+# missing NAT & orphan TCPMSS PostDown repaired BEFORE #[disabled] ### begin disabledpeer ###
+ep_info_out=$(PATH="$WG_BIN:$PATH" PIAWG_ENTRYPOINT_INIT_ONLY=1 PIAWG_DIR="$EP18_DIR" REAL_AWG="$WG_BIN/awg" AWG_QUICK="$WG_BIN/awg-quick" \
+  PIAWG_HOST="ep18.example.com" PIAWG_SUBNET="10.8.1" PIAWG_MTU="1300" PIAWG_IPV6_BLOCK="0" \
+  "$ENTRYPOINT_BIN" 2>&1) || fail "ep18 Case A failed: $ep_info_out"
+
+grep -q '^PIAWG_SUBNET="10.6.0"$' "$EP18_DIR/setupVars.conf" || fail "ep18: fresh setupVars.conf did not receive cur_sub=10.6.0"
+echo "$ep_info_out" | grep -q "INFO: PIAWG_SUBNET (10.8.1.0/24, default) differs from existing" || fail "ep18: expected INFO log for default subnet mismatch: $ep_info_out"
+! echo "$ep_info_out" | grep -q "WARNING: PIAWG_SUBNET" || fail "ep18: default 10.8.1 mismatch should log INFO, not WARNING"
+
+# Verify orphan PostDown lines were stripped (exactly 1 NAT PostUp/PostDown and 1 TCPMSS PostUp/PostDown)
+[[ "$(grep -c 'MASQUERADE' "$EP18_DIR/awg0.conf")" == "2" ]] || fail "ep18: orphan NAT PostDown not stripped cleanly"
+[[ "$(grep -c -- '--clamp-mss-to-pmtu' "$EP18_DIR/awg0.conf")" == "2" ]] || fail "ep18: orphan TCPMSS PostDown not stripped cleanly"
+
+# Verify escaped peer-marker insertion guard: MTU, NAT PostUp/PostDown, and TCPMSS PostUp/PostDown all appear BEFORE `#[disabled] ### begin disabledpeer ###`
+python3 - "$EP18_DIR/awg0.conf" << 'PY' || fail "ep18: peer-marker insertion guard failed"
+import sys
+lines = open(sys.argv[1]).read().splitlines()
+marker_idx = next(i for i, l in enumerate(lines) if l.startswith("#[disabled] ### begin disabledpeer ###"))
+mtu_idx = next(i for i, l in enumerate(lines) if l.startswith("MTU = 1300"))
+nat_idx = next(i for i, l in enumerate(lines) if "MASQUERADE" in l and l.startswith("PostUp"))
+mss_idx = next(i for i, l in enumerate(lines) if "--clamp-mss-to-pmtu" in l and l.startswith("PostUp"))
+assert mtu_idx < marker_idx, f"MTU inserted after peer marker ({mtu_idx} >= {marker_idx})"
+assert nat_idx < marker_idx, f"NAT PostUp inserted after peer marker ({nat_idx} >= {marker_idx})"
+assert mss_idx < marker_idx, f"TCPMSS PostUp inserted after peer marker ({mss_idx} >= {marker_idx})"
+PY
+
+# Case B: Non-default PIAWG_SUBNET=10.9.9 logs WARNING, existing setupVars.conf retains cur_sub=10.6.0,
+# and missing NAT repair respects PIAWG_LAN_BYPASS from setupVars.conf when env is unset!
+sed -i 's/^PIAWG_LAN_BYPASS=.*/PIAWG_LAN_BYPASS="192.168.50.0\/24"/' "$EP18_DIR/setupVars.conf"
+sed -i '/MASQUERADE/d' "$EP18_DIR/awg0.conf"
+ep_warn_out=$(PATH="$WG_BIN:$PATH" PIAWG_ENTRYPOINT_INIT_ONLY=1 PIAWG_DIR="$EP18_DIR" REAL_AWG="$WG_BIN/awg" AWG_QUICK="$WG_BIN/awg-quick" \
+  PIAWG_HOST="ep18.example.com" PIAWG_SUBNET="10.9.9" PIAWG_IPV6_BLOCK="0" \
+  "$ENTRYPOINT_BIN" 2>&1) || fail "ep18 Case B failed: $ep_warn_out"
+echo "$ep_warn_out" | grep -q "WARNING: PIAWG_SUBNET (10.9.9.0/24) differs from existing" || fail "ep18: expected WARNING for non-default subnet mismatch: $ep_warn_out"
+grep -q '^PIAWG_SUBNET="10.6.0"$' "$EP18_DIR/setupVars.conf" || fail "ep18: existing setupVars.conf did not preserve cur_sub=10.6.0"
+grep -q '192.168.50.0/24 -j RETURN' "$EP18_DIR/awg0.conf" || fail "ep18: missing NAT repair did not fall back to setupVars.conf PIAWG_LAN_BYPASS"
+
+# Case C: Idempotency — re-run entrypoint.sh a second time on the repaired config and verify identical PostUp/PostDown counts
+ep18_postup_before=$(grep -cE '^PostUp[[:space:]]*=' "$EP18_DIR/awg0.conf")
+ep18_postdown_before=$(grep -cE '^PostDown[[:space:]]*=' "$EP18_DIR/awg0.conf")
+ep_idem_out=$(PATH="$WG_BIN:$PATH" PIAWG_ENTRYPOINT_INIT_ONLY=1 PIAWG_DIR="$EP18_DIR" REAL_AWG="$WG_BIN/awg" AWG_QUICK="$WG_BIN/awg-quick" \
+  PIAWG_HOST="ep18.example.com" PIAWG_SUBNET="10.9.9" PIAWG_IPV6_BLOCK="0" \
+  "$ENTRYPOINT_BIN" 2>&1) || fail "ep18 Case C (idempotency) failed: $ep_idem_out"
+ep18_postup_after=$(grep -cE '^PostUp[[:space:]]*=' "$EP18_DIR/awg0.conf")
+ep18_postdown_after=$(grep -cE '^PostDown[[:space:]]*=' "$EP18_DIR/awg0.conf")
+(( ep18_postup_after == ep18_postup_before && ep18_postdown_after == ep18_postdown_before )) || \
+  fail "ep18 idempotency failed: PostUp $ep18_postup_before->$ep18_postup_after, PostDown $ep18_postdown_before->$ep18_postdown_after"
+[[ "$(grep -c 'MASQUERADE' "$EP18_DIR/awg0.conf")" == "2" ]] || fail "ep18 idempotency: MASQUERADE count drifted"
+[[ "$(grep -c -- '--clamp-mss-to-pmtu' "$EP18_DIR/awg0.conf")" == "2" ]] || fail "ep18 idempotency: TCPMSS count drifted"
+pass "v1.8.0 entrypoint.sh subnet precedence, INFO/WARNING split, NAT/TCPMSS repair & peer-marker guards"
+
+# ------------------------------------------------------------------------------
+# 38. v1.8.0: piawg -d inactive IPv6 leak prevention warning & dual-mode forwarding hint
+# ------------------------------------------------------------------------------
+DBG_V6_DIR="$TMP_ROOT/dbg_v6_warn"
+mkdir -p "$DBG_V6_DIR/keys" "$DBG_V6_DIR/configs"
+cat << 'EOF' > "$DBG_V6_DIR/awg0.conf"
+[Interface]
+Address = 10.8.1.1/24
+ListenPort = 443
+PrivateKey = dbgv6PRIV0000000000000000000000000000000000=
+EOF
+chmod 600 "$DBG_V6_DIR/awg0.conf"
+chmod 700 "$DBG_V6_DIR/keys" "$DBG_V6_DIR/configs"
+
+# Case 1: PIAWG_IPV6_BLOCK=1 in setupVars.conf with no IPv6 ULA in awg0.conf -> emits [WARN]
+cat << 'EOF' > "$DBG_V6_DIR/setupVars.conf"
+PIAWG_HOST="vpn.example.com"
+PIAWG_PORT="443"
+PIAWG_IPV6_BLOCK="1"
+EOF
+dbg_v6_on=$(PIAWG_DIR="$DBG_V6_DIR" "$PIAWG_BIN" -d 2>&1 || true)
+echo "$dbg_v6_on" | grep -q "WARN.*IPv6 leak prevention is enabled (PIAWG_IPV6_BLOCK=1) but inactive" || \
+  fail "piawg -d did not warn when PIAWG_IPV6_BLOCK=1 and no IPv6 ULA (got: $dbg_v6_on)"
+
+# Case 2: PIAWG_IPV6_BLOCK unset in setupVars.conf and env -> defaults to 1 and emits [WARN]
+cat << 'EOF' > "$DBG_V6_DIR/setupVars.conf"
+PIAWG_HOST="vpn.example.com"
+PIAWG_PORT="443"
+EOF
+dbg_v6_unset=$(env -u PIAWG_IPV6_BLOCK PIAWG_DIR="$DBG_V6_DIR" "$PIAWG_BIN" -d 2>&1 || true)
+echo "$dbg_v6_unset" | grep -q "WARN.*IPv6 leak prevention is enabled (PIAWG_IPV6_BLOCK=1) but inactive" || \
+  fail "piawg -d did not warn when PIAWG_IPV6_BLOCK is unset and no IPv6 ULA (got: $dbg_v6_unset)"
+
+# Case 3: PIAWG_IPV6_BLOCK=0 in setupVars.conf with no IPv6 ULA -> no IPv6 inactive warning
+cat << 'EOF' > "$DBG_V6_DIR/setupVars.conf"
+PIAWG_HOST="vpn.example.com"
+PIAWG_PORT="443"
+PIAWG_IPV6_BLOCK="0"
+EOF
+dbg_v6_off=$(env -u PIAWG_IPV6_BLOCK PIAWG_DIR="$DBG_V6_DIR" "$PIAWG_BIN" -d 2>&1 || true)
+! echo "$dbg_v6_off" | grep -q "IPv6 leak prevention is enabled" || \
+  fail "piawg -d emitted IPv6 warning despite PIAWG_IPV6_BLOCK=0 (got: $dbg_v6_off)"
+
+# Case 4: entrypoint.sh forwarding=0 hint mentions both bridge/ipvlan (--sysctl) and network_mode: host (host OS /etc/sysctl.d/)
+DBG_V6_PROC="$TMP_ROOT/dbg_v6_proc"
+mkdir -p "$DBG_V6_PROC"
+echo "0" > "$DBG_V6_PROC/disable_ipv6"
+echo "0" > "$DBG_V6_PROC/forwarding"
+dbg_fwd_hint=$(
+  PATH="$V6_BIN:$PATH" PIAWG_PROC_IPV6_DIR="$DBG_V6_PROC" PIAWG_ENTRYPOINT_INIT_ONLY=1 \
+  PIAWG_DIR="$TMP_ROOT/dbg_v6_hint" PIAWG_HOST="vpn.example.com" PIAWG_MTU="1280" PIAWG_IPV6_BLOCK="1" REAL_AWG="$MOCK_AWG" \
+    "$ENTRYPOINT_BIN" 2>&1
+)
+echo "$dbg_fwd_hint" | grep -q -- "--sysctl net.ipv6.conf.all.forwarding=1" || fail "forwarding hint missing --sysctl guidance (got: $dbg_fwd_hint)"
+echo "$dbg_fwd_hint" | grep -q "network_mode: host" || fail "forwarding hint missing network_mode: host guidance (got: $dbg_fwd_hint)"
+echo "$dbg_fwd_hint" | grep -q "/etc/sysctl.d/" || fail "forwarding hint missing host OS /etc/sysctl.d/ guidance (got: $dbg_fwd_hint)"
+pass "v1.8.0 piawg -d inactive IPv6 warning (PIAWG_IPV6_BLOCK=1/unset vs 0) & dual-mode forwarding hint"
+
+# ------------------------------------------------------------------------------
+# 39. piawg -sync -ipv6 backfill, split-tunnel protection, disabled peers & -d [INFO] hint
+# ------------------------------------------------------------------------------
+SYNC_V6_DIR="$TMP_ROOT/sync_v6_test"
+SYNC_V6_EXPORT="$TMP_ROOT/sync_v6_export"
+mkdir -p "$SYNC_V6_DIR/keys" "$SYNC_V6_DIR/configs" "$SYNC_V6_EXPORT"
+echo "syncv6PRIV000000000000000000000000000000000=" > "$SYNC_V6_DIR/keys/server_priv"
+echo "syncv6PUB0000000000000000000000000000000000=" > "$SYNC_V6_DIR/keys/server_pub"
+cat << 'EOF' > "$SYNC_V6_DIR/setupVars.conf"
+PIAWG_HOST="v6sync.example.com"
+PIAWG_PORT="51820"
+PIAWG_SUBNET="10.8.9"
+PIAWG_MTU="1280"
+PIAWG_DNS1="1.1.1.1"
+PIAWG_USE_PSK="1"
+PIAWG_IPV6_BLOCK="1"
+EOF
+printf 'PIAWG_EXPORT_DIR="%s"\n' "$SYNC_V6_EXPORT" >> "$SYNC_V6_DIR/setupVars.conf"
+
+# Start with IPv4-only server (no ULA) to test prerequisite failure
+cat << 'EOF' > "$SYNC_V6_DIR/awg0.conf"
+[Interface]
+Address = 10.8.9.1/24
+ListenPort = 51820
+MTU = 1280
+PrivateKey = syncv6PRIV000000000000000000000000000000000=
+Jc = 4
+Jmin = 40
+Jmax = 70
+S1 = 15
+S2 = 25
+H1 = 100000-200000
+H2 = 300000-400000
+H3 = 500000-600000
+H4 = 700000-800000
+EOF
+chmod 600 "$SYNC_V6_DIR/awg0.conf" "$SYNC_V6_DIR/keys/"*
+chmod 700 "$SYNC_V6_DIR/keys" "$SYNC_V6_DIR/configs"
+
+# Case 1: Server IPv6 ULA inactive -> piawg -sync -ipv6 exits non-zero cleanly
+if no_ula_out=$(PIAWG_DIR="$SYNC_V6_DIR" "$PIAWG_BIN" -sync -ipv6 2>&1); then
+  fail "sync -ipv6 should fail when server IPv6 ULA is inactive"
+fi
+echo "$no_ula_out" | grep -q "PIAWG_IPV6_BLOCK=1" || fail "sync -ipv6 missing inactive ULA guidance: $no_ula_out"
+
+# Enable server IPv6 ULA in awg0.conf
+sed -i 's|^Address = 10.8.9.1/24$|Address = 10.8.9.1/24, fd42:1234:5678::1/64|' "$SYNC_V6_DIR/awg0.conf"
+
+# Create IPv4-only clients:
+# - phone (active full-tunnel, custom Endpoint/MTU to verify untouched)
+# - all (client literally named 'all', active full-tunnel)
+# - tablet (disabled via piawg -off, full-tunnel)
+# - splitclient (active split-tunnel: AllowedIPs = 10.8.9.0/24, 192.168.1.0/24)
+# - dualclient (already dual-stack)
+PIAWG_DIR="$SYNC_V6_DIR" "$PIAWG_BIN" -a phone -ipv4 -y >/dev/null
+PIAWG_DIR="$SYNC_V6_DIR" "$PIAWG_BIN" -a all -ipv4 -y >/dev/null
+PIAWG_DIR="$SYNC_V6_DIR" "$PIAWG_BIN" -a tablet -ipv4 -y >/dev/null
+PIAWG_DIR="$SYNC_V6_DIR" "$PIAWG_BIN" -a splitclient -ipv4 -y >/dev/null
+PIAWG_DIR="$SYNC_V6_DIR" "$PIAWG_BIN" -a dualclient -y >/dev/null
+
+# Customize phone's Endpoint and MTU to prove -sync -ipv6 does NOT touch them
+sed -i 's|^Endpoint = .*|Endpoint = custom-ep.example.net:9999|' "$SYNC_V6_DIR/configs/phone.conf"
+sed -i 's|^MTU = .*|MTU = 1380|' "$SYNC_V6_DIR/configs/phone.conf"
+phone_priv_before=$(awk -F' = ' '/^PrivateKey = /{print $2}' "$SYNC_V6_DIR/configs/phone.conf")
+phone_psk_before=$(awk -F' = ' '/^PresharedKey = /{print $2}' "$SYNC_V6_DIR/configs/phone.conf")
+phone_jc_before=$(awk -F' = ' '/^Jc = /{print $2}' "$SYNC_V6_DIR/configs/phone.conf")
+
+# Convert splitclient to split-tunnel
+sed -i 's|^AllowedIPs = .*|AllowedIPs = 10.8.9.0/24, 192.168.1.0/24|' "$SYNC_V6_DIR/configs/splitclient.conf"
+
+# Disable tablet
+PIAWG_DIR="$SYNC_V6_DIR" "$PIAWG_BIN" -off tablet -y >/dev/null
+
+# Verify argument validation: cannot mix -all with <client>, unknown flags rejected
+if PIAWG_DIR="$SYNC_V6_DIR" "$PIAWG_BIN" -sync -ipv6 -all phone >/dev/null 2>&1; then
+  fail "sync -ipv6 should reject combining -all with <client>"
+fi
+if PIAWG_DIR="$SYNC_V6_DIR" "$PIAWG_BIN" -sync -ipv6 -bogus >/dev/null 2>&1; then
+  fail "sync -ipv6 should reject unknown option"
+fi
+
+# Case 2: piawg -d prints [INFO] 3 full-tunnel client(s) are IPv4-only (phone, all, tablet; excludes splitclient & dualclient)
+dbg_before=$(PIAWG_DIR="$SYNC_V6_DIR" "$PIAWG_BIN" -d 2>&1 || true)
+echo "$dbg_before" | grep -qF "  [INFO] 3 full-tunnel client(s) are IPv4-only (run 'piawg -sync -ipv6' to add IPv6 leak prevention)" || \
+  fail "piawg -d missing expected [INFO] 3 full-tunnel client(s) hint (got: $dbg_before)"
+
+# Case 3: piawg -sync -ipv6 -all -dry-run previews with zero file modifications
+awg_sha_before=$(sha256sum "$SYNC_V6_DIR/awg0.conf" | awk '{print $1}')
+phone_sha_before=$(sha256sum "$SYNC_V6_DIR/configs/phone.conf" | awk '{print $1}')
+tablet_sha_before=$(sha256sum "$SYNC_V6_DIR/configs/tablet.conf" | awk '{print $1}')
+dry_out=$(PIAWG_DIR="$SYNC_V6_DIR" "$PIAWG_BIN" -sync -dry-run -ipv6 -all 2>&1)
+echo "$dry_out" | grep -q "\[dry-run\] Would add IPv6 (fd42:1234:5678::2/128, ::/0) to phone" || fail "dry-run missing phone preview: $dry_out"
+echo "$dry_out" | grep -q "\[SKIP\] splitclient (split-tunnel)" || fail "dry-run did not skip splitclient: $dry_out"
+echo "$dry_out" | grep -q "\[SKIP\] dualclient (already has IPv6)" || fail "dry-run did not skip dualclient: $dry_out"
+echo "$dry_out" | grep -q "Dry-run complete: 3 client(s) would be updated, 2 skipped." || fail "dry-run summary mismatch: $dry_out"
+[[ "$(sha256sum "$SYNC_V6_DIR/awg0.conf" | awk '{print $1}')" == "$awg_sha_before" ]] || fail "dry-run modified awg0.conf"
+[[ "$(sha256sum "$SYNC_V6_DIR/configs/phone.conf" | awk '{print $1}')" == "$phone_sha_before" ]] || fail "dry-run modified phone.conf"
+[[ "$(sha256sum "$SYNC_V6_DIR/configs/tablet.conf" | awk '{print $1}')" == "$tablet_sha_before" ]] || fail "dry-run modified tablet.conf"
+
+# Case 4: piawg -sync -ipv6 <client> upgrades single client, leaves Endpoint/MTU/obfs/keys/PSK untouched, updates export copy
+single_out=$(PIAWG_DIR="$SYNC_V6_DIR" "$PIAWG_BIN" -sync -ipv6 phone 2>&1)
+echo "$single_out" | grep -q "Updated phone" || fail "single sync -ipv6 phone failed: $single_out"
+grep -q '^Address = 10.8.9.2/32, fd42:1234:5678::2/128$' "$SYNC_V6_DIR/configs/phone.conf" || fail "phone.conf Address missing IPv6"
+grep -q '^AllowedIPs = 0.0.0.0/0, ::/0$' "$SYNC_V6_DIR/configs/phone.conf" || fail "phone.conf AllowedIPs missing ::/0"
+grep -q '^Address = 10.8.9.2/32, fd42:1234:5678::2/128$' "$SYNC_V6_EXPORT/phone.conf" || fail "exported phone.conf not updated with IPv6"
+grep -q '^AllowedIPs = 10.8.9.2/32, fd42:1234:5678::2/128$' "$SYNC_V6_DIR/awg0.conf" || fail "awg0.conf phone AllowedIPs missing IPv6"
+grep -q '^Endpoint = custom-ep.example.net:9999$' "$SYNC_V6_DIR/configs/phone.conf" || fail "sync -ipv6 unexpectedly modified Endpoint"
+grep -q '^MTU = 1380$' "$SYNC_V6_DIR/configs/phone.conf" || fail "sync -ipv6 unexpectedly modified MTU"
+[[ "$(awk -F' = ' '/^PrivateKey = /{print $2}' "$SYNC_V6_DIR/configs/phone.conf")" == "$phone_priv_before" ]] || fail "sync -ipv6 modified PrivateKey"
+[[ "$(awk -F' = ' '/^PresharedKey = /{print $2}' "$SYNC_V6_DIR/configs/phone.conf")" == "$phone_psk_before" ]] || fail "sync -ipv6 modified PresharedKey"
+[[ "$(awk -F' = ' '/^Jc = /{print $2}' "$SYNC_V6_DIR/configs/phone.conf")" == "$phone_jc_before" ]] || fail "sync -ipv6 modified Jc obfs param"
+
+# Client literally named 'all' works cleanly with piawg -sync -ipv6 all
+all_name_out=$(PIAWG_DIR="$SYNC_V6_DIR" "$PIAWG_BIN" -sync -ipv6 all 2>&1)
+echo "$all_name_out" | grep -q "Updated all" || fail "sync -ipv6 all (literal client name) failed: $all_name_out"
+grep -q '^Address = 10.8.9.3/32, fd42:1234:5678::3/128$' "$SYNC_V6_DIR/configs/all.conf" || fail "all.conf Address missing IPv6"
+grep -q '^AllowedIPs = 10.8.9.3/32, fd42:1234:5678::3/128$' "$SYNC_V6_DIR/awg0.conf" || fail "awg0.conf 'all' AllowedIPs missing IPv6"
+# tablet should still NOT be upgraded yet (proving 'all' targeted only the client named 'all')
+! grep -q 'fd42:1234:5678::4/128' "$SYNC_V6_DIR/configs/tablet.conf" || fail "'piawg -sync -ipv6 all' unexpectedly upgraded other clients"
+
+# Case 5: piawg -sync -ipv6 -all -y upgrades remaining disabled full-tunnel client (tablet), preserves #[disabled] prefix, skips split-tunnel, idempotent on 2nd run
+all_flag_out=$(PIAWG_DIR="$SYNC_V6_DIR" "$PIAWG_BIN" -sync -ipv6 -all -y 2>&1)
+echo "$all_flag_out" | grep -q "\[SKIP\] phone (already has IPv6)" || fail "sync -ipv6 -all did not skip phone: $all_flag_out"
+echo "$all_flag_out" | grep -q "\[SKIP\] all (already has IPv6)" || fail "sync -ipv6 -all did not skip 'all': $all_flag_out"
+echo "$all_flag_out" | grep -q "Updated tablet (disabled)" || fail "sync -ipv6 -all did not upgrade disabled tablet: $all_flag_out"
+echo "$all_flag_out" | grep -q "\[SKIP\] splitclient (split-tunnel)" || fail "sync -ipv6 -all did not skip splitclient: $all_flag_out"
+grep -q '^Address = 10.8.9.4/32, fd42:1234:5678::4/128$' "$SYNC_V6_DIR/configs/tablet.conf" || fail "tablet.conf Address missing IPv6"
+grep -q '^AllowedIPs = 0.0.0.0/0, ::/0$' "$SYNC_V6_DIR/configs/tablet.conf" || fail "tablet.conf AllowedIPs missing ::/0"
+grep -q '^#\[disabled\] AllowedIPs = 10.8.9.4/32, fd42:1234:5678::4/128$' "$SYNC_V6_DIR/awg0.conf" || fail "awg0.conf did not preserve #[disabled] prefix for tablet"
+! grep -q '::/0' "$SYNC_V6_DIR/configs/splitclient.conf" || fail "splitclient.conf was unexpectedly given ::/0"
+
+# Verify piawg -on still cleanly re-enables the upgraded disabled peer
+PIAWG_DIR="$SYNC_V6_DIR" "$PIAWG_BIN" -on tablet -y >/dev/null
+grep -q '^AllowedIPs = 10.8.9.4/32, fd42:1234:5678::4/128$' "$SYNC_V6_DIR/awg0.conf" || fail "piawg -on failed to re-enable IPv6-upgraded tablet"
+
+# Second run is idempotent (0 updated, 5 skipped)
+idem_out=$(PIAWG_DIR="$SYNC_V6_DIR" "$PIAWG_BIN" -sync -ipv6 -all -y 2>&1)
+echo "$idem_out" | grep -q "IPv6 backfill complete: 0 client(s) updated, 5 skipped." || fail "sync -ipv6 -all second run not idempotent: $idem_out"
+
+# Case 6: piawg -d omits [INFO] IPv4-only hint once all eligible clients are upgraded
+dbg_after=$(PIAWG_DIR="$SYNC_V6_DIR" "$PIAWG_BIN" -d 2>&1 || true)
+! echo "$dbg_after" | grep -q "full-tunnel client(s) are IPv4-only" || \
+  fail "piawg -d still printed IPv4-only [INFO] hint after all eligible clients were upgraded (got: $dbg_after)"
+
+pass "piawg -sync -ipv6 (single, literal 'all', -all -y, disabled peer + -on, split-tunnel skip, -dry-run, inactive ULA & -d [INFO])"
+
+# 40. Standardized ascending IPv4 sorting across all client lists, selectors, -sync -ipv6 & -stat views
+SORT_DIR="$TMP_ROOT/sort_ipv4_dir"
+mkdir -p "$SORT_DIR/configs" "$SORT_DIR/keys"
+chmod 700 "$SORT_DIR/configs" "$SORT_DIR/keys"
+
+cat > "$SORT_DIR/setupVars.conf" << 'EOF'
+PIAWG_HOST=vpn.sort.example.com
+PIAWG_PORT=51820
+PIAWG_SUBNET=10.125.33.0/24
+PIAWG_MTU=1420
+PIAWG_DNS=1.1.1.1
+PIAWG_IFACE=awg0
+PIAWG_IPV6_BLOCK=1
+EOF
+
+# Deliberately out-of-order peers in awg0.conf (.10, .2, .12[disabled], .3, .4[disabled])
+# and non-alphabetical names to catch file-order, alphabetical, lexicographical (.10 < .2), and byte-desc sorting.
+cat > "$SORT_DIR/awg0.conf" << 'EOF'
+[Interface]
+PrivateKey = c2VydmVyX3ByaXZfa2V5XzAwMDAwMDAwMDAwMDAwMDA=
+Address = 10.125.33.1/24, fd42:9999:1111::1/64
+ListenPort = 51820
+MTU = 1420
+
+### begin alpha_ten ###
+[Peer]
+PublicKey = UHVibGljS2V5X2FscGhhX3Rlbl8wMDAwMDAwMDAwMDA=
+AllowedIPs = 10.125.33.10/32
+### end alpha_ten ###
+
+### begin zulu_two ###
+[Peer]
+PublicKey = UHVibGljS2V5X3p1bHVfdHdvXzAwMDAwMDAwMDAwMDA=
+AllowedIPs = 10.125.33.2/32
+### end zulu_two ###
+
+#[disabled] ### begin dis_twelve ###
+#[disabled] [Peer]
+#[disabled] PublicKey = UHVibGljS2V5X2Rpc190d2VsdmVfMDAwMDAwMDAwMDA=
+#[disabled] AllowedIPs = 10.125.33.12/32
+#[disabled] ### end dis_twelve ###
+
+### begin mike_three ###
+[Peer]
+PublicKey = UHVibGljS2V5X21pa2VfdGhyZWVfMDAwMDAwMDAwMDA=
+AllowedIPs = 10.125.33.3/32
+### end mike_three ###
+
+#[disabled] ### begin dis_four ###
+#[disabled] [Peer]
+#[disabled] PublicKey = UHVibGljS2V5X2Rpc19mb3VyXzAwMDAwMDAwMDAwMDA=
+#[disabled] AllowedIPs = 10.125.33.4/32
+#[disabled] ### end dis_four ###
+EOF
+chmod 600 "$SORT_DIR/awg0.conf"
+
+for spec in \
+  "alpha_ten:10.125.33.10" \
+  "zulu_two:10.125.33.2" \
+  "dis_twelve:10.125.33.12" \
+  "mike_three:10.125.33.3" \
+  "dis_four:10.125.33.4"; do
+  cname="${spec%%:*}"
+  cip="${spec#*:}"
+  cat > "$SORT_DIR/configs/${cname}.conf" << EOF
+[Interface]
+PrivateKey = Y2xpZW50X3ByaXZfa2V5XzAwMDAwMDAwMDAwMDAwMDA=
+Address = ${cip}/32
+DNS = 1.1.1.1
+
+[Peer]
+PublicKey = c2VydmVyX3B1Yl9rZXlfMDAwMDAwMDAwMDAwMDAwMDA=
+Endpoint = vpn.sort.example.com:51820
+AllowedIPs = 0.0.0.0/0
+EOF
+  chmod 600 "$SORT_DIR/configs/${cname}.conf"
+done
+
+# Fake awg reporting enabled peers in reverse IP order (.10, .3, .2) with .10 having the highest bytes
+SORT_AWG="$TMP_ROOT/sort_awg"
+cat > "$SORT_AWG" << 'EOF'
+#!/usr/bin/env bash
+if [[ "$1" == "show" && "$3" == "dump" ]]; then
+  printf 'srvpriv\tsrvpub\t51820\toff\n'
+  printf 'UHVibGljS2V5X2FscGhhX3Rlbl8wMDAwMDAwMDAwMDA=\t(none)\t203.0.113.10:51820\t10.125.33.10/32\t1700000000\t100000000\t500000000\t25\n'
+  printf 'UHVibGljS2V5X21pa2VfdGhyZWVfMDAwMDAwMDAwMDA=\t(none)\t203.0.113.3:51820\t10.125.33.3/32\t1700000000\t20000000\t100000000\t25\n'
+  printf 'UHVibGljS2V5X3p1bHVfdHdvXzAwMDAwMDAwMDAwMDA=\t(none)\t203.0.113.2:51820\t10.125.33.2/32\t1700000000\t1000000\t2000000\t25\n'
+  exit 0
+fi
+if [[ "$1" == "show" && "$3" == "transfer" ]]; then
+  printf 'UHVibGljS2V5X2FscGhhX3Rlbl8wMDAwMDAwMDAwMDA=\t100000000\t500000000\n'
+  printf 'UHVibGljS2V5X21pa2VfdGhyZWVfMDAwMDAwMDAwMDA=\t20000000\t100000000\n'
+  printf 'UHVibGljS2V5X3p1bHVfdHdvXzAwMDAwMDAwMDAwMDA=\t1000000\t2000000\n'
+  exit 0
+fi
+if [[ "$1" == "show" && "$3" == "latest-handshakes" ]]; then
+  printf 'UHVibGljS2V5X2FscGhhX3Rlbl8wMDAwMDAwMDAwMDA=\t1700000000\n'
+  printf 'UHVibGljS2V5X21pa2VfdGhyZWVfMDAwMDAwMDAwMDA=\t1700000000\n'
+  printf 'UHVibGljS2V5X3p1bHVfdHdvXzAwMDAwMDAwMDAwMDA=\t1700000000\n'
+  exit 0
+fi
+exit 0
+EOF
+chmod +x "$SORT_AWG"
+
+sort_c_out=$(PIAWG_DIR="$SORT_DIR" REAL_AWG="$SORT_AWG" "$PIAWG_BIN" -c)
+sort_l_out=$(PIAWG_DIR="$SORT_DIR" "$PIAWG_BIN" -l)
+sort_off_v_out=$(PIAWG_DIR="$SORT_DIR" "$PIAWG_BIN" -off -v)
+sort_on_v_out=$(PIAWG_DIR="$SORT_DIR" "$PIAWG_BIN" -on -v)
+sort_qr_menu=$(printf '\n' | PIAWG_DIR="$SORT_DIR" "$PIAWG_BIN" -qr 2>&1 || true)
+sort_s_menu=$(printf '\n' | PIAWG_DIR="$SORT_DIR" "$PIAWG_BIN" -s 2>&1 || true)
+sort_r_menu=$(printf '\n' | PIAWG_DIR="$SORT_DIR" "$PIAWG_BIN" -r 2>&1 || true)
+sort_off_menu=$(printf '\n' | PIAWG_DIR="$SORT_DIR" "$PIAWG_BIN" -off 2>&1 || true)
+sort_on_menu=$(printf '\n' | PIAWG_DIR="$SORT_DIR" "$PIAWG_BIN" -on 2>&1 || true)
+sort_v6_menu=$(printf '\n' | PIAWG_DIR="$SORT_DIR" "$PIAWG_BIN" -sync -ipv6 2>&1 || true)
+sort_v6_dry=$(PIAWG_DIR="$SORT_DIR" "$PIAWG_BIN" -sync -ipv6 -all -dry-run 2>&1)
+sort_stat_out=$(NO_COLOR=1 PIAWG_DIR="$SORT_DIR" REAL_AWG="$SORT_AWG" "$PIAWG_BIN" -stat)
+sort_live_out=$(NO_COLOR=1 PIAWG_STAT_LIVE_FRAMES=1 PIAWG_DIR="$SORT_DIR" REAL_AWG="$SORT_AWG" "$PIAWG_BIN" -stat -live)
+
+python3 - \
+  "$sort_c_out" "$sort_l_out" "$sort_off_v_out" "$sort_on_v_out" \
+  "$sort_qr_menu" "$sort_s_menu" "$sort_r_menu" "$sort_off_menu" "$sort_on_menu" \
+  "$sort_v6_menu" "$sort_v6_dry" "$sort_stat_out" "$sort_live_out" << 'PY' || fail "ascending IPv4 sort verification failed"
+import re, sys
+
+(
+    c_out, l_out, off_v_out, on_v_out,
+    qr_menu, s_menu, r_menu, off_menu, on_menu,
+    v6_menu, v6_dry, stat_out, live_out
+) = sys.argv[1:14]
+
+def assert_order(label, text, expected):
+    positions = []
+    for item in expected:
+        idx = text.find(item)
+        assert idx != -1, f"{label}: missing expected entry {item!r}\n---\n{text}"
+        positions.append((idx, item))
+    actual = [item for _, item in sorted(positions)]
+    assert actual == expected, f"{label}: expected order {expected}, got {actual}\n---\n{text}"
+
+enabled_exp = ["zulu_two", "mike_three", "alpha_ten"]
+disabled_exp = ["dis_four", "dis_twelve"]
+all_exp = ["zulu_two", "mike_three", "dis_four", "alpha_ten", "dis_twelve"]
+
+# -c: enabled table and disabled section
+c_parts = c_out.split("::: Disabled clients :::")
+assert len(c_parts) == 2, f"-c missing Disabled clients header:\n{c_out}"
+assert_order("-c enabled", c_parts[0], enabled_exp)
+assert_order("-c disabled", c_parts[1], disabled_exp)
+
+# -l: enabled table and disabled section
+l_parts = l_out.split("::: Disabled clients :::")
+assert len(l_parts) == 2, f"-l missing Disabled clients header:\n{l_out}"
+assert_order("-l enabled", l_parts[0], enabled_exp)
+assert_order("-l disabled", l_parts[1], disabled_exp)
+
+# -off -v and -on -v: disabled clients in ascending IPv4 order
+assert off_v_out.splitlines() == disabled_exp, f"-off -v expected {disabled_exp}, got {off_v_out.splitlines()}"
+assert on_v_out.splitlines() == disabled_exp, f"-on -v expected {disabled_exp}, got {on_v_out.splitlines()}"
+
+# Interactive menus (-qr, -s, -r: all; -off: enabled only; -on: disabled only)
+for lbl, menu in [("-qr menu", qr_menu), ("-s menu", s_menu), ("-r menu", r_menu)]:
+    numbered = [f"  {i+1}) {name}" for i, name in enumerate(all_exp)]
+    assert_order(lbl, menu, numbered)
+
+assert_order("-off menu", off_menu, [f"  {i+1}) {name}" for i, name in enumerate(enabled_exp)])
+for d in disabled_exp:
+    assert d not in off_menu, f"-off menu unexpectedly included disabled client {d}"
+
+assert_order("-on menu", on_menu, [f"  {i+1}) {name}" for i, name in enumerate(disabled_exp)])
+for e in enabled_exp:
+    assert e not in on_menu, f"-on menu unexpectedly included enabled client {e}"
+
+# -sync -ipv6 interactive menu and -all -dry-run
+assert_order("-sync -ipv6 menu", v6_menu, [
+    "  1) zulu_two (10.125.33.2)",
+    "  2) mike_three (10.125.33.3)",
+    "  3) dis_four (10.125.33.4, disabled)",
+    "  4) alpha_ten (10.125.33.10)",
+    "  5) dis_twelve (10.125.33.12, disabled)",
+])
+assert_order("-sync -ipv6 -all -dry-run", v6_dry, [
+    "to zulu_two (enabled)",
+    "to mike_three (enabled)",
+    "to dis_four (disabled)",
+    "to alpha_ten (enabled)",
+    "to dis_twelve (disabled)",
+])
+
+# -stat summary and -stat -live: ascending IPv4 (NOT traffic-descending)
+stat_names = [m.group(1) for l in stat_out.splitlines() for m in [re.match(r"^(\S+)\s+Down\s+", l)] if m and m.group(1) != "TOTAL"]
+assert stat_names == all_exp, f"-stat summary expected {all_exp}, got {stat_names}\n---\n{stat_out}"
+
+live_names = [
+    m.group(1)
+    for l in live_out.splitlines()
+    for m in [re.match(r"^(zulu_two|mike_three|dis_four|alpha_ten|dis_twelve)\s+", l)]
+    if m
+]
+assert live_names == all_exp, f"-stat -live expected {all_exp}, got {live_names}\n---\n{live_out}"
+PY
+
+# Verify peers without an active IPv4 address are placed at the bottom sorted alphabetically by name
+cat >> "$SORT_DIR/awg0.conf" << 'EOF'
+
+### begin noip_z ###
+[Peer]
+PublicKey = UHVibGljS2V5X25vaXBfel8wMDAwMDAwMDAwMDAwMDA=
+### end noip_z ###
+
+### begin noip_a ###
+[Peer]
+PublicKey = UHVibGljS2V5X25vaXBfYV8wMDAwMDAwMDAwMDAwMDA=
+### end noip_a ###
+EOF
+
+noip_stat_out=$(NO_COLOR=1 PIAWG_DIR="$SORT_DIR" REAL_AWG="$SORT_AWG" "$PIAWG_BIN" -stat)
+noip_l_out=$(PIAWG_DIR="$SORT_DIR" "$PIAWG_BIN" -l)
+python3 - "$noip_stat_out" "$noip_l_out" << 'PY' || fail "no-IPv4 bottom alphabetical fallback check failed"
+import re, sys
+
+stat_out, l_out = sys.argv[1:3]
+stat_names = [m.group(1) for l in stat_out.splitlines() for m in [re.match(r"^(\S+)\s+Down\s+", l)] if m and m.group(1) != "TOTAL"]
+expected_stat = ["zulu_two", "mike_three", "dis_four", "alpha_ten", "dis_twelve", "noip_a", "noip_z"]
+assert stat_names == expected_stat, f"-stat no-IPv4 fallback expected {expected_stat}, got {stat_names}"
+
+l_enabled = l_out.split("::: Disabled clients :::")[0]
+positions = [l_enabled.find(n) for n in ["zulu_two", "mike_three", "alpha_ten", "noip_a", "noip_z"]]
+assert all(p != -1 for p in positions) and positions == sorted(positions), f"-l no-IPv4 fallback order wrong:\n{l_enabled}"
+PY
+
+pass "ascending numeric IPv4 sorting standardized across -c, -l, -qr, -s, -r, -off/-on (-v & menus), -sync -ipv6 & -stat (-live) + no-IPv4 fallback"
+
+# 36. Universal empty-Enter/EOF cancel, [y/N] safety alignment, q rejection & interactive piawg main menu (v1.8.0)
+UX_DIR="$TMP_ROOT/ux_v180"
+PIAWG_ENTRYPOINT_INIT_ONLY=1 PIAWG_DIR="$UX_DIR" PIAWG_HOST="vpn.example.com" PIAWG_PORT="51820" PIAWG_IPV6_BLOCK=1 REAL_AWG="$MOCK_AWG" "$ENTRYPOINT_BIN" >/dev/null
+sed -i 's|^Address = 10\.8\.1\.1/24$|Address = 10.8.1.1/24, fd42:1234:5678::1/64|' "$UX_DIR/awg0.conf"
+PIAWG_DIR="$UX_DIR" "$PIAWG_BIN" -a uxc1 -ipv4 -y >/dev/null
+PIAWG_DIR="$UX_DIR" "$PIAWG_BIN" -a uxc2 -ipv4 -y >/dev/null
+PIAWG_DIR="$UX_DIR" "$PIAWG_BIN" -a uxc3 -y >/dev/null
+PIAWG_DIR="$UX_DIR" "$PIAWG_BIN" -off uxc3 -y >/dev/null
+PIAWG_DIR="$UX_DIR" "$PIAWG_BIN" -bk >/dev/null
+
+# Snapshot directory state before cancel tests to assert zero file mutations
+ux_snapshot() {
+  python3 - "$UX_DIR" << 'PY'
+import hashlib, os, sys
+root = sys.argv[1]
+items = []
+for dp, dn, fn in os.walk(root):
+    dn.sort()
+    fn.sort()
+    for f in fn:
+        if f == ".piawg.lock":
+            continue
+        p = os.path.join(dp, f)
+        h = hashlib.sha256(open(p, "rb").read()).hexdigest()
+        items.append(f"{os.path.relpath(p, root)}:{h}")
+print("\n".join(items))
+PY
+}
+ux_snap_before="$(ux_snapshot)"
+
+# 36a. Empty Enter & EOF (</dev/null) clean cancellation (exit 0) for -qr, -s, -r, -off, -on, -sync -ipv6
+for subcmd in "-qr" "-s" "-r" "-off" "-on" "-sync -ipv6"; do
+  # shellcheck disable=SC2086
+  out_enter=$(printf '\n' | PIAWG_DIR="$UX_DIR" "$PIAWG_BIN" $subcmd 2>&1) || fail "empty Enter on 'piawg $subcmd' exited non-zero: $out_enter"
+  echo "$out_enter" | grep -q "::: Cancelled." || fail "empty Enter on 'piawg $subcmd' missing '::: Cancelled.': $out_enter"
+  # shellcheck disable=SC2086
+  out_eof=$(PIAWG_DIR="$UX_DIR" "$PIAWG_BIN" $subcmd </dev/null 2>&1) || fail "EOF on 'piawg $subcmd' exited non-zero: $out_eof"
+  echo "$out_eof" | grep -q "::: Cancelled." || fail "EOF on 'piawg $subcmd' missing '::: Cancelled.': $out_eof"
+done
+
+# 36b. Real-PTY empty Enter & Ctrl+D EOF cancellation (exit 0) for -a, -rs, -obfs, plus explicit 'q' rejection on -rs, -obfs, -sync -ipv6
+python3 - "$PIAWG_BIN" "$UX_DIR" "$MOCK_AWG" << 'PY' || fail "PTY cancel/rejection checks for -a, -rs, -obfs, -sync -ipv6 failed"
+import os, pty, select, subprocess, sys, time
+
+piawg, ux_dir, mock_awg = sys.argv[1:4]
+env = os.environ.copy()
+env["PIAWG_DIR"] = ux_dir
+env["PIAWG_NO_SUDO"] = "1"
+env["PIAWG_SKIP_SYNC"] = "1"
+env["REAL_AWG"] = mock_awg
+
+def run_pty_once(args, wait_for, send_bytes):
+    m_fd, s_fd = pty.openpty()
+    proc = subprocess.Popen(
+        [piawg] + args,
+        stdin=s_fd, stdout=s_fd, stderr=s_fd,
+        env=env, close_fds=True, start_new_session=True,
+    )
+    os.close(s_fd)
+    buf = b""
+    sent = False
+    deadline = time.monotonic() + 8.0
+    try:
+        while time.monotonic() < deadline:
+            r, _, _ = select.select([m_fd], [], [], 0.1)
+            if r:
+                try:
+                    chunk = os.read(m_fd, 4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                buf += chunk
+                if not sent and wait_for in buf:
+                    os.write(m_fd, send_bytes)
+                    sent = True
+            if proc.poll() is not None:
+                while True:
+                    r2, _, _ = select.select([m_fd], [], [], 0.05)
+                    if not r2:
+                        break
+                    try:
+                        c2 = os.read(m_fd, 4096)
+                        if not c2:
+                            break
+                        buf += c2
+                    except OSError:
+                        break
+                break
+        rc = proc.wait(timeout=3)
+        return rc, buf.decode("utf-8", errors="replace")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=2)
+        os.close(m_fd)
+
+# -qr, -s, -r, -off, -on: PTY prompt displays '(Enter to cancel): ' and empty Enter / Ctrl+D cancels with exit 0
+for args in (["-qr"], ["-s"], ["-r"], ["-off"], ["-on"]):
+    rc, out = run_pty_once(args, b"(Enter to cancel): ", b"\n")
+    assert rc == 0 and "::: Cancelled." in out, f"{args} PTY empty Enter failed: rc={rc}\n{out}"
+    rc, out = run_pty_once(args, b"(Enter to cancel): ", b"\x04")
+    assert rc == 0 and "::: Cancelled." in out, f"{args} PTY EOF failed: rc={rc}\n{out}"
+
+# -a: empty Enter and Ctrl+D EOF -> exit 0, ::: Cancelled.
+rc, out = run_pty_once(["-a"], b"Enter to cancel", b"\n")
+assert rc == 0 and "::: Cancelled." in out, f"-a empty Enter failed: rc={rc}\n{out}"
+rc, out = run_pty_once(["-a"], b"Enter to cancel", b"\x04")
+assert rc == 0 and "::: Cancelled." in out, f"-a EOF failed: rc={rc}\n{out}"
+
+# -rs: empty Enter and Ctrl+D EOF -> exit 0, ::: Restore cancelled.; 'q' -> exit != 0
+rc, out = run_pty_once(["-rs"], b"Enter to cancel", b"\n")
+assert rc == 0 and "::: Restore cancelled." in out, f"-rs empty Enter failed: rc={rc}\n{out}"
+assert "or q to cancel" not in out, f"-rs prompt still mentions q: {out}"
+rc, out = run_pty_once(["-rs"], b"Enter to cancel", b"\x04")
+assert rc == 0 and "::: Restore cancelled." in out, f"-rs EOF failed: rc={rc}\n{out}"
+rc, out = run_pty_once(["-rs"], b"Enter to cancel", b"q\n")
+assert rc != 0, f"-rs accepted 'q' as cancel: rc={rc}\n{out}"
+
+# -obfs: empty Enter and Ctrl+D EOF -> exit 0, ::: Operation cancelled.; 'q' -> exit != 0
+rc, out = run_pty_once(["-obfs"], b"Enter to cancel", b"\n")
+assert rc == 0 and "::: Operation cancelled." in out, f"-obfs empty Enter failed: rc={rc}\n{out}"
+assert "or q to cancel" not in out, f"-obfs prompt still mentions q: {out}"
+rc, out = run_pty_once(["-obfs"], b"Enter to cancel", b"\x04")
+assert rc == 0 and "::: Operation cancelled." in out, f"-obfs EOF failed: rc={rc}\n{out}"
+rc, out = run_pty_once(["-obfs"], b"Enter to cancel", b"q\n")
+assert rc != 0 and "Invalid selection" in out, f"-obfs accepted 'q': rc={rc}\n{out}"
+
+# -sync -ipv6: 'q' -> exit != 0
+rc, out = run_pty_once(["-sync", "-ipv6"], b"Enter to cancel", b"q\n")
+assert rc != 0 and "Invalid selection" in out, f"-sync -ipv6 accepted 'q': rc={rc}\n{out}"
+PY
+
+ux_snap_after="$(ux_snapshot)"
+[[ "$ux_snap_before" == "$ux_snap_after" ]] || fail "cancel/rejection tests unexpectedly mutated files in $UX_DIR"
+
+# 36c. -off, -on, and -r [y/N] confirmation & EOF safety (empty Enter skips, EOF does not crash under set -e and preserves sync_awg)
+off_empty_out=$(printf '\n' | PIAWG_DIR="$UX_DIR" "$PIAWG_BIN" -off uxc1 2>&1) || fail "-off empty Enter exited non-zero"
+echo "$off_empty_out" | grep -q "::: Skipped uxc1." || fail "-off empty Enter did not skip uxc1: $off_empty_out"
+grep -q '^### begin uxc1 ###$' "$UX_DIR/awg0.conf" || fail "-off empty Enter wrongly disabled uxc1"
+
+off_eof_out=$(PIAWG_DIR="$UX_DIR" "$PIAWG_BIN" -off uxc1 </dev/null 2>&1) || fail "-off EOF exited non-zero"
+echo "$off_eof_out" | grep -q "::: Skipped uxc1." || fail "-off EOF did not skip uxc1: $off_eof_out"
+grep -q '^### begin uxc1 ###$' "$UX_DIR/awg0.conf" || fail "-off EOF wrongly disabled uxc1"
+
+# Multi-client batch: uxc1 confirmed with 'y', uxc2 hits EOF -> uxc1 disabled & AmneziaWG reloaded, uxc2 skipped
+off_batch_out=$(printf 'y\n' | PIAWG_DIR="$UX_DIR" "$PIAWG_BIN" -off uxc1 uxc2 2>&1) || fail "-off batch with EOF exited non-zero: $off_batch_out"
+echo "$off_batch_out" | grep -q "Successfully disabled uxc1" || fail "-off batch did not disable uxc1: $off_batch_out"
+echo "$off_batch_out" | grep -q "::: Skipped uxc2." || fail "-off batch did not skip uxc2 on EOF: $off_batch_out"
+echo "$off_batch_out" | grep -q "AmneziaWG reloaded" || fail "-off batch skipped sync_awg after EOF on second client: $off_batch_out"
+grep -q '^#\[disabled\] ### begin uxc1 ###$' "$UX_DIR/awg0.conf" || fail "uxc1 not disabled in awg0.conf"
+grep -q '^### begin uxc2 ###$' "$UX_DIR/awg0.conf" || fail "uxc2 wrongly disabled in awg0.conf"
+
+# -on [y/N]: empty Enter & EOF skip; 'y' enables
+on_empty_out=$(printf '\n' | PIAWG_DIR="$UX_DIR" "$PIAWG_BIN" -on uxc1 2>&1) || fail "-on empty Enter exited non-zero"
+echo "$on_empty_out" | grep -q "::: Skipped uxc1." || fail "-on empty Enter did not skip uxc1: $on_empty_out"
+grep -q '^#\[disabled\] ### begin uxc1 ###$' "$UX_DIR/awg0.conf" || fail "-on empty Enter wrongly enabled uxc1"
+
+on_batch_out=$(printf 'y\n' | PIAWG_DIR="$UX_DIR" "$PIAWG_BIN" -on uxc1 uxc3 2>&1) || fail "-on batch with EOF exited non-zero: $on_batch_out"
+echo "$on_batch_out" | grep -q "Successfully enabled uxc1" || fail "-on batch did not enable uxc1: $on_batch_out"
+echo "$on_batch_out" | grep -q "::: Skipped uxc3." || fail "-on batch did not skip uxc3 on EOF: $on_batch_out"
+echo "$on_batch_out" | grep -q "AmneziaWG reloaded" || fail "-on batch skipped sync_awg after EOF on second client: $on_batch_out"
+grep -q '^### begin uxc1 ###$' "$UX_DIR/awg0.conf" || fail "uxc1 not re-enabled in awg0.conf"
+grep -q '^#\[disabled\] ### begin uxc3 ###$' "$UX_DIR/awg0.conf" || fail "uxc3 wrongly re-enabled in awg0.conf"
+
+# -r EOF does not crash under set -e and preserves client
+rm_eof_out=$(PIAWG_DIR="$UX_DIR" "$PIAWG_BIN" -r uxc2 </dev/null 2>&1) || fail "-r EOF exited non-zero: $rm_eof_out"
+echo "$rm_eof_out" | grep -q "::: Skipped uxc2." || fail "-r EOF did not skip uxc2: $rm_eof_out"
+[[ -f "$UX_DIR/configs/uxc2.conf" ]] || fail "-r EOF deleted uxc2.conf"
+
+# 36d. Bare `piawg` in non-TTY environment prints cmd_help and exits 0 immediately without hanging
+bare_nontty_out=$(PIAWG_DIR="$UX_DIR" "$PIAWG_BIN" </dev/null 2>&1) || fail "non-TTY bare piawg exited non-zero"
+echo "$bare_nontty_out" | grep -q "::: Usage: piawg <command>" || fail "non-TTY bare piawg did not print help: $bare_nontty_out"
+echo "$bare_nontty_out" | grep -q "open interactive menu in a terminal" || fail "help missing interactive menu note: $bare_nontty_out"
+
+# 36e. Bare `piawg` in a real PTY renders all 17 menu items, rejects invalid input (incl. 'q'), runs -l, returns after Enter, handles Ctrl+C in child, and exits 0 on empty Enter / EOF
+python3 - "$PIAWG_BIN" "$UX_DIR" "$MOCK_AWG" << 'PY' || fail "interactive piawg main menu PTY test failed"
+import os, pty, select, subprocess, sys, time
+
+piawg, ux_dir, mock_awg = sys.argv[1:4]
+env = os.environ.copy()
+env["PIAWG_DIR"] = ux_dir
+env["PIAWG_NO_SUDO"] = "1"
+env["PIAWG_SKIP_SYNC"] = "1"
+env["REAL_AWG"] = mock_awg
+
+def read_until(m_fd, proc, needle, buf, timeout=6.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if needle in buf:
+            return buf
+        r, _, _ = select.select([m_fd], [], [], 0.1)
+        if r:
+            try:
+                chunk = os.read(m_fd, 4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            buf += chunk
+        elif proc.poll() is not None:
+            break
+    raise AssertionError(f"Timed out waiting for {needle!r}; buffer:\n{buf.decode('utf-8', errors='replace')}")
+
+m_fd, s_fd = pty.openpty()
+proc = subprocess.Popen(
+    [piawg],
+    stdin=s_fd, stdout=s_fd, stderr=s_fd,
+    env=env, close_fds=True, start_new_session=True,
+)
+os.close(s_fd)
+buf = b""
+try:
+    buf = read_until(m_fd, proc, b"Select action (1-17, Enter to exit): ", buf)
+    text = buf.decode("utf-8", errors="replace")
+    assert "::: PiAWG Interactive Menu :::" in text, f"Missing menu header:\n{text}"
+    expected_items = [
+        "1) Add client                     (-a)",
+        "2) List clients                   (-l)",
+        "3) Show QR code                   (-qr)",
+        "4) Show client config             (-s)",
+        "5) Disable client                 (-off)",
+        "6) Enable client                  (-on)",
+        "7) Remove client                  (-r)",
+        "8) List connected clients         (-c)",
+        "9) View traffic summary           (-stat)",
+        "10) View traffic graphs            (-stat awg0|<client>)",
+        "11) Monitor live bandwidth         (-stat -live)",
+        "12) Run diagnostics                (-d)",
+        "13) Sync client configs            (-sync)",
+        "14) Backfill client IPv6           (-sync -ipv6)",
+        "15) Switch protocol / obfuscation  (-obfs)",
+        "16) Backup configs                 (-bk)",
+        "17) Restore backup / import PiVPN  (-rs)",
+    ]
+    for item in expected_items:
+        assert item in text, f"Missing menu item {item!r} in:\n{text}"
+
+    # Invalid inputs ('q', '0', '18') print error and stay in menu
+    for bad in [b"q\n", b"0\n", b"18\n"]:
+        buf = b""
+        os.write(m_fd, bad)
+        buf = read_until(m_fd, proc, b"Select action (1-17, Enter to exit): ", buf)
+        t = buf.decode("utf-8", errors="replace")
+        assert "Invalid selection. Enter 1-17 (or Enter to exit)." in t, f"Missing invalid error for {bad!r}:\n{t}"
+
+    # Run 2 (-l), verify output + pause prompt, press Enter to return to menu
+    buf = b""
+    os.write(m_fd, b"2\n")
+    buf = read_until(m_fd, proc, b"Press Enter to return to menu...", buf)
+    t = buf.decode("utf-8", errors="replace")
+    assert "uxc1" in t and "uxc2" in t and "uxc3" in t, f"Menu option 2 (-l) missing clients:\n{t}"
+
+    buf = b""
+    os.write(m_fd, b"\n")
+    buf = read_until(m_fd, proc, b"Select action (1-17, Enter to exit): ", buf)
+
+    # Run 4 (-s), press Ctrl+C inside subcommand -> child exits, parent menu stays alive and pauses
+    buf = b""
+    os.write(m_fd, b"4\n")
+    buf = read_until(m_fd, proc, b"Enter to cancel", buf)
+    buf = b""
+    os.write(m_fd, b"\x03")
+    buf = read_until(m_fd, proc, b"Press Enter to return to menu...", buf)
+    buf = b""
+    os.write(m_fd, b"\n")
+    buf = read_until(m_fd, proc, b"Select action (1-17, Enter to exit): ", buf)
+
+    # Empty Enter exits cleanly with code 0
+    os.write(m_fd, b"\n")
+    rc = proc.wait(timeout=5)
+    assert rc == 0, f"Interactive menu empty Enter exited with {rc}"
+finally:
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait(timeout=2)
+    os.close(m_fd)
+
+# Also verify Ctrl+D EOF exits menu cleanly with code 0
+m_fd, s_fd = pty.openpty()
+proc = subprocess.Popen(
+    [piawg],
+    stdin=s_fd, stdout=s_fd, stderr=s_fd,
+    env=env, close_fds=True, start_new_session=True,
+)
+os.close(s_fd)
+try:
+    read_until(m_fd, proc, b"Select action (1-17, Enter to exit): ", b"")
+    os.write(m_fd, b"\x04")
+    rc = proc.wait(timeout=5)
+    assert rc == 0, f"Interactive menu Ctrl+D exited with {rc}"
+finally:
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait(timeout=2)
+    os.close(m_fd)
+PY
+
+pass "universal empty-Enter/EOF cancel, [y/N] safety prompts, q rejection & interactive piawg main menu (v1.8.0)"
+
+# 36f. `piawg -stat -live` in a real PTY ignores non-Enter keys (q/x), exits immediately on Enter, Ctrl+C (SIGINT), and SIGHUP with cursor & ECHOCTL restored
+python3 - "$PIAWG_BIN" "$STAT_DIR" "$STAT_AWG" << 'PY' || fail "piawg -stat -live PTY Enter/signal exit test failed"
+import os, pty, select, signal, subprocess, sys, termios, time
+
+piawg, stat_dir, stat_awg = sys.argv[1:4]
+env = os.environ.copy()
+env.update({
+    "NO_COLOR": "1",
+    "PIAWG_DIR": stat_dir,
+    "PIAWG_NO_SUDO": "1",
+    "REAL_AWG": stat_awg,
+})
+env.pop("PIAWG_STAT_LIVE_FRAMES", None)
+
+def read_until(m_fd, proc, needle, buf, timeout=6.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if needle in buf:
+            return buf
+        r, _, _ = select.select([m_fd], [], [], 0.05)
+        if r:
+            try:
+                chunk = os.read(m_fd, 4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            buf += chunk
+        elif proc.poll() is not None:
+            break
+    raise AssertionError(f"Timed out waiting for {needle!r}; buffer:\n{buf.decode('utf-8', errors='replace')}")
+
+def drain_pty(m_fd, buf, timeout=0.5):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        r, _, _ = select.select([m_fd], [], [], 0.05)
+        if not r:
+            break
+        try:
+            chunk = os.read(m_fd, 4096)
+        except OSError:
+            break
+        if not chunk:
+            break
+        buf += chunk
+    return buf
+
+def run_live_case(trigger_name, trigger_fn):
+    m_fd, s_fd = pty.openpty()
+    # Ensure ECHOCTL is enabled on the PTY before launch so we can verify restoration
+    attrs = termios.tcgetattr(s_fd)
+    if hasattr(termios, "ECHOCTL"):
+        attrs[3] |= termios.ECHOCTL
+    termios.tcsetattr(s_fd, termios.TCSANOW, attrs)
+    proc = subprocess.Popen(
+        [piawg, "-stat", "-live"],
+        stdin=s_fd, stdout=s_fd, stderr=s_fd,
+        env=env, close_fds=True, start_new_session=True,
+    )
+    buf = b""
+    try:
+        buf = read_until(m_fd, proc, b"(every 1 second | Enter to exit)", buf)
+        if trigger_name == "enter":
+            # Non-Enter keys ('q', 'x') must NOT exit live monitor
+            os.write(m_fd, b"qx")
+            time.sleep(0.25)
+            assert proc.poll() is None, f"Live monitor exited prematurely on non-Enter keys (rc={proc.returncode})"
+        t0 = time.monotonic()
+        trigger_fn(m_fd, proc)
+        rc = proc.wait(timeout=3.0)
+        elapsed = time.monotonic() - t0
+        buf = drain_pty(m_fd, buf)
+        if trigger_name == "enter":
+            assert rc == 0, f"Live monitor (enter) exited with rc={rc}"
+        elif trigger_name == "sigint":
+            assert rc in (0, 130), f"Live monitor (sigint) exited with unexpected rc={rc}"
+        elif trigger_name == "sighup":
+            assert rc in (0, 129, -signal.SIGHUP), f"Live monitor (sighup) exited with unexpected rc={rc}"
+        assert elapsed < 0.7, f"Live monitor ({trigger_name}) exit was slow ({elapsed:.3f}s)"
+        assert b"\x1b[?25h" in buf, f"Live monitor ({trigger_name}) did not restore cursor"
+        if hasattr(termios, "ECHOCTL"):
+            post_lflag = termios.tcgetattr(s_fd)[3]
+            assert (post_lflag & termios.ECHOCTL) != 0, f"Live monitor ({trigger_name}) did not restore ECHOCTL"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=2)
+        os.close(s_fd)
+        os.close(m_fd)
+
+run_live_case("enter", lambda m_fd, proc: os.write(m_fd, b"\r"))
+run_live_case("sigint", lambda m_fd, proc: os.write(m_fd, b"\x03"))
+run_live_case("sighup", lambda m_fd, proc: os.killpg(proc.pid, signal.SIGHUP))
+PY
+pass "piawg -stat -live PTY Enter, Ctrl+C (SIGINT), and SIGHUP instant exit with cursor & ECHOCTL restore"
+
+# 36g. Menu option 10) Traffic graphs with dynamic interface (awg0 & custom wg0), ascending IPv4 order incl. disabled peers, server/client graphs, q rejection, and empty-Enter cancel
+MENU_WG0_DIR="$TMP_ROOT/menu_wg0_dir"
+mkdir -p "$MENU_WG0_DIR/configs"
+cat > "$MENU_WG0_DIR/setupVars.conf" << 'EOF'
+PIAWG_IFACE=wg0
+PIAWG_SUBNET=10.8.9
+EOF
+cat > "$MENU_WG0_DIR/wg0.conf" << 'EOF'
+[Interface]
+Address = 10.8.9.1/24
+ListenPort = 51820
+PrivateKey = c2VydmVyX3ByaXZhdGVfa2V5XzAwMDAwMDAwMDAwMDAwMDE=
+
+### begin z_ten ###
+[Peer]
+PublicKey = eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eDE=
+AllowedIPs = 10.8.9.10/32
+### end z_ten ###
+
+#[disabled] ### begin m_three ###
+#[disabled] [Peer]
+#[disabled] PublicKey = eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eDI=
+#[disabled] AllowedIPs = 10.8.9.3/32
+#[disabled] ### end m_three ###
+
+### begin a_two ###
+[Peer]
+PublicKey = eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eDM=
+AllowedIPs = 10.8.9.2/32
+### end a_two ###
+EOF
+
+python3 - "$PIAWG_BIN" "$STAT_DIR" "$STAT_AWG" "$MENU_WG0_DIR" "$MOCK_AWG" << 'PY' || fail "menu option 10 Traffic graphs dynamic-interface PTY test failed"
+import os, pty, select, subprocess, sys, time
+
+piawg, awg0_dir, stat_awg, wg0_dir, mock_awg = sys.argv[1:6]
+
+def read_until(m_fd, proc, needle, buf, timeout=6.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if needle in buf:
+            return buf
+        r, _, _ = select.select([m_fd], [], [], 0.1)
+        if r:
+            try:
+                chunk = os.read(m_fd, 4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            buf += chunk
+        elif proc.poll() is not None:
+            break
+    raise AssertionError(f"Timed out waiting for {needle!r}; buffer:\n{buf.decode('utf-8', errors='replace')}")
+
+# Part A: Custom interface wg0 — verify zero hardcoded awg0, numeric IPv4 ordering, disabled peer tag, 0/client graphs, q rejection, empty-Enter cancel
+env_wg0 = os.environ.copy()
+env_wg0.update({
+    "NO_COLOR": "1",
+    "PIAWG_DIR": wg0_dir,
+    "PIAWG_NO_SUDO": "1",
+    "PIAWG_SKIP_SYNC": "1",
+    "REAL_AWG": mock_awg,
+})
+m_fd, s_fd = pty.openpty()
+proc = subprocess.Popen(
+    [piawg],
+    stdin=s_fd, stdout=s_fd, stderr=s_fd,
+    env=env_wg0, close_fds=True, start_new_session=True,
+)
+os.close(s_fd)
+buf = b""
+try:
+    buf = read_until(m_fd, proc, b"Select action (1-17, Enter to exit): ", buf)
+    menu_txt = buf.decode("utf-8", errors="replace")
+    assert "10) View traffic graphs            (-stat wg0|<client>)" in menu_txt, f"Dynamic wg0 missing in menu:\n{menu_txt}"
+    assert "awg0" not in menu_txt, f"Hardcoded awg0 leaked into wg0 menu:\n{menu_txt}"
+
+    # Enter option 10
+    buf = b""
+    os.write(m_fd, b"10\n")
+    buf = read_until(m_fd, proc, b"Select target (0 for wg0, Enter to cancel): ", buf)
+    sel_txt = buf.decode("utf-8", errors="replace")
+    assert "::: Traffic Graphs Target :::" in sel_txt, f"Missing target header:\n{sel_txt}"
+    assert "0) Server total (wg0)" in sel_txt, f"Missing dynamic wg0 server target:\n{sel_txt}"
+    assert "awg0" not in sel_txt, f"Hardcoded awg0 leaked into wg0 selector:\n{sel_txt}"
+
+    # Verify ascending numeric IPv4 order: .2 (a_two), .3 (m_three [disabled]), .10 (z_ten)
+    idx_1 = sel_txt.find("1) a_two (10.8.9.2)")
+    idx_2 = sel_txt.find("2) m_three (10.8.9.3) [disabled]")
+    idx_3 = sel_txt.find("3) z_ten (10.8.9.10)")
+    assert idx_1 != -1 and idx_2 != -1 and idx_3 != -1, f"Missing expected client entries:\n{sel_txt}"
+    assert idx_1 < idx_2 < idx_3, f"Clients not sorted in ascending numeric IPv4 order:\n{sel_txt}"
+
+    # Reject 'q' and out-of-range '9' and stay at target prompt
+    for bad in [b"q\n", b"9\n"]:
+        buf = b""
+        os.write(m_fd, bad)
+        buf = read_until(m_fd, proc, b"Select target (0 for wg0, Enter to cancel): ", buf)
+        t = buf.decode("utf-8", errors="replace")
+        assert "::: Error: Invalid selection." in t, f"Missing invalid error for {bad!r}:\n{t}"
+
+    # Empty Enter cancels cleanly back to main menu (no Press Enter pause)
+    buf = b""
+    os.write(m_fd, b"\n")
+    buf = read_until(m_fd, proc, b"Select action (1-17, Enter to exit): ", buf)
+    t = buf.decode("utf-8", errors="replace")
+    assert "::: Cancelled." in t, f"Missing Cancelled message:\n{t}"
+    assert "Press Enter to return to menu..." not in t, f"Cancel should return directly without pause:\n{t}"
+
+    # Pick 0 -> aggregated wg0 server graphs
+    buf = b""
+    os.write(m_fd, b"10\n")
+    buf = read_until(m_fd, proc, b"Select target (0 for wg0, Enter to cancel): ", buf)
+    buf = b""
+    os.write(m_fd, b"0\n")
+    buf = read_until(m_fd, proc, b"Press Enter to return to menu...", buf)
+    t = buf.decode("utf-8", errors="replace")
+    assert "::: Traffic History: wg0 (All Clients)" in t, f"Option 0 did not render wg0 aggregate graphs:\n{t}"
+
+    buf = b""
+    os.write(m_fd, b"\n")
+    buf = read_until(m_fd, proc, b"Select action (1-17, Enter to exit): ", buf)
+
+    # Pick 2 -> disabled client m_three graphs
+    buf = b""
+    os.write(m_fd, b"10\n")
+    buf = read_until(m_fd, proc, b"Select target (0 for wg0, Enter to cancel): ", buf)
+    buf = b""
+    os.write(m_fd, b"2\n")
+    buf = read_until(m_fd, proc, b"Press Enter to return to menu...", buf)
+    t = buf.decode("utf-8", errors="replace")
+    assert "::: Traffic History: m_three" in t, f"Option 2 did not render m_three graphs:\n{t}"
+
+    buf = b""
+    os.write(m_fd, b"\n")
+    buf = read_until(m_fd, proc, b"Select action (1-17, Enter to exit): ", buf)
+
+    # Exit main menu
+    os.write(m_fd, b"\n")
+    assert proc.wait(timeout=5) == 0
+finally:
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait(timeout=2)
+    os.close(m_fd)
+
+# Part B: awg0 interface — verify 0 renders awg0 aggregate graphs and 1 renders iphone graphs
+env_awg0 = os.environ.copy()
+env_awg0.update({
+    "NO_COLOR": "1",
+    "PIAWG_DIR": awg0_dir,
+    "PIAWG_NO_SUDO": "1",
+    "PIAWG_SKIP_SYNC": "1",
+    "REAL_AWG": stat_awg,
+})
+m_fd, s_fd = pty.openpty()
+proc = subprocess.Popen(
+    [piawg],
+    stdin=s_fd, stdout=s_fd, stderr=s_fd,
+    env=env_awg0, close_fds=True, start_new_session=True,
+)
+os.close(s_fd)
+buf = b""
+try:
+    buf = read_until(m_fd, proc, b"Select action (1-17, Enter to exit): ", buf)
+    buf = b""
+    os.write(m_fd, b"10\n")
+    buf = read_until(m_fd, proc, b"Select target (0 for awg0, Enter to cancel): ", buf)
+    t = buf.decode("utf-8", errors="replace")
+    assert "0) Server total (awg0)" in t, f"Missing awg0 server total:\n{t}"
+    buf = b""
+    os.write(m_fd, b"0\n")
+    buf = read_until(m_fd, proc, b"Press Enter to return to menu...", buf)
+    t = buf.decode("utf-8", errors="replace")
+    assert "::: Traffic History: awg0 (All Clients)" in t, f"Option 0 did not render awg0 aggregate graphs:\n{t}"
+    buf = b""
+    os.write(m_fd, b"\n")
+    buf = read_until(m_fd, proc, b"Select action (1-17, Enter to exit): ", buf)
+    os.write(m_fd, b"\n")
+    assert proc.wait(timeout=5) == 0
+finally:
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait(timeout=2)
+    os.close(m_fd)
+PY
+pass "menu option 10 Traffic graphs dynamic interface (wg0 & awg0), IPv4 ordering, disabled peers, q rejection & Enter cancel"
+
+# 42. Regression tests for code-review findings (C1, M1-M6 + guards)
+
+# 42a. C1: Interrupting multi-client -off and -r mid-batch still syncs the first peer via awg syncconf
+C1_DIR="$TMP_ROOT/c1_midbatch"
+mkdir -p "$C1_DIR/configs" "$C1_DIR/keys" "$C1_DIR/bin"
+PIAWG_ENTRYPOINT_INIT_ONLY=1 \
+PIAWG_DIR="$C1_DIR" \
+PIAWG_HOST="c1.example.com" \
+PIAWG_PORT="51820" \
+PIAWG_SUBNET="10.9.30.0/24" \
+REAL_AWG="$MOCK_AWG" \
+  "$ENTRYPOINT_BIN" >/dev/null
+PIAWG_DIR="$C1_DIR" "$PIAWG_BIN" -a c1a -y >/dev/null
+PIAWG_DIR="$C1_DIR" "$PIAWG_BIN" -a c1b -y >/dev/null
+
+C1_SYNC_LOG="$C1_DIR/syncconf.log"
+cat << EOF > "$C1_DIR/bin/awg"
+#!/bin/bash
+if [[ "\${1:-}" == "syncconf" ]]; then
+  echo "syncconf \$*" >> "$C1_SYNC_LOG"
+  exit 0
+fi
+exec "$MOCK_AWG" "\$@"
+EOF
+cat << 'EOF' > "$C1_DIR/bin/awg-quick"
+#!/bin/bash
+if [[ "${1:-}" == "strip" ]]; then
+  cat "${2:-}"
+  exit 0
+fi
+exit 0
+EOF
+cat << 'EOF' > "$C1_DIR/bin/ip"
+#!/bin/bash
+if [[ "${1:-}" == "link" && "${2:-}" == "show" ]]; then
+  exit 0
+fi
+exec /sbin/ip "$@" 2>/dev/null || exec /usr/sbin/ip "$@" 2>/dev/null || exit 0
+EOF
+chmod +x "$C1_DIR/bin/awg" "$C1_DIR/bin/awg-quick" "$C1_DIR/bin/ip"
+
+python3 - "$PIAWG_BIN" "$C1_DIR" "$C1_SYNC_LOG" << 'PY' || fail "C1 mid-batch interrupt sync regression test failed"
+import os, pty, select, signal, subprocess, sys, time
+
+piawg, c1_dir, sync_log = sys.argv[1:4]
+env = os.environ.copy()
+env.update({
+    "PIAWG_DIR": c1_dir,
+    "PIAWG_NO_SUDO": "1",
+    "PIAWG_SKIP_SYNC": "0",
+    "REAL_AWG": os.path.join(c1_dir, "bin", "awg"),
+    "AWG_QUICK": os.path.join(c1_dir, "bin", "awg-quick"),
+    "PATH": os.path.join(c1_dir, "bin") + ":" + env.get("PATH", ""),
+})
+
+def read_until(fd, proc, marker, buf=b"", timeout=8.0):
+    deadline = time.monotonic() + timeout
+    while marker not in buf:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise AssertionError(f"Timed out waiting for {marker!r}; got:\n{buf.decode('utf-8', 'replace')}")
+        r, _, _ = select.select([fd], [], [], min(0.2, rem))
+        if r:
+            try:
+                chunk = os.read(fd, 4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            buf += chunk
+        elif proc.poll() is not None:
+            break
+    assert marker in buf, f"Process exited before {marker!r}; got:\n{buf.decode('utf-8', 'replace')}"
+    return buf
+
+def run_midbatch_sigint(args, first_prompt, second_prompt):
+    m_fd, s_fd = pty.openpty()
+    proc = subprocess.Popen(
+        [piawg] + args,
+        stdin=s_fd, stdout=s_fd, stderr=s_fd,
+        env=env, close_fds=True, start_new_session=True,
+    )
+    os.close(s_fd)
+    buf = b""
+    try:
+        buf = read_until(m_fd, proc, first_prompt, buf)
+        os.write(m_fd, b"y\n")
+        buf = read_until(m_fd, proc, second_prompt, buf)
+        # Interrupt mid-batch with Ctrl+C (SIGINT)
+        os.write(m_fd, b"\x03")
+        proc.wait(timeout=5)
+    finally:
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait(timeout=2)
+        os.close(m_fd)
+
+# 1) -off c1a c1b: confirm c1a, Ctrl+C on c1b -> syncconf must have run for c1a
+run_midbatch_sigint(
+    ["-off", "c1a", "c1b"],
+    b"Confirm you want to disable c1a? [y/N] ",
+    b"Confirm you want to disable c1b? [y/N] ",
+)
+assert os.path.isfile(sync_log), "C1 (-off): syncconf was never invoked before mid-batch SIGINT"
+lines_after_off = [l for l in open(sync_log).read().splitlines() if l.strip()]
+assert len(lines_after_off) == 1, f"C1 (-off): expected 1 syncconf call, got {lines_after_off}"
+conf_txt = open(os.path.join(c1_dir, "awg0.conf")).read()
+assert "#[disabled] ### begin c1a ###" in conf_txt, "C1 (-off): c1a not disabled"
+assert "### begin c1b ###" in conf_txt and "#[disabled] ### begin c1b ###" not in conf_txt, "C1 (-off): c1b unexpectedly disabled"
+
+# 2) -r c1a c1b: confirm c1a, Ctrl+C on c1b -> syncconf must have run again for c1a removal
+run_midbatch_sigint(
+    ["-r", "c1a", "c1b"],
+    b"Do you really want to delete c1a? [y/N] ",
+    b"Do you really want to delete c1b? [y/N] ",
+)
+lines_after_rm = [l for l in open(sync_log).read().splitlines() if l.strip()]
+assert len(lines_after_rm) == 2, f"C1 (-r): expected 2 total syncconf calls, got {lines_after_rm}"
+conf_txt2 = open(os.path.join(c1_dir, "awg0.conf")).read()
+assert "c1a" not in conf_txt2, "C1 (-r): c1a still in awg0.conf"
+assert "### begin c1b ###" in conf_txt2, "C1 (-r): c1b unexpectedly removed"
+PY
+pass "C1: mid-batch SIGINT on -off and -r still invokes awg syncconf for already-mutated peer"
+
+# 42b. M1 + -sync -ipv6 -y guard: client conf update failure leaves server conf untouched
+M1_DIR="$TMP_ROOT/m1_ipv6_fault"
+mkdir -p "$M1_DIR/configs" "$M1_DIR/keys"
+PIAWG_ENTRYPOINT_INIT_ONLY=1 \
+PIAWG_DIR="$M1_DIR" \
+PIAWG_HOST="m1.example.com" \
+PIAWG_PORT="51820" \
+PIAWG_SUBNET="10.9.31.0/24" \
+PIAWG_IPV6_BLOCK="0" \
+REAL_AWG="$MOCK_AWG" \
+  "$ENTRYPOINT_BIN" >/dev/null
+PIAWG_DIR="$M1_DIR" "$PIAWG_BIN" -a faultcli -y >/dev/null
+# Enable IPv6 ULA on server conf
+sed -i 's|^Address = 10.9.31.1/24$|Address = 10.9.31.1/24, fd42:abcd:ef01::1/64|' "$M1_DIR/awg0.conf"
+
+# Guard: -sync -ipv6 -y without -all or <client> must fail non-zero
+if bad_y_out=$(PIAWG_DIR="$M1_DIR" "$PIAWG_BIN" -sync -ipv6 -y 2>&1); then
+  fail "-sync -ipv6 -y without target should exit non-zero: $bad_y_out"
+fi
+echo "$bad_y_out" | grep -q "Option -y requires -all or a specific <client> target" || fail "-sync -ipv6 -y missing error msg: $bad_y_out"
+
+# Fault injection: point PIAWG_EXPORT_DIR to a symlink so update_client_conf_ipv6 fails during export
+mkdir -p "$M1_DIR/real_export"
+ln -s "$M1_DIR/real_export" "$M1_DIR/symlink_export"
+cp "$M1_DIR/awg0.conf" "$M1_DIR/awg0.conf.before"
+cp "$M1_DIR/configs/faultcli.conf" "$M1_DIR/faultcli.conf.before"
+m1_out=$(PIAWG_DIR="$M1_DIR" PIAWG_EXPORT_DIR="$M1_DIR/symlink_export" "$PIAWG_BIN" -sync -ipv6 faultcli 2>&1 || true)
+echo "$m1_out" | grep -q "Failed to update" || fail "M1: expected client conf update failure message: $m1_out"
+diff -u "$M1_DIR/awg0.conf.before" "$M1_DIR/awg0.conf" || fail "M1: server awg0.conf was mutated despite client conf update failure"
+diff -u "$M1_DIR/faultcli.conf.before" "$M1_DIR/configs/faultcli.conf" || fail "M1: client conf was left partially mutated on failure"
+pass "M1 & guard: -sync -ipv6 -y target guard + client failure leaves server & client configs untouched"
+
+# 42c. M3 & M4: PiVPN import with missing wg0.conf PrivateKey (fallback to keys/server_priv) & legacy #DISABLED# peers
+M34_DIR="$TMP_ROOT/m34_pivpn"
+mkdir -p "$M34_DIR/backups" "$M34_DIR/keys" "$M34_DIR/configs"
+PIAWG_ENTRYPOINT_INIT_ONLY=1 \
+PIAWG_DIR="$M34_DIR" \
+PIAWG_HOST="m34.example.com" \
+PIAWG_PORT="51820" \
+PIAWG_SUBNET="10.9.32.0/24" \
+REAL_AWG="$MOCK_AWG" \
+  "$ENTRYPOINT_BIN" >/dev/null
+
+python3 - "$M34_DIR/backups" << 'PY'
+import io, os, sys, tarfile
+
+bdir = sys.argv[1]
+
+def make_tgz(name, entries):
+    with tarfile.open(os.path.join(bdir, name), "w:gz") as tf:
+        for arcname, content in entries:
+            ti = tarfile.TarInfo(arcname)
+            data = content.encode("utf-8")
+            ti.size = len(data)
+            ti.mode = 0o600
+            tf.addfile(ti, io.BytesIO(data))
+
+# Archive 1: wg0.conf lacks PrivateKey, keys/server_priv provides it; includes both legacy #DISABLED# formats
+wg0_m34 = """[Interface]
+Address = 10.6.40.1/24
+ListenPort = 51820
+
+### begin active1 ###
+[Peer]
+PublicKey = pubActive1000000000000000000000000000000000=
+AllowedIPs = 10.6.40.2/32
+### end active1 ###
+
+#DISABLED# ### begin old.dis1 ###
+#DISABLED# [Peer]
+#DISABLED# PublicKey = pubDis1000000000000000000000000000000000000=
+#DISABLED# AllowedIPs = 10.6.40.3/32
+#DISABLED# ### end old.dis1 ###
+
+# [DISABLED] old.dis2
+#DISABLED# [Peer]
+#DISABLED# PublicKey = pubDis2000000000000000000000000000000000000=
+#DISABLED# AllowedIPs = 10.6.40.4/32
+"""
+make_tgz("pivpn-m34.tgz", [
+    ("etc/wireguard/wg0.conf", wg0_m34),
+    ("etc/wireguard/keys/server_priv", "M34SERVERPRIVKEY000000000000000000000000000=\n"),
+    ("etc/wireguard/keys/server_pub", "M34SERVERPUBKEY0000000000000000000000000000=\n"),
+    ("etc/wireguard/configs/active1.conf", "[Interface]\nPrivateKey = k1\nAddress = 10.6.40.2/24\nDNS = 1.1.1.1\n\n[Peer]\nPublicKey = spub\nEndpoint = m34.example.com:51820\nAllowedIPs = 0.0.0.0/0\n"),
+    ("etc/wireguard/configs/old.dis1.conf", "[Interface]\nPrivateKey = k2\nAddress = 10.6.40.3/24\nDNS = 1.1.1.1\n\n[Peer]\nPublicKey = spub\nEndpoint = m34.example.com:51820\nAllowedIPs = 0.0.0.0/0\n"),
+    ("etc/wireguard/configs/old.dis2.conf", "[Interface]\nPrivateKey = k3\nAddress = 10.6.40.4/24\nDNS = 1.1.1.1\n\n[Peer]\nPublicKey = spub\nEndpoint = m34.example.com:51820\nAllowedIPs = 0.0.0.0/0\n"),
+])
+
+# Archive 2: wg0.conf lacks PrivateKey AND keys/server_priv is empty -> must fail validation
+make_tgz("pivpn-nopriv.tgz", [
+    ("etc/wireguard/wg0.conf", "[Interface]\nAddress = 10.6.40.1/24\nListenPort = 51820\n"),
+    ("etc/wireguard/keys/server_priv", "   \n"),
+])
+PY
+
+# Empty server_priv + missing PrivateKey must fail cleanly
+if nopriv_out=$(PIAWG_DIR="$M34_DIR" PIAWG_BACKUP_DIR="$M34_DIR/backups" "$PIAWG_BIN" -rs "pivpn-nopriv.tgz" -y 2>&1); then
+  fail "M3: PiVPN import with empty server_priv and missing PrivateKey should have failed: $nopriv_out"
+fi
+echo "$nopriv_out" | grep -q "missing PrivateKey" || fail "M3: missing expected validation error: $nopriv_out"
+
+# Valid fallback server_priv + legacy #DISABLED# peers
+m34_out=$(PIAWG_DIR="$M34_DIR" PIAWG_BACKUP_DIR="$M34_DIR/backups" "$PIAWG_BIN" -rs "pivpn-m34.tgz" -y 2>&1)
+grep -q "^PrivateKey = M34SERVERPRIVKEY000000000000000000000000000=$" "$M34_DIR/awg0.conf" || fail "M3: PrivateKey was not injected from keys/server_priv"
+grep -q "^#\[disabled\] ### begin old_dis1 ###$" "$M34_DIR/awg0.conf" || fail "M4: #DISABLED# ### begin old.dis1 ### not normalized/renamed"
+grep -q "^# \[DISABLED\] old_dis2$" "$M34_DIR/awg0.conf" || fail "M4: # [DISABLED] old.dis2 not renamed"
+m34_list=$(PIAWG_DIR="$M34_DIR" "$PIAWG_BIN" -l 2>&1)
+echo "$m34_list" | grep -q "old_dis1" || fail "M4: old_dis1 not visible in piawg -l: $m34_list"
+echo "$m34_list" | grep -q "old_dis2" || fail "M4: old_dis2 not visible in piawg -l: $m34_list"
+m34_off=$(PIAWG_DIR="$M34_DIR" "$PIAWG_BIN" -off -v 2>&1)
+echo "$m34_off" | grep -q "old_dis1" || fail "M4: old_dis1 not listed as disabled: $m34_off"
+echo "$m34_off" | grep -q "old_dis2" || fail "M4: old_dis2 not listed as disabled: $m34_off"
+pass "M3 & M4: PiVPN import server_priv injection, empty-key rejection & legacy #DISABLED# peers"
+
+# 42d. M5 & M6: render_live() restores signal handlers and safely closes wakeup pipe without FD errors
+python3 - "$ROOT_DIR/bin/piawg-stat" "$C1_DIR" "$MOCK_AWG" << 'PY' || fail "M5/M6 render_live teardown test failed"
+import importlib.machinery, importlib.util, os, signal, sys
+
+stat_path, c1_dir, mock_awg = sys.argv[1:4]
+loader = importlib.machinery.SourceFileLoader("piawg_stat_mod", stat_path)
+spec = importlib.util.spec_from_loader("piawg_stat_mod", loader)
+mod = importlib.util.module_from_spec(spec)
+loader.exec_module(mod)
+
+sentinel_int = lambda s, f: None
+sentinel_term = lambda s, f: None
+orig_int = signal.signal(signal.SIGINT, sentinel_int)
+orig_term = signal.signal(signal.SIGTERM, sentinel_term)
+try:
+    mod.render_live(
+        db_path=os.path.join(c1_dir, "traffic.db"),
+        conf_path=os.path.join(c1_dir, "awg0.conf"),
+        awg_bin=mock_awg,
+        iface="awg0",
+        max_frames=1,
+        interval=0.1,
+    )
+    assert signal.getsignal(signal.SIGINT) is sentinel_int, "M5: SIGINT handler not restored after render_live()"
+    assert signal.getsignal(signal.SIGTERM) is sentinel_term, "M5: SIGTERM handler not restored after render_live()"
+finally:
+    signal.signal(signal.SIGINT, orig_int)
+    signal.signal(signal.SIGTERM, orig_term)
+PY
+pass "M5 & M6: render_live() restores signal handlers & tears down wakeup pipe/termios cleanly"
+
+# 43. Scoped firewall rules: canonical CIDR, ordering, coexistence/PostDown safety, idempotency, legacy upgrade & piawg -d
+SCOPE_DIR="$TMP_ROOT/scoped_fw"
+SCOPE_BIN="$TMP_ROOT/scoped_fw_bin"
+SCOPE_STATE="$TMP_ROOT/scoped_fw_state.json"
+mkdir -p "$SCOPE_DIR" "$SCOPE_BIN"
+
+cat > "$SCOPE_BIN/iptables" << 'PYEOF'
+#!/usr/bin/env python3
+import json, os, sys
+
+state_file = os.environ["SCOPE_IPT_STATE"]
+if os.path.exists(state_file):
+    with open(state_file, "r", encoding="utf-8") as f:
+        state = json.load(f)
+else:
+    state = {"filter": {"FORWARD": []}, "nat": {"POSTROUTING": []}}
+
+args = sys.argv[1:]
+table = "filter"
+i = 0
+if len(args) >= 2 and args[0] == "-t":
+    table = args[1]
+    args = args[2:]
+
+if not args:
+    sys.exit(1)
+
+op = args[0]
+if op == "-S":
+    chain = args[1] if len(args) > 1 else None
+    tbl = state.get(table, {})
+    chains = [chain] if chain else list(tbl.keys())
+    for ch in chains:
+        for r in tbl.get(ch, []):
+            print(f"-A {ch} {r}")
+    sys.exit(0)
+
+if op not in ("-C", "-I", "-A", "-D") or len(args) < 2:
+    sys.exit(0)
+
+chain = args[1]
+rest = args[2:]
+pos = None
+if op == "-I" and rest and rest[0].isdigit():
+    pos = int(rest[0])
+    rest = rest[1:]
+
+# Normalize rule representation (-p tcp -> -p tcp -m tcp, just like real iptables -S)
+norm_tokens = []
+k = 0
+while k < len(rest):
+    tok = rest[k]
+    norm_tokens.append(tok)
+    if tok == "-p" and k + 1 < len(rest) and rest[k + 1] == "tcp":
+        norm_tokens.append("tcp")
+        if not (k + 3 < len(rest) and rest[k + 2] == "-m" and rest[k + 3] == "tcp"):
+            norm_tokens.extend(["-m", "tcp"])
+        k += 2
+        continue
+    k += 1
+rule = " ".join(norm_tokens)
+
+tbl = state.setdefault(table, {})
+lst = tbl.setdefault(chain, [])
+
+if op == "-C":
+    sys.exit(0 if rule in lst else 1)
+elif op == "-I":
+    idx = 0 if pos is None else max(0, min(pos - 1, len(lst)))
+    lst.insert(idx, rule)
+elif op == "-A":
+    lst.append(rule)
+elif op == "-D":
+    if rule in lst:
+        lst.remove(rule)
+    else:
+        sys.exit(1)
+
+with open(state_file, "w", encoding="utf-8") as f:
+    json.dump(state, f)
+sys.exit(0)
+PYEOF
+chmod +x "$SCOPE_BIN/iptables"
+
+# Copy auxiliary mocks for piawg -d
+cp "$OBFS_BIN/awg" "$OBFS_BIN/ip" "$OBFS_BIN/ss" "$OBFS_BIN/sysctl" "$OBFS_BIN/pgrep" "$OBFS_BIN/systemctl" "$SCOPE_BIN/"
+
+# A. Fresh init with host IP (.1/24) in PIAWG_SUBNET and host IP (.50/24) in PIAWG_LAN_BYPASS
+PIAWG_ENTRYPOINT_INIT_ONLY=1 \
+PIAWG_DIR="$SCOPE_DIR" \
+PIAWG_IFACE="awg0" \
+PIAWG_HOST="scoped.example.com" \
+PIAWG_SUBNET="10.125.33.1/24" \
+PIAWG_EGRESS_DEV="eth0" \
+PIAWG_LAN_BYPASS="192.168.1.50/24" \
+PIAWG_IPV6_BLOCK="0" \
+REAL_AWG="$MOCK_AWG" \
+  "$ENTRYPOINT_BIN" >/dev/null
+
+# Verify canonical CIDRs and scoped flags in awg0.conf
+grep -q -- "-o %i -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT" "$SCOPE_DIR/awg0.conf" || fail "scoped_fw: missing -o %i RELATED,ESTABLISHED"
+grep -q -- "-s 10.125.33.0/24 -o eth0 -j MASQUERADE" "$SCOPE_DIR/awg0.conf" || fail "scoped_fw: missing canonical -s 10.125.33.0/24 MASQUERADE"
+! grep -q -- "-s 10.125.33.1/24" "$SCOPE_DIR/awg0.conf" || fail "scoped_fw: non-canonical host IP .1/24 leaked into PostUp/PostDown"
+grep -q -- "-s 10.125.33.0/24 -d 192.168.1.0/24 -j RETURN" "$SCOPE_DIR/awg0.conf" || fail "scoped_fw: LAN_BYPASS RETURN not canonicalized/scoped"
+grep -q -- "-i %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu" "$SCOPE_DIR/awg0.conf" || fail "scoped_fw: missing -i %i TCPMSS"
+grep -q -- "-o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu" "$SCOPE_DIR/awg0.conf" || fail "scoped_fw: missing -o %i TCPMSS"
+
+# B. Coexistence + Ordering + Idempotency + piawg -d
+# Pre-seed unrelated unscoped rules AND a second interface (awg99, 10.250.250.0/24)
+SCOPE_IPT_STATE="$SCOPE_STATE" PATH="$SCOPE_BIN:$PATH" bash -c '
+  set -e
+  iptables -A FORWARD -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+  iptables -A FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+  iptables -t nat -A POSTROUTING -o eth0 -j MASQUERADE
+  iptables -A FORWARD -i awg99 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+  iptables -A FORWARD -o awg99 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+  iptables -A FORWARD -i awg99 -j ACCEPT
+  iptables -A FORWARD -o awg99 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+  iptables -t nat -A POSTROUTING -s 10.250.250.0/24 -o eth0 -j MASQUERADE
+'
+
+run_conf_hook() {
+  local conf="$1" hook="$2" iface="$3"
+  local line cmd
+  while IFS= read -r line; do
+    cmd="${line#*=}"
+    cmd="${cmd//%i/$iface}"
+    SCOPE_IPT_STATE="$SCOPE_STATE" PATH="$SCOPE_BIN:$PATH" bash -c "$cmd"
+  done < <(grep -E "^${hook}[[:space:]]*=" "$conf")
+}
+
+# Run awg0 PostUp TWICE (simulating repeated startup / idempotency check)
+run_conf_hook "$SCOPE_DIR/awg0.conf" "PostUp" "awg0"
+run_conf_hook "$SCOPE_DIR/awg0.conf" "PostUp" "awg0"
+
+# Verify exact 1x counts, ordering (TCPMSS before ACCEPT, RETURN before MASQUERADE), and coexistence
+python3 - "$SCOPE_STATE" << 'PY' || fail "scoped_fw: ordering/idempotency check failed"
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    st = json.load(f)
+
+fwd = st["filter"]["FORWARD"]
+nat = st["nat"]["POSTROUTING"]
+
+mss_in = "-i awg0 -p tcp -m tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu"
+mss_out = "-o awg0 -p tcp -m tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu"
+acc_in = "-i awg0 -j ACCEPT"
+acc_rel = "-o awg0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT"
+ret_rule = "-s 10.125.33.0/24 -d 192.168.1.0/24 -j RETURN"
+masq_rule = "-s 10.125.33.0/24 -o eth0 -j MASQUERADE"
+
+for r in (mss_in, mss_out, acc_in, acc_rel):
+    assert fwd.count(r) == 1, f"Expected 1x '{r}' in FORWARD, got {fwd.count(r)}: {fwd}"
+for r in (ret_rule, masq_rule):
+    assert nat.count(r) == 1, f"Expected 1x '{r}' in POSTROUTING, got {nat.count(r)}: {nat}"
+
+assert fwd.index(mss_in) < fwd.index(acc_in) and fwd.index(mss_in) < fwd.index(acc_rel), f"TCPMSS -i not ahead of ACCEPT: {fwd}"
+assert fwd.index(mss_out) < fwd.index(acc_in) and fwd.index(mss_out) < fwd.index(acc_rel), f"TCPMSS -o not ahead of ACCEPT: {fwd}"
+assert nat.index(ret_rule) < nat.index(masq_rule), f"LAN_BYPASS RETURN not ahead of MASQUERADE: {nat}"
+PY
+
+# Verify piawg -d passes against the new scoped rules
+cp "$SCOPE_DIR/awg0.conf" "$OBFS_LIVE_CONF"
+scope_dbg_out=$(
+  SCOPE_IPT_STATE="$SCOPE_STATE" PATH="$SCOPE_BIN:$PATH" OBFS_LIVE_CONF="$OBFS_LIVE_CONF" \
+  PIAWG_DIR="$SCOPE_DIR" REAL_AWG="$SCOPE_BIN/awg" "$PIAWG_BIN" -d 2>&1
+) || fail "scoped_fw: piawg -d failed: $scope_dbg_out"
+echo "$scope_dbg_out" | grep -q "NAT Masquerade/SNAT rule detected (scoped: 10.125.33.0/24)" || fail "scoped_fw: piawg -d missing scoped NAT OK (got: $scope_dbg_out)"
+echo "$scope_dbg_out" | grep -q "Scoped FORWARD & bidirectional TCPMSS rules active (awg0)" || fail "scoped_fw: piawg -d missing scoped FORWARD/TCPMSS OK (got: $scope_dbg_out)"
+echo "$scope_dbg_out" | grep -q "All core checks passed!" || fail "scoped_fw: piawg -d did not pass all core checks (got: $scope_dbg_out)"
+
+# Run awg0 PostDown -> awg0 rules must be completely gone, pre-existing unscoped + awg99 rules 100% intact
+run_conf_hook "$SCOPE_DIR/awg0.conf" "PostDown" "awg0"
+
+python3 - "$SCOPE_STATE" << 'PY' || fail "scoped_fw: PostDown coexistence check failed"
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    st = json.load(f)
+
+fwd = st["filter"]["FORWARD"]
+nat = st["nat"]["POSTROUTING"]
+
+for r in fwd:
+    assert "awg0" not in r, f"awg0 rule lingered in FORWARD after PostDown: {r}"
+for r in nat:
+    assert "10.125.33.0/24" not in r, f"awg0 subnet rule lingered in POSTROUTING after PostDown: {r}"
+
+expected_fwd = [
+    "-m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT",
+    "-p tcp -m tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu",
+    "-i awg99 -p tcp -m tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu",
+    "-o awg99 -p tcp -m tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu",
+    "-i awg99 -j ACCEPT",
+    "-o awg99 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT",
+]
+expected_nat = [
+    "-o eth0 -j MASQUERADE",
+    "-s 10.250.250.0/24 -o eth0 -j MASQUERADE",
+]
+assert fwd == expected_fwd, f"Pre-existing FORWARD rules were disturbed!\nGot:      {fwd}\nExpected: {expected_fwd}"
+assert nat == expected_nat, f"Pre-existing POSTROUTING rules were disturbed!\nGot:      {nat}\nExpected: {expected_nat}"
+PY
+
+# C. Legacy unscoped awg0.conf upgrade via sync_existing_server_conf (without PIAWG_LAN_BYPASS in env)
+LEGACY_UPG_DIR="$TMP_ROOT/scoped_legacy_upg"
+mkdir -p "$LEGACY_UPG_DIR/keys" "$LEGACY_UPG_DIR/configs"
+echo "sPRIVATEKEY0000000000000000000000000000000=" > "$LEGACY_UPG_DIR/keys/server_priv"
+echo "sPUBLICKEY00000000000000000000000000000000=" > "$LEGACY_UPG_DIR/keys/server_pub"
+cat > "$LEGACY_UPG_DIR/awg0.conf" << 'EOF'
+[Interface]
+Address = 10.125.33.1/24
+ListenPort = 51820
+MTU = 1380
+PrivateKey = sPRIVATEKEY0000000000000000000000000000000=
+
+PostUp = iptables -I FORWARD -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT; iptables -I FORWARD -i %i -j ACCEPT; iptables -t nat -I POSTROUTING -s 10.125.33.0/24 -d 192.168.10.0/24 -j RETURN; iptables -t nat -A POSTROUTING -o eth0 -j MASQUERADE
+PostDown = iptables -D FORWARD -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT; iptables -D FORWARD -i %i -j ACCEPT; iptables -t nat -D POSTROUTING -s 10.125.33.0/24 -d 192.168.10.0/24 -j RETURN; iptables -t nat -D POSTROUTING -o eth0 -j MASQUERADE
+PostUp = iptables -I FORWARD 1 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+PostDown = iptables -D FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+EOF
+chmod 600 "$LEGACY_UPG_DIR/awg0.conf"
+
+env -u PIAWG_LAN_BYPASS PIAWG_ENTRYPOINT_INIT_ONLY=1 PIAWG_DIR="$LEGACY_UPG_DIR" PIAWG_EGRESS_DEV="eth0" PIAWG_IPV6_BLOCK="0" REAL_AWG="$MOCK_AWG" \
+  "$ENTRYPOINT_BIN" >/dev/null
+
+grep -q -- "-o %i -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT" "$LEGACY_UPG_DIR/awg0.conf" || fail "legacy_upg: RELATED,ESTABLISHED not upgraded"
+grep -q -- "-s 10.125.33.0/24 -d 192.168.10.0/24 -j RETURN" "$LEGACY_UPG_DIR/awg0.conf" || fail "legacy_upg: LAN_BYPASS RETURN lost during upgrade"
+grep -q -- "-s 10.125.33.0/24 -o eth0 -j MASQUERADE" "$LEGACY_UPG_DIR/awg0.conf" || fail "legacy_upg: MASQUERADE not upgraded"
+grep -q -- "-i %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu" "$LEGACY_UPG_DIR/awg0.conf" || fail "legacy_upg: -i %i TCPMSS not upgraded"
+grep -q -- "-o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu" "$LEGACY_UPG_DIR/awg0.conf" || fail "legacy_upg: -o %i TCPMSS not upgraded"
+[[ "$(grep -c 'MASQUERADE' "$LEGACY_UPG_DIR/awg0.conf")" == "2" ]] || fail "legacy_upg: unexpected MASQUERADE line count"
+[[ "$(grep -c -- '--clamp-mss-to-pmtu' "$LEGACY_UPG_DIR/awg0.conf")" == "2" ]] || fail "legacy_upg: unexpected TCPMSS line count"
+
+# D. Backup & restore accepts new scoped -C || -I/-A and while -D hooks without -force
+PIAWG_DIR="$SCOPE_DIR" PIAWG_BACKUP_DIR="$SCOPE_DIR/backups" "$PIAWG_BIN" -bk >/dev/null
+scope_bk=$(ls -1 "$SCOPE_DIR/backups"/*.tgz | head -n1)
+PIAWG_DIR="$SCOPE_DIR" PIAWG_BACKUP_DIR="$SCOPE_DIR/backups" "$PIAWG_BIN" -rs "$(basename "$scope_bk")" -y >/dev/null
+pass "scoped firewall rules: canonical CIDR, ordering, coexistence PostDown safety, idempotency, legacy upgrade, piawg -d & backup/restore"
 
 echo ""
 echo "ALL DOCKER TESTS PASSED!"
