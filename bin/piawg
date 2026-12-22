@@ -1692,16 +1692,7 @@ if cmd == "lockout-status":
         print("lockout_risk")
     sys.exit(0)
 
-if cmd == "overview":
-    default_pol, _, rules_map = load_lan_conf(strict=False)
-    priv_nets = get_private_v4_nets()
-    peers = sort_peers(parse_server_peers())
-
-    if default_pol == "deny":
-        print("Default Policy: deny (WAN-only)")
-    else:
-        print("Default Policy: allow (isolation paused)")
-
+def collect_internal_dns(peers, priv_nets):
     internal_dns_all = []
     if peers:
         for p in peers:
@@ -1719,6 +1710,69 @@ if cmd == "overview":
             tok = f"{d}:53"
             if tok not in internal_dns_all:
                 internal_dns_all.append(tok)
+    return internal_dns_all
+
+if cmd == "summary":
+    default_pol, _, rules_map = load_lan_conf(strict=False)
+    priv_nets = get_private_v4_nets()
+    peers = sort_peers(parse_server_peers())
+    internal_dns_all = collect_internal_dns(peers, priv_nets)
+    dns_str = ", ".join(internal_dns_all) if internal_dns_all else "none"
+
+    disabled_count = sum(1 for p in peers if p["status"] == "disabled")
+    enabled_peers = [p for p in peers if p["status"] != "disabled"]
+
+    if default_pol == "deny":
+        full_cnt = 0
+        lim_cnt = 0
+        wan_cnt = 0
+        for p in enabled_peers:
+            entry = rules_map.get(p["name"])
+            if not entry:
+                wan_cnt += 1
+            elif entry["mode"] == "full":
+                full_cnt += 1
+            else:
+                lim_cnt += 1
+        parts = [
+            "Policy: deny (WAN-only)",
+            f"DNS (internal): {dns_str}",
+            f"Full: {full_cnt}",
+            f"Limited: {lim_cnt}",
+            f"WAN-only: {wan_cnt}",
+        ]
+    else:
+        saved_full = sum(1 for p in peers if (rules_map.get(p["name"]) or {}).get("mode") == "full")
+        saved_lim = sum(1 for p in peers if (rules_map.get(p["name"]) or {}).get("mode") == "limited")
+        open_str = f"Open: {len(enabled_peers)}"
+        saved_parts = []
+        if saved_full:
+            saved_parts.append(f"{saved_full} full")
+        if saved_lim:
+            saved_parts.append(f"{saved_lim} limited")
+        if saved_parts:
+            open_str += f" (saved: {', '.join(saved_parts)})"
+        parts = [
+            "Policy: allow (isolation paused)",
+            f"DNS (internal): {dns_str}",
+            open_str,
+        ]
+    if disabled_count:
+        parts.append(f"Disabled: {disabled_count}")
+    print(" | ".join(parts))
+    sys.exit(0)
+
+if cmd == "overview":
+    default_pol, _, rules_map = load_lan_conf(strict=False)
+    priv_nets = get_private_v4_nets()
+    peers = sort_peers(parse_server_peers())
+
+    if default_pol == "deny":
+        print("Default Policy: deny (WAN-only)")
+    else:
+        print("Default Policy: allow (isolation paused)")
+
+    internal_dns_all = collect_internal_dns(peers, priv_nets)
 
     print(f"DNS (internal): {', '.join(internal_dns_all) if internal_dns_all else 'none'}")
     print("")
@@ -2358,19 +2412,21 @@ cmd_lan_interactive() {
 
   while true; do
     echo ""
+    echo "::: LAN Access Management :::"
+    run_lan_engine summary
     cat << 'LAN_MENU'
-::: LAN Access Management :::
-  1) Grant full LAN access          (-full)
-  2) Allow specific IP/CIDR/port    (-allow)
-  3) Remove allowed target          (-deny)
-  4) Reset client to WAN-only       (-reset)
-  5) View client LAN details        (<client>)
-  6) Switch default policy          (-default)
+  1) Show all clients
+  2) Inspect client details         (<client>)
+  3) Grant full LAN access          (-full)
+  4) Allow specific IP/port         (-allow)
+  5) Remove allowed target          (-deny)
+  6) Reset client to WAN-only       (-reset)
+  7) Toggle default policy          (-default)
 
 LAN_MENU
     while true; do
       choice=""
-      if ! read -e -r -p "Select action (1-6, Enter to exit): " choice; then
+      if ! read -e -r -p "Select action (1-7, Enter to exit): " choice; then
         echo ""
         return 0
       fi
@@ -2379,9 +2435,9 @@ LAN_MENU
         return 0
       fi
       case "$choice" in
-        1|2|3|4|5|6) break ;;
+        1|2|3|4|5|6|7) break ;;
         *)
-          err "Invalid selection. Enter 1-6 (or Enter to exit)."
+          err "Invalid selection. Enter 1-7 (or Enter to exit)."
           ;;
       esac
     done
@@ -2389,11 +2445,20 @@ LAN_MENU
     echo ""
     case "$choice" in
       1)
+        run_lan_engine overview
+        ;;
+      2)
+        if _lan_pick_single_client chosen_client "Select client to inspect (Enter to cancel): "; then
+          echo ""
+          "$0" -lan "$chosen_client" || true
+        fi
+        ;;
+      3)
         if _lan_pick_single_client chosen_client "Select client for full LAN access (Enter to cancel): "; then
           "$0" -lan -full "$chosen_client" || true
         fi
         ;;
-      2)
+      4)
         if _lan_pick_single_client chosen_client "Select client to add allowed LAN target(s) (Enter to cancel): "; then
           raw_line=""
           if ! read -e -r -p "Enter target(s) (e.g. 192.168.1.50, 192.168.2.0/24, 192.168.1.50:8096/tcp; Enter to cancel): " raw_line; then
@@ -2409,7 +2474,7 @@ LAN_MENU
           fi
         fi
         ;;
-      3)
+      5)
         if _lan_pick_single_client chosen_client "Select client to remove LAN target(s) (Enter to cancel): "; then
           local -a cur_t=()
           mapfile -t cur_t < <(run_lan_engine client-targets "$chosen_client")
@@ -2451,18 +2516,12 @@ LAN_MENU
           fi
         fi
         ;;
-      4)
+      6)
         if _lan_pick_single_client chosen_client "Select client to reset to WAN-only (Enter to cancel): "; then
           "$0" -lan -reset "$chosen_client" || true
         fi
         ;;
-      5)
-        if _lan_pick_single_client chosen_client "Select client to view details (Enter to cancel): "; then
-          echo ""
-          "$0" -lan "$chosen_client" || true
-        fi
-        ;;
-      6)
+      7)
         echo "  1) deny  — Zero Trust WAN-only by default (enforces saved rules)"
         echo "  2) allow — Pause LAN isolation globally (preserves saved rules)"
         pol_pick=""
@@ -2479,9 +2538,6 @@ LAN_MENU
         esac
         ;;
     esac
-
-    echo ""
-    run_lan_engine overview
   done
 }
 
@@ -2563,9 +2619,10 @@ LAN_HELP
       exit 1
     fi
     if (( ${#pos_args[@]} == 0 )); then
-      run_lan_engine overview
       if [[ -t 0 && -t 1 ]]; then
         cmd_lan_interactive
+      else
+        run_lan_engine overview
       fi
       return 0
     elif (( ${#pos_args[@]} == 1 )); then

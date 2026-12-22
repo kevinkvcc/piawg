@@ -5990,7 +5990,7 @@ run_lan_v2 -rs pivpn-m34.tgz -y -force >/dev/null
 # Restore back to v2_bk for PTY & completion checks
 run_lan_v2 -rs "$(basename "$v2_bk")" -y -force >/dev/null
 
-# Interactive PTY test for `piawg -lan` submenu (overview shown first, q rejected, view detail, Enter exits cleanly)
+# Interactive PTY test for `piawg -lan` submenu (compact 1-line summary on entry, no full table on entry/after actions, option 1 on-demand overview, q rejected, inspect detail, toggle default policy, Enter exits cleanly)
 python3 - "$PIAWG_BIN" "$LAN_FRESH_DIR" "$MOCK_AWG" << 'PY' || fail "v2.0: interactive piawg -lan PTY test failed"
 import os, pty, select, subprocess, sys, time
 
@@ -6027,26 +6027,57 @@ proc = subprocess.Popen([piawg, "-lan"], stdin=s_fd, stdout=s_fd, stderr=s_fd, e
 os.close(s_fd)
 buf = b""
 try:
-    buf = read_until(m_fd, proc, b"Select action (1-6, Enter to exit): ", buf)
+    buf = read_until(m_fd, proc, b"Select action (1-7, Enter to exit): ", buf)
     txt = buf.decode("utf-8", "replace")
-    assert "Default Policy: deny (WAN-only)" in txt, f"Overview missing before interactive menu:\n{txt}"
     assert "::: LAN Access Management :::" in txt, f"LAN menu header missing:\n{txt}"
+    assert "Policy: deny (WAN-only)" in txt and "Full: 1 | Limited: 1 | WAN-only: 1" in txt, f"Compact 1-line summary missing on entry:\n{txt}"
+    assert "1) Show all clients" in txt, f"Show all clients menu item missing:\n{txt}"
+    assert "Default Policy:" not in txt and "LAN Access" not in txt.replace("::: LAN Access Management :::", ""), f"Full overview table should NOT print on interactive entry:\n{txt}"
 
     # Reject 'q'
     buf = b""
     os.write(m_fd, b"q\n")
-    buf = read_until(m_fd, proc, b"Select action (1-6, Enter to exit): ", buf)
-    assert "Invalid selection. Enter 1-6" in buf.decode("utf-8", "replace")
+    buf = read_until(m_fd, proc, b"Select action (1-7, Enter to exit): ", buf)
+    assert "Invalid selection. Enter 1-7" in buf.decode("utf-8", "replace")
 
-    # Option 5 -> pick client 3 (friend2) -> shows 5-field detail and returns to LAN menu
+    # Option 1 -> Show all clients (prints full 4-column overview table on demand, then returns to compact summary + menu)
     buf = b""
-    os.write(m_fd, b"5\n")
-    buf = read_until(m_fd, proc, b"Select client to view details (Enter to cancel): ", buf)
+    os.write(m_fd, b"1\n")
+    buf = read_until(m_fd, proc, b"Select action (1-7, Enter to exit): ", buf)
+    otxt = buf.decode("utf-8", "replace")
+    assert "Default Policy: deny (WAN-only)" in otxt and "LAN Access" in otxt and "friend2" in otxt, f"On-demand overview missing:\n{otxt}"
+    assert "Policy: deny (WAN-only)" in otxt, f"Compact summary missing after overview:\n{otxt}"
+
+    # Option 2 -> pick client 3 (friend2) -> shows 5-field detail and returns to compact summary + menu without full table
+    buf = b""
+    os.write(m_fd, b"2\n")
+    buf = read_until(m_fd, proc, b"Select client to inspect (Enter to cancel): ", buf)
     buf = b""
     os.write(m_fd, b"3\n")
-    buf = read_until(m_fd, proc, b"Select action (1-6, Enter to exit): ", buf)
+    buf = read_until(m_fd, proc, b"Select action (1-7, Enter to exit): ", buf)
     dtxt = buf.decode("utf-8", "replace")
     assert "Client:         friend2" in dtxt and "192.168.1.50:8096/tcp" in dtxt, f"Detail view missing:\n{dtxt}"
+    assert "Default Policy:" not in dtxt, f"Full overview table should NOT reprint after inspect:\n{dtxt}"
+
+    # Option 7 -> switch default to allow -> concise feedback + adapted allow summary without full table, then restore to deny
+    buf = b""
+    os.write(m_fd, b"7\n")
+    buf = read_until(m_fd, proc, b"Select default policy [1-2, Enter to cancel]: ", buf)
+    buf = b""
+    os.write(m_fd, b"2\n")
+    buf = read_until(m_fd, proc, b"Select action (1-7, Enter to exit): ", buf)
+    atxt = buf.decode("utf-8", "replace")
+    assert "Default LAN policy set to: allow" in atxt, f"Allow confirmation missing:\n{atxt}"
+    assert "Policy: allow (isolation paused)" in atxt and "Open: 3 (saved: 1 full, 1 limited)" in atxt, f"Adapted allow summary missing:\n{atxt}"
+    assert "Default Policy:" not in atxt, f"Full overview table should NOT reprint after -default:\n{atxt}"
+
+    buf = b""
+    os.write(m_fd, b"7\n")
+    buf = read_until(m_fd, proc, b"Select default policy [1-2, Enter to cancel]: ", buf)
+    buf = b""
+    os.write(m_fd, b"1\n")
+    buf = read_until(m_fd, proc, b"Select action (1-7, Enter to exit): ", buf)
+    assert "Policy: deny (WAN-only)" in buf.decode("utf-8", "replace")
 
     # Empty Enter exits cleanly
     os.write(m_fd, b"\n")
