@@ -1115,10 +1115,15 @@ if [[ "\$*" == *"-t filter -S"* || "\$*" == *"-S"* ]]; then
     if [[ ! -f "\${PIAWG_DIR}/lan-access.conf" ]] || grep -qx "default=deny" "\${PIAWG_DIR}/lan-access.conf" 2>/dev/null; then
       if [[ -f "\${PIAWG_DIR}/lan-access.conf" ]]; then
         echo "-A PIAWG_LAN_awg0 -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN"
+        echo "-A PIAWG_LAN_awg0 -p tcp -d 192.168.0.0/16 -j REJECT --reject-with tcp-reset"
         echo "-A PIAWG_LAN_awg0 -d 192.168.0.0/16 -j REJECT --reject-with icmp-admin-prohibited"
+        echo "-A PIAWG_LAN_awg0 -p tcp -d 10.0.0.0/8 -j REJECT --reject-with tcp-reset"
         echo "-A PIAWG_LAN_awg0 -d 10.0.0.0/8 -j REJECT --reject-with icmp-admin-prohibited"
+        echo "-A PIAWG_LAN_awg0 -p tcp -d 172.16.0.0/12 -j REJECT --reject-with tcp-reset"
         echo "-A PIAWG_LAN_awg0 -d 172.16.0.0/12 -j REJECT --reject-with icmp-admin-prohibited"
+        echo "-A PIAWG_LAN_awg0 -p tcp -d 169.254.0.0/16 -j REJECT --reject-with tcp-reset"
         echo "-A PIAWG_LAN_awg0 -d 169.254.0.0/16 -j REJECT --reject-with icmp-admin-prohibited"
+        echo "-A PIAWG_LAN_awg0 -p tcp -d 100.64.0.0/10 -j REJECT --reject-with tcp-reset"
         echo "-A PIAWG_LAN_awg0 -d 100.64.0.0/10 -j REJECT --reject-with icmp-admin-prohibited"
       fi
     fi
@@ -5831,10 +5836,15 @@ exp_chain4 = [
     "-s 10.8.1.2/32 -j RETURN",
     "-s 10.8.1.4/32 -d 192.168.1.50/32 -p tcp -m tcp --dport 8096 -j RETURN",
     "-s 10.8.1.4/32 -d 192.168.2.0/24 -j RETURN",
+    "-p tcp -d 192.168.0.0/16 -j REJECT --reject-with tcp-reset",
     "-d 192.168.0.0/16 -j REJECT --reject-with icmp-admin-prohibited",
+    "-p tcp -d 10.0.0.0/8 -j REJECT --reject-with tcp-reset",
     "-d 10.0.0.0/8 -j REJECT --reject-with icmp-admin-prohibited",
+    "-p tcp -d 172.16.0.0/12 -j REJECT --reject-with tcp-reset",
     "-d 172.16.0.0/12 -j REJECT --reject-with icmp-admin-prohibited",
+    "-p tcp -d 169.254.0.0/16 -j REJECT --reject-with tcp-reset",
     "-d 169.254.0.0/16 -j REJECT --reject-with icmp-admin-prohibited",
+    "-p tcp -d 100.64.0.0/10 -j REJECT --reject-with tcp-reset",
     "-d 100.64.0.0/10 -j REJECT --reject-with icmp-admin-prohibited",
 ]
 assert f4["PIAWG_LAN_awg0"] == exp_chain4, f"IPv4 chain mismatch!\nGot: {f4['PIAWG_LAN_awg0']}\nExp: {exp_chain4}"
@@ -5845,7 +5855,9 @@ assert f6["FORWARD"][0] == "-i awg0 -j PIAWG_LAN_awg0", f"IPv6 FORWARD hook miss
 exp_chain6 = [
     "-m conntrack --ctstate RELATED,ESTABLISHED -j RETURN",
     "-s fd00:10:8:1::2/128 -j RETURN",
+    "-p tcp -d fc00::/7 -j REJECT --reject-with tcp-reset",
     "-d fc00::/7 -j REJECT --reject-with icmp6-adm-prohibited",
+    "-p tcp -d fe80::/10 -j REJECT --reject-with tcp-reset",
     "-d fe80::/10 -j REJECT --reject-with icmp6-adm-prohibited",
 ]
 assert f6["PIAWG_LAN_awg0"] == exp_chain6, f"IPv6 chain mismatch!\nGot: {f6['PIAWG_LAN_awg0']}\nExp: {exp_chain6}"
@@ -5859,6 +5871,20 @@ lan_dbg_ok=$(
 ) || fail "v2.0: piawg -d failed on valid live LAN firewall: $lan_dbg_ok"
 echo "$lan_dbg_ok" | grep -q "Zero Trust LAN isolation active (PIAWG_LAN_awg0 in sync with lan-access.conf)" || \
   fail "v2.0: piawg -d missing LAN isolation OK line: $lan_dbg_ok"
+
+# Missing tcp-reset rule -> piawg -d MUST detect drift and exit non-zero!
+python3 - "$LAN_STATE4" << 'PY'
+import json, sys
+p = sys.argv[1]
+st = json.load(open(p))
+st["filter"]["PIAWG_LAN_awg0"] = [r for r in st["filter"]["PIAWG_LAN_awg0"] if "--reject-with tcp-reset" not in r]
+json.dump(st, open(p, "w"))
+PY
+if rst_drift_dbg=$(PATH="$LAN_BIN:$PATH" OBFS_LIVE_CONF="$OBFS_LIVE_CONF" PIAWG_DIR="$LAN_FRESH_DIR" REAL_AWG="$LAN_BIN/awg" "$PIAWG_BIN" -d 2>&1); then
+  fail "v2.0: piawg -d did not fail when tcp-reset rules were missing from PIAWG_LAN_awg0!"
+fi
+echo "$rst_drift_dbg" | grep -q "LAN isolation check failed: iptables PIAWG_LAN_awg0 rules out of sync" || \
+  fail "v2.0: piawg -d missing drift failure reason for missing tcp-reset: $rst_drift_dbg"
 
 # Silent firewall flush -> piawg -d MUST detect drift and exit non-zero!
 "$LAN_BIN/iptables" -t filter -F PIAWG_LAN_awg0
@@ -5923,6 +5949,8 @@ SCOPE_IPT_STATE="$CUST_STATE" PATH="$SCOPE_BIN:$PATH" PIAWG_DIR="$CUST_SUB_DIR" 
   "$PIAWG_BIN" -a -n peerB -y >/dev/null
 SCOPE_IPT_STATE="$CUST_STATE" PATH="$SCOPE_BIN:$PATH" PIAWG_DIR="$CUST_SUB_DIR" PIAWG_NO_SUDO=1 PIAWG_SKIP_SYNC=0 PIAWG_TEST_LAN_FIREWALL=1 REAL_AWG="$MOCK_AWG" \
   "$PIAWG_BIN" -lan -allow peerA 198.18.55.3:22/tcp >/dev/null
+grep -q '"-p tcp -d 198.18.55.0/24 -j REJECT --reject-with tcp-reset"' "$CUST_STATE" || \
+  fail "v2.0: custom non-RFC1918 VPN subnet 198.18.55.0/24 missing tcp-reset rule in Rule 4"
 grep -q '"-d 198.18.55.0/24 -j REJECT --reject-with icmp-admin-prohibited"' "$CUST_STATE" || \
   fail "v2.0: custom non-RFC1918 VPN subnet 198.18.55.0/24 not dynamically blocked in Rule 4"
 grep -q '"-s 198.18.55.2/32 -d 198.18.55.3/32 -p tcp -m tcp --dport 22 -j RETURN"' "$CUST_STATE" || \

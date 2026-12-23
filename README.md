@@ -232,7 +232,7 @@ piawg -d
 
 ## Zero Trust LAN Isolation (`piawg -lan`)
 
-Fresh installs isolate VPN clients by default (`default=deny` in `./data/lan-access.conf`): clients get full internet access and automatic TCP/UDP port `53` access to any configured internal DNS server (e.g. Pi-hole / AdGuard Home), while private LAN subnets, Docker networks, host services, and other VPN clients are blocked on the server via `iptables` (clients cannot bypass this via `AllowedIPs`). All rule changes apply atomically via `iptables-restore --noflush` with zero disconnects and no `.conf` re-imports.
+Fresh installs isolate VPN clients by default (`default=deny` in `./data/lan-access.conf`): clients get full internet access and automatic TCP/UDP port `53` access to any configured internal DNS server (e.g. Pi-hole / AdGuard Home), while private LAN subnets, Docker networks, host services, and other VPN clients are rejected immediately on the server via `iptables` (`tcp-reset` for TCP, `icmp-admin-prohibited` for non-TCP; clients cannot bypass this via `AllowedIPs`). All rule changes apply atomically via `iptables-restore --noflush` with zero disconnects and no `.conf` re-imports.
 
 ```bash
 # View LAN policy overview (opens interactive LAN menu in a terminal)

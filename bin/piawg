@@ -1567,8 +1567,9 @@ def build_v4_rules(default_pol: str, rules_map, sorted_peers, priv_nets):
                     for pr in protos:
                         rules.append(f"-s {src} -d {net_cidr} -p {pr} -m {pr} --dport {port} -j RETURN")
 
-    # Rule 4: Deny All Private Ranges
+    # Rule 4: Deny All Private Ranges (TCP RST first for fast fail per RFC 5927, then ICMP reject)
     for pnet in priv_nets:
+        rules.append(f"-p tcp -d {pnet.with_prefixlen} -j REJECT --reject-with tcp-reset")
         rules.append(f"-d {pnet.with_prefixlen} -j REJECT --reject-with icmp-admin-prohibited")
 
     return rules
@@ -1603,6 +1604,7 @@ def build_v6_rules(default_pol: str, rules_map, sorted_peers, priv_nets):
                 rules.append(f"-s {src6} -j RETURN")
 
     for pnet6 in BASE_PRIV_V6:
+        rules.append(f"-p tcp -d {pnet6.with_prefixlen} -j REJECT --reject-with tcp-reset")
         rules.append(f"-d {pnet6.with_prefixlen} -j REJECT --reject-with icmp6-adm-prohibited")
 
     return rules
@@ -1653,7 +1655,7 @@ def parse_iptables_rule_tuple(rule_body: str, is_v6: bool = False):
             target = toks[i + 1]
             i += 2
         elif t == "--reject-with" and i + 1 < len(toks):
-            reject_with = toks[i + 1]
+            reject_with = toks[i + 1].lower()
             i += 2
         else:
             # Unknown extra flag: preserve raw token so unexpected constraints do not false-match
