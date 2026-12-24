@@ -248,6 +248,10 @@ piawg -lan -full my-phone
 piawg -lan -allow friend1 192.168.1.50:8096/tcp
 piawg -lan -allow friend2 192.168.2.0/24 192.168.1.50:443
 
+# Allow or remove a global LAN target for all clients (current and future)
+piawg -lan -allow -all 192.168.1.12:443/tcp
+piawg -lan -deny -all 192.168.1.12:443/tcp
+
 # Remove a whitelisted target, or reset a client back to WAN-only
 piawg -lan -deny friend2 192.168.1.50:443
 piawg -lan -reset friend1

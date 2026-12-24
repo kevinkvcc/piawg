@@ -1403,33 +1403,95 @@ sync_existing_setup_vars() {
   chmod 600 "$SETUP_VARS" 2>/dev/null || true
 }
 
+_count_iptables_rules() {
+  local bin="$1" tbl out count=0 n
+  command -v "$bin" &>/dev/null || { printf '0\n'; return 0; }
+  for tbl in filter nat; do
+    out=$("$bin" -t "$tbl" -S 2>/dev/null) || continue
+    n=$(printf '%s\n' "$out" | awk '!/^-P / && NF { c++ } END { print c+0 }')
+    count=$((count + n))
+  done
+  printf '%d\n' "$count"
+}
+
+_detect_iptables_family() {
+  local base="$1" proc_file="$2"
+  local nft_bin="${base}-nft" leg_bin="${base}-legacy"
+  local has_nft=0 has_leg=0 proc_tables=""
+  command -v "$nft_bin" &>/dev/null && has_nft=1
+  command -v "$leg_bin" &>/dev/null && has_leg=1
+
+  if [[ -r "$proc_file" ]]; then
+    proc_tables=$(tr -d '[:space:]' < "$proc_file" 2>/dev/null || true)
+  fi
+
+  if [[ -z "$proc_tables" ]]; then
+    if (( has_nft == 1 )) && "$nft_bin" -t filter -L -n >/dev/null 2>&1; then
+      printf 'nft\n'
+      return 0
+    elif (( has_leg == 1 )) && "$leg_bin" -t filter -L -n >/dev/null 2>&1; then
+      printf 'legacy\n'
+      return 0
+    fi
+    printf 'unavailable\n'
+    return 0
+  fi
+
+  local nft_du=0 leg_du=0
+  if (( has_nft == 1 )) && "$nft_bin" -t filter -nL DOCKER-USER >/dev/null 2>&1; then
+    nft_du=1
+  fi
+  if (( has_leg == 1 )) && "$leg_bin" -t filter -nL DOCKER-USER >/dev/null 2>&1; then
+    leg_du=1
+  fi
+  if (( nft_du == 1 && leg_du == 0 )); then
+    printf 'nft\n'
+    return 0
+  elif (( leg_du == 1 && nft_du == 0 )); then
+    printf 'legacy\n'
+    return 0
+  fi
+
+  local nft_cnt leg_cnt
+  nft_cnt=$(_count_iptables_rules "$nft_bin")
+  leg_cnt=$(_count_iptables_rules "$leg_bin")
+  if (( nft_cnt > 0 && leg_cnt == 0 )); then
+    printf 'nft\n'
+    return 0
+  elif (( leg_cnt > 0 && nft_cnt == 0 )); then
+    printf 'legacy\n'
+    return 0
+  fi
+
+  if (( has_nft == 1 )) && "$nft_bin" -t filter -L -n >/dev/null 2>&1; then
+    printf 'nft\n'
+    return 0
+  elif (( has_leg == 1 )) && "$leg_bin" -t filter -L -n >/dev/null 2>&1; then
+    printf 'legacy\n'
+    return 0
+  fi
+  printf 'unavailable\n'
+}
+
+_apply_iptables_family() {
+  local base="$1" backend="$2"
+  [[ "$backend" == "nft" || "$backend" == "legacy" ]] || return 0
+  local target="/usr/sbin/${base}-${backend}" cur_alt=""
+  cur_alt=$(readlink "/etc/alternatives/${base}" 2>/dev/null || true)
+  if [[ "$cur_alt" != "$target" ]]; then
+    if ! update-alternatives --set "$base" "$target" >/dev/null 2>&1; then
+      log "[WARN] Failed to set ${base} backend to ${backend} via update-alternatives."
+    fi
+  fi
+}
+
 configure_iptables_backend() {
-  command -v iptables &>/dev/null || return 0
-  local reason=""
-  # Switch to iptables-legacy when:
-  # 1. iptables-legacy nat table is already active in this netns (e.g. custom Docker
-  #    networks with 127.0.0.11 DNS), checked via /proc first to avoid creating an empty
-  #    nftables nat table; mixing iptable_nat and nft_chain_nat bypasses nft MASQUERADE.
-  # 2. Host kernel lacks nf_tables support (e.g. Synology DSM).
-  if grep -qx "nat" /proc/net/ip_tables_names 2>/dev/null; then
-    reason="legacy"
-  else
-    local nft_out="" nft_rc=0
-    nft_out=$(iptables -t nat -L -n 2>&1) || nft_rc=$?
-    if (( nft_rc != 0 )); then
-      reason="no-nft"
-    elif echo "$nft_out" | grep -q "iptables-legacy tables present"; then
-      reason="legacy"
-    fi
-  fi
-  if [[ -n "$reason" ]]; then
-    if command -v iptables-legacy &>/dev/null && iptables-legacy -t nat -L -n >/dev/null 2>&1; then
-      update-alternatives --set iptables /usr/sbin/iptables-legacy >/dev/null 2>&1 || true
-      if command -v ip6tables-legacy &>/dev/null; then
-        update-alternatives --set ip6tables /usr/sbin/ip6tables-legacy >/dev/null 2>&1 || true
-      fi
-    fi
-  fi
+  local v4_backend v6_backend
+  v4_backend=$(_detect_iptables_family "iptables" "/proc/net/ip_tables_names")
+  v6_backend=$(_detect_iptables_family "ip6tables" "/proc/net/ip6_tables_names")
+  _apply_iptables_family "iptables" "$v4_backend"
+  _apply_iptables_family "ip6tables" "$v6_backend"
+  log "iptables: ${v4_backend}, ip6tables: ${v6_backend}"
 }
 
 init_if_needed() {

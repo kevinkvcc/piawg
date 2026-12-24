@@ -69,7 +69,8 @@ RUN chmod 755 /usr/local/bin/amneziawg-go /usr/bin/awg /usr/bin/awg-quick \
 
 # Baseline environment defaults (runtime PIAWG_* defaults are applied in entrypoint.sh
 # so explicit user overrides via .env / -e can be distinguished on container restarts)
-ENV TZ=UTC \
+ENV LANG=C.UTF-8 \
+    TZ=UTC \
     PIAWG_IFACE=awg0
 
 EXPOSE 443/udp

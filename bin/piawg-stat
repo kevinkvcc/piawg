@@ -84,6 +84,8 @@ class Palette:
 def use_color() -> bool:
     if os.environ.get("NO_COLOR"):
         return False
+    if os.environ.get("FORCE_COLOR") == "1":
+        return True
     return sys.stdout.isatty()
 
 

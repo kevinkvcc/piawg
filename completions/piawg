@@ -60,6 +60,7 @@ _piawg_list_lan_targets() {
   local client="$1"
   local lf="/etc/amnezia/amneziawg/lan-access.conf"
   [[ -n "$client" ]] || return 0
+  [[ "$client" == "-all" ]] && client="@all"
   if [[ -r "$lf" ]]; then
     CLIENT="$client" awk '
       BEGIN { c = ENVIRON["CLIENT"] }
@@ -188,14 +189,14 @@ _piawg() {
           if (( COMP_CWORD == 3 )); then
             local clients
             clients=$(_piawg_list_clients)
-            mapfile -t COMPREPLY < <(compgen -W "$clients" -- "$cur")
+            mapfile -t COMPREPLY < <(compgen -W "-all $clients" -- "$cur")
           fi
           ;;
         -deny)
           if (( COMP_CWORD == 3 )); then
             local clients
             clients=$(_piawg_list_clients)
-            mapfile -t COMPREPLY < <(compgen -W "$clients" -- "$cur")
+            mapfile -t COMPREPLY < <(compgen -W "-all $clients" -- "$cur")
           else
             local targets
             targets=$(_piawg_list_lan_targets "${COMP_WORDS[3]:-}")

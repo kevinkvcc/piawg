@@ -249,9 +249,10 @@ fi
 MOCK_BIN_DIR="$TMP_ROOT/mock_iptables_bin"
 mkdir -p "$MOCK_BIN_DIR"
 printf '#!/bin/bash\nexit 1\n' > "$MOCK_BIN_DIR/iptables"
+printf '#!/bin/bash\nexit 1\n' > "$MOCK_BIN_DIR/iptables-nft"
 printf '#!/bin/bash\nexit 0\n' > "$MOCK_BIN_DIR/iptables-legacy"
 printf '#!/bin/bash\necho "$@" >> "%s/ua.log"\n' "$TMP_ROOT" > "$MOCK_BIN_DIR/update-alternatives"
-chmod +x "$MOCK_BIN_DIR/iptables" "$MOCK_BIN_DIR/iptables-legacy" "$MOCK_BIN_DIR/update-alternatives"
+chmod +x "$MOCK_BIN_DIR/iptables" "$MOCK_BIN_DIR/iptables-nft" "$MOCK_BIN_DIR/iptables-legacy" "$MOCK_BIN_DIR/update-alternatives"
 PATH="$MOCK_BIN_DIR:$PATH" \
 PIAWG_ENTRYPOINT_INIT_ONLY=1 \
 PIAWG_TEST_IPTABLES_FALLBACK=1 \
@@ -270,7 +271,8 @@ grep -q -- "--set iptables /usr/sbin/iptables-legacy" "$TMP_ROOT/ua.log" || fail
 # Verify pure nf_tables (rc=0, no warning) stays on iptables-nft
 rm -f "$TMP_ROOT/ua.log"
 printf '#!/bin/bash\nexit 0\n' > "$MOCK_BIN_DIR/iptables"
-chmod +x "$MOCK_BIN_DIR/iptables"
+printf '#!/bin/bash\nexit 0\n' > "$MOCK_BIN_DIR/iptables-nft"
+chmod +x "$MOCK_BIN_DIR/iptables" "$MOCK_BIN_DIR/iptables-nft"
 PATH="$MOCK_BIN_DIR:$PATH" PIAWG_ENTRYPOINT_INIT_ONLY=1 PIAWG_TEST_IPTABLES_FALLBACK=1 PIAWG_DIR="$TEST_DIR" REAL_AWG="$MOCK_AWG" "$ENTRYPOINT_BIN" >/dev/null
 [[ ! -f "$TMP_ROOT/ua.log" ]] || fail "entrypoint unexpectedly switched to iptables-legacy on pure nf_tables"
 pass "offline interface handling, flock lock, and automatic iptables-legacy fallback (no-nft & br0 coexistence)"
@@ -4527,9 +4529,9 @@ bare_nontty_out=$(PIAWG_DIR="$UX_DIR" "$PIAWG_BIN" </dev/null 2>&1) || fail "non
 echo "$bare_nontty_out" | grep -q "::: Usage: piawg <command>" || fail "non-TTY bare piawg did not print help: $bare_nontty_out"
 echo "$bare_nontty_out" | grep -q "open interactive menu in a terminal" || fail "help missing interactive menu note: $bare_nontty_out"
 
-# 36e. Bare `piawg` in a real PTY renders all 17 menu items, rejects invalid input (incl. 'q'), runs -l, returns after Enter, handles Ctrl+C in child, and exits 0 on empty Enter / EOF
+# 36e. Bare `piawg` in a real PTY enters alt-screen, renders all 18 menu items, rejects invalid input (incl. 'q'), stays in menu on bare Enter, runs -l, returns after Enter, handles Ctrl+C in child, skips pause on sub-menu cancel, and exits 0 on exit/EXIT/EOF with alt-screen restored
 python3 - "$PIAWG_BIN" "$UX_DIR" "$MOCK_AWG" << 'PY' || fail "interactive piawg main menu PTY test failed"
-import os, pty, select, subprocess, sys, time
+import fcntl, os, pty, select, struct, subprocess, sys, termios, time
 
 piawg, ux_dir, mock_awg = sys.argv[1:4]
 env = os.environ.copy()
@@ -4537,6 +4539,10 @@ env["PIAWG_DIR"] = ux_dir
 env["PIAWG_NO_SUDO"] = "1"
 env["PIAWG_SKIP_SYNC"] = "1"
 env["REAL_AWG"] = mock_awg
+env["TERM"] = "xterm-256color"
+env.pop("PIAWG_NO_ALT_SCREEN", None)
+
+PROMPT = b"Select action (1-18, or 'exit' to quit): "
 
 def read_until(m_fd, proc, needle, buf, timeout=6.0):
     deadline = time.monotonic() + timeout
@@ -4556,6 +4562,23 @@ def read_until(m_fd, proc, needle, buf, timeout=6.0):
             break
     raise AssertionError(f"Timed out waiting for {needle!r}; buffer:\n{buf.decode('utf-8', errors='replace')}")
 
+def drain_after_exit(m_fd, proc, timeout=5.0):
+    rc = proc.wait(timeout=timeout)
+    out = b""
+    deadline = time.monotonic() + 0.5
+    while time.monotonic() < deadline:
+        r, _, _ = select.select([m_fd], [], [], 0.05)
+        if not r:
+            break
+        try:
+            chunk = os.read(m_fd, 4096)
+        except OSError:
+            break
+        if not chunk:
+            break
+        out += chunk
+    return rc, out
+
 m_fd, s_fd = pty.openpty()
 proc = subprocess.Popen(
     [piawg],
@@ -4565,7 +4588,10 @@ proc = subprocess.Popen(
 os.close(s_fd)
 buf = b""
 try:
-    buf = read_until(m_fd, proc, b"Select action (1-18, Enter to exit): ", buf)
+    buf = read_until(m_fd, proc, PROMPT, buf)
+    assert b"\x1b[?1049h" in buf, f"Missing alt-screen enter sequence in:\n{buf!r}"
+    assert b"\x1b[H\x1b[2J" in buf, f"Missing alt-screen redraw sequence in:\n{buf!r}"
+    assert b"\x1b[3J" not in buf, f"Unexpected scrollback-clearing \\033[3J in:\n{buf!r}"
     text = buf.decode("utf-8", errors="replace")
     assert "::: PiAWG Interactive Menu :::" in text, f"Missing menu header:\n{text}"
     expected_items = [
@@ -4591,13 +4617,23 @@ try:
     for item in expected_items:
         assert item in text, f"Missing menu item {item!r} in:\n{text}"
 
+    # Bare Enter (and whitespace-only Enter) stay in menu and redraw with \033[H\033[2J
+    for blank in [b"\n", b"   \n"]:
+        buf = b""
+        os.write(m_fd, blank)
+        buf = read_until(m_fd, proc, PROMPT, buf)
+        assert b"\x1b[H\x1b[2J" in buf, f"Bare Enter did not redraw menu:\n{buf!r}"
+        assert b"\x1b[3J" not in buf, f"Unexpected \\033[3J on redraw:\n{buf!r}"
+        assert b"\x1b[?1049l" not in buf, f"Bare Enter unexpectedly exited alt-screen:\n{buf!r}"
+        assert proc.poll() is None, "Bare Enter unexpectedly exited menu"
+
     # Invalid inputs ('q', '0', '19') print error and stay in menu
     for bad in [b"q\n", b"0\n", b"19\n"]:
         buf = b""
         os.write(m_fd, bad)
-        buf = read_until(m_fd, proc, b"Select action (1-18, Enter to exit): ", buf)
+        buf = read_until(m_fd, proc, PROMPT, buf)
         t = buf.decode("utf-8", errors="replace")
-        assert "Invalid selection. Enter 1-18 (or Enter to exit)." in t, f"Missing invalid error for {bad!r}:\n{t}"
+        assert "Invalid selection. Enter 1-18 (or 'exit' to quit)." in t, f"Missing invalid error for {bad!r}:\n{t}"
 
     # Run 2 (-l), verify output + pause prompt, press Enter to return to menu
     buf = b""
@@ -4608,7 +4644,17 @@ try:
 
     buf = b""
     os.write(m_fd, b"\n")
-    buf = read_until(m_fd, proc, b"Select action (1-18, Enter to exit): ", buf)
+    buf = read_until(m_fd, proc, PROMPT, buf)
+
+    # Run 4 (-s), press Enter to cancel -> returns directly to menu without pause
+    buf = b""
+    os.write(m_fd, b"4\n")
+    buf = read_until(m_fd, proc, b"Enter to cancel", buf)
+    buf = b""
+    os.write(m_fd, b"\n")
+    buf = read_until(m_fd, proc, PROMPT, buf)
+    t = buf.decode("utf-8", errors="replace")
+    assert "Press Enter to return to menu..." not in t, f"Sub-menu cancel should not pause:\n{t}"
 
     # Run 4 (-s), press Ctrl+C inside subcommand -> child exits, parent menu stays alive and pauses
     buf = b""
@@ -4619,19 +4665,51 @@ try:
     buf = read_until(m_fd, proc, b"Press Enter to return to menu...", buf)
     buf = b""
     os.write(m_fd, b"\n")
-    buf = read_until(m_fd, proc, b"Select action (1-18, Enter to exit): ", buf)
+    buf = read_until(m_fd, proc, PROMPT, buf)
 
-    # Empty Enter exits cleanly with code 0
+    # Verify interactive flows (-a, -obfs, -stat -live) return to menu without emitting 1049l
+    # Option 1 (-a): cancel on empty Enter -> returns directly to menu without pause or 1049l
+    buf = b""
+    os.write(m_fd, b"1\n")
+    buf = read_until(m_fd, proc, b"Enter to cancel", buf)
+    buf = b""
     os.write(m_fd, b"\n")
-    rc = proc.wait(timeout=5)
-    assert rc == 0, f"Interactive menu empty Enter exited with {rc}"
+    buf = read_until(m_fd, proc, PROMPT, buf)
+    assert b"\x1b[?1049l" not in buf, f"-a cancel unexpectedly emitted 1049l: {buf!r}"
+    assert b"Press Enter to return to menu..." not in buf, f"-a cancel should not pause: {buf!r}"
+
+    # Option 16 (-obfs): cancel on empty Enter -> returns directly to menu without pause or 1049l
+    buf = b""
+    os.write(m_fd, b"16\n")
+    buf = read_until(m_fd, proc, b"Enter to cancel", buf)
+    buf = b""
+    os.write(m_fd, b"\n")
+    buf = read_until(m_fd, proc, PROMPT, buf)
+    assert b"\x1b[?1049l" not in buf, f"-obfs cancel unexpectedly emitted 1049l: {buf!r}"
+    assert b"Press Enter to return to menu..." not in buf, f"-obfs cancel should not pause: {buf!r}"
+
+    # Option 12 (-stat -live): exit on Enter -> returns directly to menu with cursor restored and no 1049l
+    buf = b""
+    os.write(m_fd, b"12\n")
+    buf = read_until(m_fd, proc, b"Live Bandwidth Monitor", buf)
+    buf = b""
+    os.write(m_fd, b"\n")
+    buf = read_until(m_fd, proc, PROMPT, buf)
+    assert b"\x1b[?25h" in buf, f"-stat -live did not restore cursor on exit: {buf!r}"
+    assert b"\x1b[?1049l" not in buf, f"-stat -live unexpectedly emitted 1049l: {buf!r}"
+
+    # 'exit' quits cleanly with code 0 and restores main screen (\033[?1049l)
+    os.write(m_fd, b"exit\n")
+    rc, tail = drain_after_exit(m_fd, proc)
+    assert rc == 0, f"Interactive menu 'exit' exited with {rc}"
+    assert b"\x1b[?1049l" in tail, f"Missing alt-screen restore on 'exit': {tail!r}"
 finally:
     if proc.poll() is None:
         proc.kill()
         proc.wait(timeout=2)
     os.close(m_fd)
 
-# Also verify Ctrl+D EOF exits menu cleanly with code 0
+# Verify case-insensitive / trimmed '  EXIT  ' quits cleanly with code 0 and restores alt-screen
 m_fd, s_fd = pty.openpty()
 proc = subprocess.Popen(
     [piawg],
@@ -4640,10 +4718,189 @@ proc = subprocess.Popen(
 )
 os.close(s_fd)
 try:
-    read_until(m_fd, proc, b"Select action (1-18, Enter to exit): ", b"")
+    read_until(m_fd, proc, PROMPT, b"")
+    os.write(m_fd, b"  EXIT  \n")
+    rc, tail = drain_after_exit(m_fd, proc)
+    assert rc == 0, f"Interactive menu '  EXIT  ' exited with {rc}"
+    assert b"\x1b[?1049l" in tail, f"Missing alt-screen restore on 'EXIT': {tail!r}"
+finally:
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait(timeout=2)
+    os.close(m_fd)
+
+# Verify Ctrl+D EOF exits menu cleanly with code 0 and restores alt-screen
+m_fd, s_fd = pty.openpty()
+proc = subprocess.Popen(
+    [piawg],
+    stdin=s_fd, stdout=s_fd, stderr=s_fd,
+    env=env, close_fds=True, start_new_session=True,
+)
+os.close(s_fd)
+try:
+    read_until(m_fd, proc, PROMPT, b"")
     os.write(m_fd, b"\x04")
-    rc = proc.wait(timeout=5)
+    rc, tail = drain_after_exit(m_fd, proc)
     assert rc == 0, f"Interactive menu Ctrl+D exited with {rc}"
+    assert b"\x1b[?1049l" in tail, f"Missing alt-screen restore on Ctrl+D: {tail!r}"
+finally:
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait(timeout=2)
+    os.close(m_fd)
+
+# Verify Ctrl+C at top-level menu exits with 130 and restores alt-screen
+m_fd, s_fd = pty.openpty()
+proc = subprocess.Popen(
+    [piawg],
+    stdin=s_fd, stdout=s_fd, stderr=s_fd,
+    env=env, close_fds=True, start_new_session=True,
+)
+os.close(s_fd)
+try:
+    read_until(m_fd, proc, PROMPT, b"")
+    os.write(m_fd, b"\x03")
+    rc, tail = drain_after_exit(m_fd, proc)
+    assert rc == 130, f"Interactive menu Ctrl+C exited with {rc}, expected 130"
+    assert b"\x1b[?1049l" in tail, f"Missing alt-screen restore on Ctrl+C: {tail!r}"
+finally:
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait(timeout=2)
+    os.close(m_fd)
+
+# Verify PIAWG_NO_ALT_SCREEN=1 and TERM=dumb skip alt-screen completely
+for extra_env, label in [({"PIAWG_NO_ALT_SCREEN": "1"}, "PIAWG_NO_ALT_SCREEN=1"), ({"TERM": "dumb"}, "TERM=dumb")]:
+    env_noalt = env.copy()
+    env_noalt.update(extra_env)
+    m_fd, s_fd = pty.openpty()
+    proc = subprocess.Popen(
+        [piawg],
+        stdin=s_fd, stdout=s_fd, stderr=s_fd,
+        env=env_noalt, close_fds=True, start_new_session=True,
+    )
+    os.close(s_fd)
+    try:
+        buf = read_until(m_fd, proc, PROMPT, b"")
+        os.write(m_fd, b"exit\n")
+        rc, tail = drain_after_exit(m_fd, proc)
+        full = buf + tail
+        assert rc == 0, f"{label} menu exited with {rc}"
+        assert b"\x1b[?1049h" not in full and b"\x1b[?1049l" not in full, f"{label} unexpectedly emitted alt-screen seqs: {full!r}"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=2)
+        os.close(m_fd)
+
+# Verify direct CLI command (-l) in a TTY never emits alt-screen sequences
+m_fd, s_fd = pty.openpty()
+proc = subprocess.Popen(
+    [piawg, "-l"],
+    stdin=s_fd, stdout=s_fd, stderr=s_fd,
+    env=env, close_fds=True, start_new_session=True,
+)
+os.close(s_fd)
+try:
+    rc, cli_out = drain_after_exit(m_fd, proc)
+    assert rc == 0, f"Direct CLI piawg -l exited with {rc}"
+    assert b"\x1b[?1049h" not in cli_out and b"\x1b[?1049l" not in cli_out, f"Direct CLI emitted alt-screen seqs: {cli_out!r}"
+finally:
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait(timeout=2)
+    os.close(m_fd)
+
+# Verify built-in fixed-footer pager when terminal rows < output lines:
+# - Reverse-video footer on row 6 with exact text, cursor hidden
+# - q/Q ignored (stays in pager)
+# - Down/SS3-Down/PageDown/End scrolling updates only body rows 1..5 (footer never redrawn on scroll)
+# - At EOF (G), final content line (uxc3) is visible above footer (not obscured)
+# - Enter exits cleanly back to main menu with cursor restored and no premature 1049l
+FOOTER_TEXT = b"Up/Down Scroll | Press Enter to return to menu"
+m_fd, s_fd = pty.openpty()
+fcntl.ioctl(s_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 6, 80, 0, 0))
+proc = subprocess.Popen(
+    [piawg],
+    stdin=s_fd, stdout=s_fd, stderr=s_fd,
+    env=env, close_fds=True, start_new_session=True,
+)
+os.close(s_fd)
+try:
+    read_until(m_fd, proc, PROMPT, b"")
+    os.write(m_fd, b"2\n")  # -l outputs > 5 lines -> triggers built-in pager (rows 1..5 body, row 6 footer)
+    buf = read_until(m_fd, proc, FOOTER_TEXT, b"")
+    assert b"\x1b[?25l" in buf, f"Pager did not hide cursor: {buf!r}"
+    assert b"\x1b[6;1H\x1b[0m\x1b[7m" + FOOTER_TEXT in buf, f"Footer missing reverse-video row-6 positioning: {buf!r}"
+    assert b"\x1b[?1049l" not in buf, f"Pager unexpectedly emitted 1049l: {buf!r}"
+
+    # Press 'q' and 'Q' -> must stay in pager (no return to main menu)
+    os.write(m_fd, b"qQ")
+    time.sleep(0.15)
+    extra = b""
+    while select.select([m_fd], [], [], 0.05)[0]:
+        extra += os.read(m_fd, 4096)
+    assert PROMPT not in extra, f"Pager unexpectedly exited on q/Q: {extra!r}"
+    assert proc.poll() is None, "Process exited on q/Q inside pager"
+
+    # Scroll down via CSI Down, SS3 Down (mouse wheel in alt-screen), and G (EOF) -> final client uxc3 visible, footer NOT redrawn
+    os.write(m_fd, b"\x1b[B\x1bOBG")
+    buf = read_until(m_fd, proc, b"uxc3", b"")
+    assert b"\x1b[6;1H" not in buf, f"Footer row 6 was redrawn during scroll (should be flicker-free): {buf!r}"
+    assert b"\x1b[5;1H" in buf, f"Final content row 5 missing at EOF: {buf!r}"
+
+    # Scroll back up via PageUp and CSI Up
+    os.write(m_fd, b"\x1b[5~\x1b[A")
+    time.sleep(0.1)
+    while select.select([m_fd], [], [], 0.05)[0]:
+        os.read(m_fd, 4096)
+
+    # Enter exits pager cleanly back to main menu with cursor restored and no 1049l
+    os.write(m_fd, b"\r")
+    buf = read_until(m_fd, proc, PROMPT, b"")
+    assert b"\x1b[?25h" in buf, f"Pager did not restore cursor on Enter exit: {buf!r}"
+    assert b"\x1b[?1049l" not in buf, f"Returning from pager unexpectedly emitted 1049l: {buf!r}"
+
+    os.write(m_fd, b"exit\n")
+    rc, tail = drain_after_exit(m_fd, proc)
+    assert rc == 0, f"Tall-output paged menu exited with {rc}"
+    assert b"\x1b[?1049l" in tail, f"Missing final alt-screen restore: {tail!r}"
+finally:
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait(timeout=2)
+    os.close(m_fd)
+
+# Regression: tall UTF-8 + ANSI output (-stat) under LC_ALL=C renders cleanly via built-in pager without binary-file prompt
+env_c = env.copy()
+env_c["LC_ALL"] = "C"
+env_c["LANG"] = "C"
+env_c.pop("NO_COLOR", None)
+m_fd, s_fd = pty.openpty()
+fcntl.ioctl(s_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 6, 100, 0, 0))
+proc = subprocess.Popen(
+    [piawg],
+    stdin=s_fd, stdout=s_fd, stderr=s_fd,
+    env=env_c, close_fds=True, start_new_session=True,
+)
+os.close(s_fd)
+try:
+    read_until(m_fd, proc, PROMPT, b"")
+    os.write(m_fd, b"10\n")  # -stat outputs UTF-8 box-drawing (─) + ANSI SGR > 5 lines
+    buf = read_until(m_fd, proc, FOOTER_TEXT, b"")
+    assert "─".encode("utf-8") in buf, f"UTF-8 box-drawing missing in LC_ALL=C pager: {buf!r}"
+    assert b"\x1b[1;36m" in buf or b"\x1b[90m" in buf, f"ANSI colors missing in LC_ALL=C pager: {buf!r}"
+    assert b"may be a binary file" not in buf, f"Unexpected binary file prompt under LC_ALL=C: {buf!r}"
+    assert b"<E2>" not in buf, f"Unexpected escaped UTF-8 bytes under LC_ALL=C: {buf!r}"
+    assert b"\x1b[?1049l" not in buf, f"Built-in pager unexpectedly emitted 1049l: {buf!r}"
+    os.write(m_fd, b"\n")  # Enter exits pager
+    buf = read_until(m_fd, proc, PROMPT, b"")
+    assert b"\x1b[?25h" in buf, f"Pager did not restore cursor under LC_ALL=C: {buf!r}"
+    assert b"\x1b[?1049l" not in buf, f"Returning from pager unexpectedly emitted 1049l: {buf!r}"
+    os.write(m_fd, b"exit\n")
+    rc, tail = drain_after_exit(m_fd, proc)
+    assert rc == 0, f"LC_ALL=C paged -stat menu exited with {rc}"
+    assert b"\x1b[?1049l" in tail, f"Missing final alt-screen restore: {tail!r}"
 finally:
     if proc.poll() is None:
         proc.kill()
@@ -4651,7 +4908,10 @@ finally:
     os.close(m_fd)
 PY
 
-pass "universal empty-Enter/EOF cancel, [y/N] safety prompts, q rejection & interactive piawg main menu (v1.8.0)"
+# Verify non-TTY bare piawg never emits alt-screen sequences
+! printf '%s' "$bare_nontty_out" | grep -q $'\x1b\[?1049' || fail "non-TTY bare piawg unexpectedly emitted alt-screen sequence"
+
+pass "universal empty-Enter/EOF cancel, [y/N] safety prompts, q rejection & interactive piawg main menu (alt-screen + exit-to-quit)"
 
 # 36f. `piawg -stat -live` in a real PTY ignores non-Enter keys (q/x), exits immediately on Enter, Ctrl+C (SIGINT), and SIGHUP with cursor & ECHOCTL restored
 python3 - "$PIAWG_BIN" "$STAT_DIR" "$STAT_AWG" << 'PY' || fail "piawg -stat -live PTY Enter/signal exit test failed"
@@ -4808,11 +5068,13 @@ def read_until(m_fd, proc, needle, buf, timeout=6.0):
 env_wg0 = os.environ.copy()
 env_wg0.update({
     "NO_COLOR": "1",
+    "TERM": "xterm-256color",
     "PIAWG_DIR": wg0_dir,
     "PIAWG_NO_SUDO": "1",
     "PIAWG_SKIP_SYNC": "1",
     "REAL_AWG": mock_awg,
 })
+env_wg0.pop("PIAWG_NO_ALT_SCREEN", None)
 m_fd, s_fd = pty.openpty()
 proc = subprocess.Popen(
     [piawg],
@@ -4822,7 +5084,7 @@ proc = subprocess.Popen(
 os.close(s_fd)
 buf = b""
 try:
-    buf = read_until(m_fd, proc, b"Select action (1-18, Enter to exit): ", buf)
+    buf = read_until(m_fd, proc, b"Select action (1-18, or 'exit' to quit): ", buf)
     menu_txt = buf.decode("utf-8", errors="replace")
     assert "11) View traffic graphs            (-stat wg0|<client>)" in menu_txt, f"Dynamic wg0 missing in menu:\n{menu_txt}"
     assert "awg0" not in menu_txt, f"Hardcoded awg0 leaked into wg0 menu:\n{menu_txt}"
@@ -4851,12 +5113,12 @@ try:
         t = buf.decode("utf-8", errors="replace")
         assert "::: Error: Invalid selection." in t, f"Missing invalid error for {bad!r}:\n{t}"
 
-    # Empty Enter cancels cleanly back to main menu (no Press Enter pause)
+    # Empty Enter cancels cleanly back to main menu (no Press Enter pause, no ::: Cancelled. clutter in alt-screen)
     buf = b""
     os.write(m_fd, b"\n")
-    buf = read_until(m_fd, proc, b"Select action (1-18, Enter to exit): ", buf)
+    buf = read_until(m_fd, proc, b"Select action (1-18, or 'exit' to quit): ", buf)
     t = buf.decode("utf-8", errors="replace")
-    assert "::: Cancelled." in t, f"Missing Cancelled message:\n{t}"
+    assert "::: Cancelled." not in t, f"Alt-screen cancel should not print ::: Cancelled.:\n{t}"
     assert "Press Enter to return to menu..." not in t, f"Cancel should return directly without pause:\n{t}"
 
     # Pick 0 -> aggregated wg0 server graphs
@@ -4871,7 +5133,7 @@ try:
 
     buf = b""
     os.write(m_fd, b"\n")
-    buf = read_until(m_fd, proc, b"Select action (1-18, Enter to exit): ", buf)
+    buf = read_until(m_fd, proc, b"Select action (1-18, or 'exit' to quit): ", buf)
 
     # Pick 2 -> disabled client m_three graphs
     buf = b""
@@ -4885,10 +5147,10 @@ try:
 
     buf = b""
     os.write(m_fd, b"\n")
-    buf = read_until(m_fd, proc, b"Select action (1-18, Enter to exit): ", buf)
+    buf = read_until(m_fd, proc, b"Select action (1-18, or 'exit' to quit): ", buf)
 
     # Exit main menu
-    os.write(m_fd, b"\n")
+    os.write(m_fd, b"exit\n")
     assert proc.wait(timeout=5) == 0
 finally:
     if proc.poll() is None:
@@ -4914,7 +5176,7 @@ proc = subprocess.Popen(
 os.close(s_fd)
 buf = b""
 try:
-    buf = read_until(m_fd, proc, b"Select action (1-18, Enter to exit): ", buf)
+    buf = read_until(m_fd, proc, b"Select action (1-18, or 'exit' to quit): ", buf)
     buf = b""
     os.write(m_fd, b"11\n")
     buf = read_until(m_fd, proc, b"Select target (0 for awg0, Enter to cancel): ", buf)
@@ -4927,8 +5189,8 @@ try:
     assert "::: Traffic History: awg0 (All Clients)" in t, f"Option 0 did not render awg0 aggregate graphs:\n{t}"
     buf = b""
     os.write(m_fd, b"\n")
-    buf = read_until(m_fd, proc, b"Select action (1-18, Enter to exit): ", buf)
-    os.write(m_fd, b"\n")
+    buf = read_until(m_fd, proc, b"Select action (1-18, or 'exit' to quit): ", buf)
+    os.write(m_fd, b"exit\n")
     assert proc.wait(timeout=5) == 0
 finally:
     if proc.poll() is None:
@@ -6018,7 +6280,7 @@ run_lan_v2 -rs pivpn-m34.tgz -y -force >/dev/null
 # Restore back to v2_bk for PTY & completion checks
 run_lan_v2 -rs "$(basename "$v2_bk")" -y -force >/dev/null
 
-# Interactive PTY test for `piawg -lan` submenu (compact 1-line summary on entry, no full table on entry/after actions, option 1 on-demand overview, q rejected, inspect detail, toggle default policy, Enter exits cleanly)
+# Interactive PTY test for `piawg -lan` submenu (alt-screen redraw, compact 1-line summary on entry, no full table on entry/after actions, option 1 on-demand overview + pause, q rejected, inspect detail, toggle default policy, Enter exits cleanly)
 python3 - "$PIAWG_BIN" "$LAN_FRESH_DIR" "$MOCK_AWG" << 'PY' || fail "v2.0: interactive piawg -lan PTY test failed"
 import os, pty, select, subprocess, sys, time
 
@@ -6026,11 +6288,13 @@ piawg, lan_dir, mock_awg = sys.argv[1:4]
 env = os.environ.copy()
 env.update({
     "NO_COLOR": "1",
+    "TERM": "xterm-256color",
     "PIAWG_DIR": lan_dir,
     "PIAWG_NO_SUDO": "1",
     "PIAWG_SKIP_SYNC": "1",
     "REAL_AWG": mock_awg,
 })
+env.pop("PIAWG_NO_ALT_SCREEN", None)
 
 def read_until(fd, proc, needle, buf=b"", timeout=6.0):
     deadline = time.monotonic() + timeout
@@ -6056,6 +6320,7 @@ os.close(s_fd)
 buf = b""
 try:
     buf = read_until(m_fd, proc, b"Select action (1-7, Enter to exit): ", buf)
+    assert b"\x1b[?1049h" in buf and b"\x1b[H\x1b[2J" in buf, f"Missing alt-screen enter/redraw on -lan entry:\n{buf!r}"
     txt = buf.decode("utf-8", "replace")
     assert "::: LAN Access Management :::" in txt, f"LAN menu header missing:\n{txt}"
     assert "Policy: deny (WAN-only)" in txt and "Full: 1 | Limited: 1 | WAN-only: 1" in txt, f"Compact 1-line summary missing on entry:\n{txt}"
@@ -6068,48 +6333,86 @@ try:
     buf = read_until(m_fd, proc, b"Select action (1-7, Enter to exit): ", buf)
     assert "Invalid selection. Enter 1-7" in buf.decode("utf-8", "replace")
 
-    # Option 1 -> Show all clients (prints full 4-column overview table on demand, then returns to compact summary + menu)
+    # Option 1 -> Show all clients (prints full 4-column overview table on demand, pauses, then redraws compact summary + menu)
     buf = b""
     os.write(m_fd, b"1\n")
-    buf = read_until(m_fd, proc, b"Select action (1-7, Enter to exit): ", buf)
+    buf = read_until(m_fd, proc, b"Press Enter to continue...", buf)
     otxt = buf.decode("utf-8", "replace")
+    assert "\x1b[H\x1b[2J" in otxt, f"Option 1 did not redraw screen:\n{otxt!r}"
     assert "Default Policy: deny (WAN-only)" in otxt and "LAN Access" in otxt and "friend2" in otxt, f"On-demand overview missing:\n{otxt}"
-    assert "Policy: deny (WAN-only)" in otxt, f"Compact summary missing after overview:\n{otxt}"
+    buf = b""
+    os.write(m_fd, b"\n")
+    buf = read_until(m_fd, proc, b"Select action (1-7, Enter to exit): ", buf)
+    mtxt = buf.decode("utf-8", "replace")
+    assert "\x1b[H\x1b[2J" in mtxt and "Policy: deny (WAN-only)" in mtxt, f"Compact summary missing after overview:\n{mtxt}"
 
-    # Option 2 -> pick client 3 (friend2) -> shows 5-field detail and returns to compact summary + menu without full table
+    # Option 2 -> continuous in-place inspect loop (3 -> 1 without stacking, then bare Enter returns to -lan)
+    import fcntl, struct, termios
+    fcntl.ioctl(m_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 80, 0, 0))
     buf = b""
     os.write(m_fd, b"2\n")
-    buf = read_until(m_fd, proc, b"Select client to inspect (Enter to cancel): ", buf)
+    buf = read_until(m_fd, proc, b"Select client to inspect (Enter to return): ", buf)
+    ptxt = buf.decode("utf-8", "replace")
+    assert "\x1b[H\x1b[2J" in ptxt and "::: Inspect Client Details :::" in ptxt, f"Picker did not redraw with header:\n{ptxt!r}"
     buf = b""
     os.write(m_fd, b"3\n")
-    buf = read_until(m_fd, proc, b"Select action (1-7, Enter to exit): ", buf)
+    buf = read_until(m_fd, proc, b"Select client to inspect (Enter to return): ", buf)
     dtxt = buf.decode("utf-8", "replace")
-    assert "Client:         friend2" in dtxt and "192.168.1.50:8096/tcp" in dtxt, f"Detail view missing:\n{dtxt}"
+    assert "1) my-phone" in dtxt and "Client:         friend2" in dtxt and "192.168.1.50:8096/tcp" in dtxt, f"Inline detail view missing:\n{dtxt}"
     assert "Default Policy:" not in dtxt, f"Full overview table should NOT reprint after inspect:\n{dtxt}"
+    buf = b""
+    os.write(m_fd, b"1\n")
+    buf = read_until(m_fd, proc, b"Select client to inspect (Enter to return): ", buf)
+    dtxt2 = buf.decode("utf-8", "replace")
+    assert "Client:         my-phone" in dtxt2 and "Client:         friend2" not in dtxt2, f"Second inspect did not replace in place:\n{dtxt2}"
+    buf = b""
+    os.write(m_fd, b"\n")
+    buf = read_until(m_fd, proc, b"Select action (1-7, Enter to exit): ", buf)
 
-    # Option 7 -> switch default to allow -> concise feedback + adapted allow summary without full table, then restore to deny
+    # Option 7 -> switch default to allow -> concise feedback + pause + adapted allow summary without full table, then restore to deny
     buf = b""
     os.write(m_fd, b"7\n")
     buf = read_until(m_fd, proc, b"Select default policy [1-2, Enter to cancel]: ", buf)
     buf = b""
     os.write(m_fd, b"2\n")
-    buf = read_until(m_fd, proc, b"Select action (1-7, Enter to exit): ", buf)
+    buf = read_until(m_fd, proc, b"Press Enter to continue...", buf)
     atxt = buf.decode("utf-8", "replace")
     assert "Default LAN policy set to: allow" in atxt, f"Allow confirmation missing:\n{atxt}"
-    assert "Policy: allow (isolation paused)" in atxt and "Open: 3 (saved: 1 full, 1 limited)" in atxt, f"Adapted allow summary missing:\n{atxt}"
-    assert "Default Policy:" not in atxt, f"Full overview table should NOT reprint after -default:\n{atxt}"
+    buf = b""
+    os.write(m_fd, b"\n")
+    buf = read_until(m_fd, proc, b"Select action (1-7, Enter to exit): ", buf)
+    stxt = buf.decode("utf-8", "replace")
+    assert "Policy: allow (isolation paused)" in stxt and "Open: 3 (saved: 1 full, 1 limited)" in stxt, f"Adapted allow summary missing:\n{stxt}"
+    assert "Default Policy:" not in stxt, f"Full overview table should NOT reprint after -default:\n{stxt}"
 
     buf = b""
     os.write(m_fd, b"7\n")
     buf = read_until(m_fd, proc, b"Select default policy [1-2, Enter to cancel]: ", buf)
     buf = b""
     os.write(m_fd, b"1\n")
+    buf = read_until(m_fd, proc, b"Press Enter to continue...", buf)
+    buf = b""
+    os.write(m_fd, b"\n")
     buf = read_until(m_fd, proc, b"Select action (1-7, Enter to exit): ", buf)
     assert "Policy: deny (WAN-only)" in buf.decode("utf-8", "replace")
 
-    # Empty Enter exits cleanly
+    # Empty Enter exits cleanly and restores main screen
+    buf = b""
     os.write(m_fd, b"\n")
     assert proc.wait(timeout=5) == 0
+    tail = b""
+    while True:
+        r, _, _ = select.select([m_fd], [], [], 0.1)
+        if not r:
+            break
+        try:
+            c = os.read(m_fd, 4096)
+        except OSError:
+            break
+        if not c:
+            break
+        tail += c
+    assert b"\x1b[?1049l" in tail, f"Missing alt-screen restore on -lan exit:\n{tail!r}"
 finally:
     if proc.poll() is None:
         proc.kill()
@@ -6131,8 +6434,384 @@ bash -c '
   COMP_WORDS=(piawg -lan -default ""); COMP_CWORD=3; _piawg
   printf "%s\n" "${COMPREPLY[@]}" | grep -qx -- "deny"
   printf "%s\n" "${COMPREPLY[@]}" | grep -qx -- "allow"
+  COMP_WORDS=(piawg -lan -allow -); COMP_CWORD=3; _piawg
+  printf "%s\n" "${COMPREPLY[@]}" | grep -qx -- "-all"
+  COMP_WORDS=(piawg -lan -deny -); COMP_CWORD=3; _piawg
+  printf "%s\n" "${COMPREPLY[@]}" | grep -qx -- "-all"
 ' _ "$ROOT_DIR/completions/piawg" || fail "v2.0: bash completion check for -lan / -a -full failed"
 pass "v2.0.0 restore matrix (v2.0 vs v1.x vs PiVPN vs tampered), interactive -lan PTY menu & bash completions"
+
+# 44f. Global LAN allow rules (-all / @all, structural separation from bare all/global client names, firewall, piawg -d, restore, interactive PTY)
+# Error handling for -all
+if run_lan_v2 -lan -allow -all &>/dev/null; then
+  fail "v2.0: -lan -allow -all without target should fail"
+fi
+if run_lan_v2 -lan -deny -all &>/dev/null; then
+  fail "v2.0: -lan -deny -all without target should fail"
+fi
+if run_lan_v2 -lan -full -all &>/dev/null; then
+  fail "v2.0: -lan -full -all should be rejected"
+fi
+if run_lan_v2 -lan -reset -all &>/dev/null; then
+  fail "v2.0: -lan -reset -all should be rejected"
+fi
+if run_lan_v2 -lan -all &>/dev/null; then
+  fail "v2.0: -lan -all without -allow/-deny should be rejected"
+fi
+if run_lan_v2 -lan -allow -all 8.8.8.8 &>/dev/null; then
+  fail "v2.0: -lan -allow -all accepted public IP 8.8.8.8"
+fi
+
+# Bare positional 'all' and 'global' remain valid ordinary client names
+run_lan_v2 -a -n all -y >/dev/null || fail "v2.0: piawg -a -n all should succeed (no reserved-word ban)"
+run_lan_v2 -a -n global -y >/dev/null || fail "v2.0: piawg -a -n global should succeed (no reserved-word ban)"
+run_lan_v2 -lan -allow all 192.168.1.90:80/tcp >/dev/null || fail "v2.0: -lan -allow all <target> failed"
+run_lan_v2 -lan -allow global 192.168.1.91:80/tcp >/dev/null || fail "v2.0: -lan -allow global <target> failed"
+grep -qx "all 192.168.1.90:80/tcp" "$LAN_FRESH_DIR/lan-access.conf" || fail "v2.0: bare 'all' was not stored as per-client rule"
+grep -qx "global 192.168.1.91:80/tcp" "$LAN_FRESH_DIR/lan-access.conf" || fail "v2.0: bare 'global' was not stored as per-client rule"
+! grep -q "^@all " "$LAN_FRESH_DIR/lan-access.conf" || fail "v2.0: bare 'all'/'global' unexpectedly wrote @all rule"
+
+# Add global allow targets with -all flag
+run_lan_v2 -lan -allow -all 192.168.1.12:443/tcp 192.168.1.20 >/dev/null
+grep -qx "@all 192.168.1.12:443/tcp" "$LAN_FRESH_DIR/lan-access.conf" || fail "v2.0: @all port target missing in lan-access.conf"
+grep -qx "@all 192.168.1.20/32" "$LAN_FRESH_DIR/lan-access.conf" || fail "v2.0: @all host target missing in lan-access.conf"
+
+# Verify source-less global rules in PIAWG_LAN_awg0 before REJECT rules (and no per-client duplication)
+python3 - "$LAN_STATE4" << 'PY' || fail "v2.0: global firewall rules verification failed"
+import json, sys
+s4 = json.load(open(sys.argv[1]))
+chain = s4["filter"]["PIAWG_LAN_awg0"]
+r1 = "-d 192.168.1.12/32 -p tcp -m tcp --dport 443 -j RETURN"
+r2 = "-d 192.168.1.20/32 -j RETURN"
+assert chain.count(r1) == 1, f"Expected exactly 1 source-less rule for 192.168.1.12:443/tcp, got:\n{chain}"
+assert chain.count(r2) == 1, f"Expected exactly 1 source-less rule for 192.168.1.20/32, got:\n{chain}"
+first_reject = next(i for i, r in enumerate(chain) if " -j REJECT " in r)
+assert chain.index(r1) < first_reject and chain.index(r2) < first_reject, f"Global rules not before REJECT:\n{chain}"
+PY
+
+# Verify piawg -d reports in-sync with global rules active
+cp "$LAN_FRESH_DIR/awg0.conf" "$OBFS_LIVE_CONF"
+lan_dbg_global=$(
+  PATH="$LAN_BIN:$PATH" OBFS_LIVE_CONF="$OBFS_LIVE_CONF" \
+  PIAWG_DIR="$LAN_FRESH_DIR" REAL_AWG="$LAN_BIN/awg" "$PIAWG_BIN" -d 2>&1
+) || fail "v2.0: piawg -d failed with global LAN rules: $lan_dbg_global"
+echo "$lan_dbg_global" | grep -q "Zero Trust LAN isolation active (PIAWG_LAN_awg0 in sync with lan-access.conf)" || \
+  fail "v2.0: piawg -d false drift with global LAN rules: $lan_dbg_global"
+
+# Verify docker/entrypoint.sh startup compilation produces identical global rules
+PATH="$LAN_BIN:$PATH" \
+PIAWG_ENTRYPOINT_INIT_ONLY=1 PIAWG_TEST_LAN_FIREWALL=1 \
+PIAWG_CLI_BIN="$PIAWG_BIN" PIAWG_DIR="$LAN_FRESH_DIR" REAL_AWG="$MOCK_AWG" \
+  "$ENTRYPOINT_BIN" >/dev/null
+lan_dbg_startup=$(
+  PATH="$LAN_BIN:$PATH" OBFS_LIVE_CONF="$OBFS_LIVE_CONF" \
+  PIAWG_DIR="$LAN_FRESH_DIR" REAL_AWG="$LAN_BIN/awg" "$PIAWG_BIN" -d 2>&1
+) || fail "v2.0: piawg -d failed after entrypoint startup compilation: $lan_dbg_startup"
+echo "$lan_dbg_startup" | grep -q "Zero Trust LAN isolation active (PIAWG_LAN_awg0 in sync with lan-access.conf)" || \
+  fail "v2.0: entrypoint startup compilation drifted from lan-access.conf: $lan_dbg_startup"
+
+# Verify overview and detail display global targets
+ov_glob=$(run_lan_v2 -lan | cat)
+echo "$ov_glob" | grep -Fxq "Global Allow: 192.168.1.12:443/tcp, 192.168.1.20/32" || \
+  fail "v2.0: -lan overview missing Global Allow line:\n$ov_glob"
+
+# Verify backup & restore with @all (and rejection of tampered '@all full')
+run_lan_v2 -bk >/dev/null
+v2_glob_bk=$(ls -t "$LAN_FRESH_DIR/backups"/piawg-backup-*.tgz | head -n 1)
+python3 - "$v2_glob_bk" "$LAN_FRESH_DIR/backups/tampered-global-full.tgz" << 'PY'
+import io, sys, tarfile
+src_tgz, dst_tgz = sys.argv[1:3]
+with tarfile.open(src_tgz, "r:gz") as zin, tarfile.open(dst_tgz, "w:gz") as zout:
+    for m in zin.getmembers():
+        data = zin.extractfile(m).read() if m.isfile() else None
+        if m.name.endswith("/lan-access.conf") or m.name == "lan-access.conf":
+            bad = b"default=deny\n@all full\n"
+            mi = tarfile.TarInfo(m.name)
+            mi.size = len(bad)
+            mi.mode = 0o600
+            zout.addfile(mi, io.BytesIO(bad))
+        else:
+            zout.addfile(m, io.BytesIO(data) if data is not None else None)
+PY
+if run_lan_v2 -rs tampered-global-full.tgz -y &>/dev/null; then
+  fail "v2.0: piawg -rs accepted tampered '@all full' in lan-access.conf!"
+fi
+run_lan_v2 -lan -deny -all 192.168.1.20 >/dev/null
+! grep -q "@all 192.168.1.20/32" "$LAN_FRESH_DIR/lan-access.conf" || fail "v2.0: -deny -all did not remove 192.168.1.20/32"
+grep -qx "@all 192.168.1.12:443/tcp" "$LAN_FRESH_DIR/lan-access.conf" || fail "v2.0: -deny -all removed wrong global target"
+run_lan_v2 -rs "$(basename "$v2_glob_bk")" -y -force >/dev/null
+grep -qx "@all 192.168.1.12:443/tcp" "$LAN_FRESH_DIR/lan-access.conf" && grep -qx "@all 192.168.1.20/32" "$LAN_FRESH_DIR/lan-access.conf" || \
+  fail "v2.0: piawg -rs did not restore @all global rules"
+
+# Remove all global targets via CLI, then test interactive PTY menu options 4 & 5 with '0) All clients (global)'
+run_lan_v2 -lan -deny -all 192.168.1.12:443/tcp 192.168.1.20 >/dev/null
+! grep -q "^@all " "$LAN_FRESH_DIR/lan-access.conf" || fail "v2.0: -deny -all failed to clear all global targets"
+
+python3 - "$PIAWG_BIN" "$LAN_FRESH_DIR" "$MOCK_AWG" << 'PY' || fail "v2.0: interactive global LAN PTY test failed"
+import os, pty, select, subprocess, sys, time
+
+piawg, lan_dir, mock_awg = sys.argv[1:4]
+env = os.environ.copy()
+env.update({
+    "NO_COLOR": "1",
+    "TERM": "xterm-256color",
+    "PIAWG_DIR": lan_dir,
+    "PIAWG_NO_SUDO": "1",
+    "PIAWG_SKIP_SYNC": "1",
+    "REAL_AWG": mock_awg,
+})
+env.pop("PIAWG_NO_ALT_SCREEN", None)
+
+def read_until(fd, proc, needle, buf=b"", timeout=6.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if needle in buf:
+            return buf
+        r, _, _ = select.select([fd], [], [], 0.1)
+        if r:
+            try:
+                chunk = os.read(fd, 4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            buf += chunk
+        elif proc.poll() is not None:
+            break
+    raise AssertionError(f"Timed out waiting for {needle!r}; got:\n{buf.decode('utf-8', 'replace')}")
+
+m_fd, s_fd = pty.openpty()
+proc = subprocess.Popen([piawg, "-lan"], stdin=s_fd, stdout=s_fd, stderr=s_fd, env=env, close_fds=True, start_new_session=True)
+os.close(s_fd)
+buf = b""
+try:
+    buf = read_until(m_fd, proc, b"Select action (1-7, Enter to exit): ", buf)
+
+    # Option 5 when no global targets exist: '0) All clients (global)' must NOT appear; bare Enter cancels cleanly with redraw and no ::: Cancelled.
+    buf = b""
+    os.write(m_fd, b"5\n")
+    buf = read_until(m_fd, proc, b"Select client to remove LAN target(s) (Enter to cancel): ", buf)
+    t5_empty = buf.decode("utf-8", "replace")
+    assert "0) All clients (global)" not in t5_empty, f"Option 5 should hide 0) when no global targets exist:\n{t5_empty}"
+    buf = b""
+    os.write(m_fd, b"\n")
+    buf = read_until(m_fd, proc, b"Select action (1-7, Enter to exit): ", buf)
+    t5_cancel = buf.decode("utf-8", "replace")
+    assert "\x1b[H\x1b[2J" in t5_cancel, f"Picker cancel did not redraw -lan menu:\n{t5_cancel!r}"
+    assert "::: Cancelled." not in t5_cancel, f"Alt-screen picker cancel should not print ::: Cancelled.:\n{t5_cancel}"
+    assert "Press Enter to continue..." not in t5_cancel, f"Alt-screen picker cancel should not pause:\n{t5_cancel}"
+
+    # Option 4: '0) All clients (global)' appears -> select 0 -> add 192.168.1.12:443/tcp
+    buf = b""
+    os.write(m_fd, b"4\n")
+    buf = read_until(m_fd, proc, b"Select client to add allowed LAN target(s) (Enter to cancel): ", buf)
+    t4 = buf.decode("utf-8", "replace")
+    assert "0) All clients (global)" in t4, f"Option 4 missing 0) All clients (global):\n{t4}"
+    buf = b""
+    os.write(m_fd, b"0\n")
+    buf = read_until(m_fd, proc, b"Enter to cancel): ", buf)
+    buf = b""
+    os.write(m_fd, b"192.168.1.12:443/tcp\n")
+    buf = read_until(m_fd, proc, b"Press Enter to continue...", buf)
+    buf = b""
+    os.write(m_fd, b"\n")
+    buf = read_until(m_fd, proc, b"Select action (1-7, Enter to exit): ", buf)
+    t4_done = buf.decode("utf-8", "replace")
+    assert "Global Allow: 192.168.1.12:443/tcp" in t4_done, f"Header summary missing Global Allow:\n{t4_done}"
+
+    # Option 5: '0) All clients (global)' now appears -> select 0 -> remove target 1
+    buf = b""
+    os.write(m_fd, b"5\n")
+    buf = read_until(m_fd, proc, b"Select client to remove LAN target(s) (Enter to cancel): ", buf)
+    t5 = buf.decode("utf-8", "replace")
+    assert "0) All clients (global)" in t5, f"Option 5 missing 0) All clients (global) when global targets exist:\n{t5}"
+    buf = b""
+    os.write(m_fd, b"0\n")
+    buf = read_until(m_fd, proc, b"Enter target number(s) or value(s) to remove (Enter to cancel): ", buf)
+    assert "1) 192.168.1.12:443/tcp" in buf.decode("utf-8", "replace")
+    buf = b""
+    os.write(m_fd, b"1\n")
+    buf = read_until(m_fd, proc, b"Press Enter to continue...", buf)
+    t5_done = buf.decode("utf-8", "replace")
+    assert "Removed last global LAN target" in t5_done, f"Global remove confirmation missing:\n{t5_done}"
+    buf = b""
+    os.write(m_fd, b"\n")
+    buf = read_until(m_fd, proc, b"Select action (1-7, Enter to exit): ", buf)
+    t5_menu = buf.decode("utf-8", "replace")
+    assert "Global Allow:" not in t5_menu, f"Global Allow should disappear once cleared:\n{t5_menu}"
+
+    os.write(m_fd, b"\n")
+    assert proc.wait(timeout=5) == 0
+finally:
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait(timeout=2)
+    os.close(m_fd)
+PY
+pass "v2.0.0 global LAN allow/deny (-all / @all, bare all/global client separation, firewall, piawg -d, restore & interactive PTY)"
+
+# 44g. Sub-menu alt-screen redraw on cancel/navigation, tall-output pager, unified spacing & 10+ number alignment
+ALIGN_DIR="$TMP_ROOT/lan_align_test"
+PIAWG_ENTRYPOINT_INIT_ONLY=1 PIAWG_DIR="$ALIGN_DIR" PIAWG_HOST="vpn.example.com" PIAWG_PORT="443" PIAWG_DNS1="1.1.1.1" REAL_AWG="$MOCK_AWG" "$ENTRYPOINT_BIN" >/dev/null
+for i in $(seq -w 1 12); do
+  PIAWG_DIR="$ALIGN_DIR" PIAWG_NO_SUDO=1 PIAWG_SKIP_SYNC=1 REAL_AWG="$MOCK_AWG" "$PIAWG_BIN" -a -n "dev${i}" -y >/dev/null
+done
+PIAWG_DIR="$ALIGN_DIR" PIAWG_NO_SUDO=1 PIAWG_SKIP_SYNC=1 REAL_AWG="$MOCK_AWG" "$PIAWG_BIN" -lan -allow -all 192.168.1.50:80/tcp >/dev/null
+
+python3 - "$PIAWG_BIN" "$ALIGN_DIR" "$MOCK_AWG" << 'PY' || fail "sub-menu redraw, spacing, and 10+ alignment PTY test failed"
+import fcntl, os, pty, re, select, struct, subprocess, sys, termios, time
+
+piawg, align_dir, mock_awg = sys.argv[1:4]
+env = os.environ.copy()
+env.update({
+    "NO_COLOR": "1",
+    "TERM": "xterm-256color",
+    "PIAWG_DIR": align_dir,
+    "PIAWG_NO_SUDO": "1",
+    "PIAWG_SKIP_SYNC": "1",
+    "REAL_AWG": mock_awg,
+})
+env.pop("PIAWG_NO_ALT_SCREEN", None)
+
+def read_until(fd, proc, needle, buf=b"", timeout=6.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if needle in buf:
+            return buf
+        r, _, _ = select.select([fd], [], [], 0.1)
+        if r:
+            try:
+                chunk = os.read(fd, 4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            buf += chunk
+        elif proc.poll() is not None:
+            break
+    raise AssertionError(f"Timed out waiting for {needle!r}; got:\n{buf.decode('utf-8', 'replace')}")
+
+def strip_ansi(s):
+    return re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", s).replace("\r\n", "\n").replace("\r", "")
+
+# Part 1: Full menu -> option 8 (-lan) -> picker -> Enter cancel -> verify clean redraw, 1 blank line after header/before prompt, and 9)/10) alignment
+m_fd, s_fd = pty.openpty()
+fcntl.ioctl(s_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
+proc = subprocess.Popen([piawg], stdin=s_fd, stdout=s_fd, stderr=s_fd, env=env, close_fds=True, start_new_session=True)
+os.close(s_fd)
+buf = b""
+try:
+    buf = read_until(m_fd, proc, b"Select action (1-18, or 'exit' to quit): ", buf)
+
+    # Enter option 8 (-lan) from main menu: must NOT emit nested 1049h or 1049l
+    buf = b""
+    os.write(m_fd, b"8\n")
+    buf = read_until(m_fd, proc, b"Select action (1-7, Enter to exit): ", buf)
+    assert b"\x1b[?1049h" not in buf and b"\x1b[?1049l" not in buf, f"-lan inside main menu emitted nested alt-screen seqs:\n{buf!r}"
+    assert b"\x1b[H\x1b[2J" in buf, f"-lan menu did not redraw screen:\n{buf!r}"
+    lan_lines = strip_ansi(buf.decode("utf-8", "replace")).split("\n")
+    # Verify exact 1 blank line between Global Allow: header block and '  1) Show all clients'
+    idx_glob = next(i for i, l in enumerate(lan_lines) if l.startswith("Global Allow:"))
+    assert lan_lines[idx_glob + 1] == "" and lan_lines[idx_glob + 2].startswith("  1) Show all clients"), \
+        f"Expected exactly 1 blank line after Global Allow: summary block:\n{lan_lines[idx_glob:idx_glob+4]!r}"
+    # Verify exact 1 blank line between '  7) Toggle default policy' and 'Select action'
+    idx_7 = next(i for i, l in enumerate(lan_lines) if "7) Toggle default policy" in l)
+    assert lan_lines[idx_7 + 1] == "" and lan_lines[idx_7 + 2].startswith("Select action (1-7"), \
+        f"Expected exactly 1 blank line before Select action prompt:\n{lan_lines[idx_7:idx_7+4]!r}"
+
+    # Open client picker (option 4 -> includes 0) All clients (global) + 12 clients)
+    buf = b""
+    os.write(m_fd, b"4\n")
+    buf = read_until(m_fd, proc, b"Select client to add allowed LAN target(s) (Enter to cancel): ", buf)
+    assert b"\x1b[H\x1b[2J" in buf, f"Client picker did not redraw screen:\n{buf!r}"
+    pick_lines = strip_ansi(buf.decode("utf-8", "replace")).split("\n")
+    idx_hdr = next(i for i, l in enumerate(pick_lines) if l == "::: Allow Specific LAN Target :::")
+    assert pick_lines[idx_hdr + 1] == "" and pick_lines[idx_hdr + 2] == "  0) All clients (global)", \
+        f"Expected exactly 1 blank line after picker header and right-aligned 0):\n{pick_lines[idx_hdr:idx_hdr+4]!r}"
+    line_9 = next(l for l in pick_lines if "9) dev09" in l)
+    line_10 = next(l for l in pick_lines if "10) dev10" in l)
+    assert line_9.startswith("  9) dev09") and line_10.startswith(" 10) dev10"), \
+        f"Expected right-aligned 9)/10) in client picker: {line_9!r} vs {line_10!r}"
+    assert line_9.index(")") == line_10.index(")"), \
+        f"')' not vertically aligned: {line_9!r} vs {line_10!r}"
+    idx_12 = next(i for i, l in enumerate(pick_lines) if "12) dev12" in l)
+    assert pick_lines[idx_12 + 1] == "" and pick_lines[idx_12 + 2].startswith("Select client to add allowed LAN target(s)"), \
+        f"Expected exactly 1 blank line between last client and Select prompt:\n{pick_lines[idx_12:idx_12+4]!r}"
+
+    # Press bare Enter to cancel picker -> must immediately redraw -lan menu without ::: Cancelled., pause, or lingering picker items
+    buf = b""
+    os.write(m_fd, b"\n")
+    buf = read_until(m_fd, proc, b"Select action (1-7, Enter to exit): ", buf)
+    assert b"\x1b[H\x1b[2J" in buf, f"Cancel did not redraw -lan menu:\n{buf!r}"
+    cancel_txt = strip_ansi(buf.decode("utf-8", "replace"))
+    assert "::: Cancelled." not in cancel_txt, f"Cancel leaked ::: Cancelled.:\n{cancel_txt}"
+    assert "Press Enter to continue..." not in cancel_txt, f"Cancel paused unexpectedly:\n{cancel_txt}"
+    assert "dev12" not in cancel_txt, f"Lingering picker output stacked above -lan menu:\n{cancel_txt}"
+
+    # Exit -lan back to main menu -> must NOT emit 1049l
+    buf = b""
+    os.write(m_fd, b"\n")
+    buf = read_until(m_fd, proc, b"Select action (1-18, or 'exit' to quit): ", buf)
+    assert b"\x1b[?1049l" not in buf, f"Exiting -lan back to main menu prematurely emitted 1049l:\n{buf!r}"
+
+    # Check option 4 (-s / prompt_select_clients) spacing & 9)/10) alignment
+    buf = b""
+    os.write(m_fd, b"4\n")
+    buf = read_until(m_fd, proc, b"Enter index/name of the client(s) to show (Enter to cancel): ", buf)
+    s_lines = strip_ansi(buf.decode("utf-8", "replace")).split("\n")
+    s_hdr = next(i for i, l in enumerate(s_lines) if l == "::: Available client profiles :::")
+    assert s_lines[s_hdr + 1] == "" and s_lines[s_hdr + 2].startswith("  1) dev01"), \
+        f"prompt_select_clients missing 1 blank line after header:\n{s_lines[s_hdr:s_hdr+4]!r}"
+    s9 = next(l for l in s_lines if "9) dev09" in l)
+    s10 = next(l for l in s_lines if "10) dev10" in l)
+    assert s9.startswith("  9) dev09") and s10.startswith(" 10) dev10") and s9.index(")") == s10.index(")"), \
+        f"prompt_select_clients misaligned 9)/10): {s9!r} vs {s10!r}"
+    s12 = next(i for i, l in enumerate(s_lines) if "12) dev12" in l)
+    assert s_lines[s12 + 1] == "" and s_lines[s12 + 2].startswith("Enter index/name of the client(s)"), \
+        f"prompt_select_clients missing 1 blank line before prompt:\n{s_lines[s12:s12+4]!r}"
+
+    # Cancel -s -> clean return to main menu
+    buf = b""
+    os.write(m_fd, b"\n")
+    buf = read_until(m_fd, proc, b"Select action (1-18, or 'exit' to quit): ", buf)
+    assert "::: Cancelled." not in strip_ansi(buf.decode("utf-8", "replace"))
+
+    # Exit main menu
+    os.write(m_fd, b"exit\n")
+    assert proc.wait(timeout=5) == 0
+finally:
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait(timeout=2)
+    os.close(m_fd)
+
+# Part 2: Tall output in -lan (option 1 Show all clients in 8-row PTY) routes through built-in zero-flicker pager and returns directly to -lan menu on Enter
+m_fd, s_fd = pty.openpty()
+fcntl.ioctl(s_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 8, 100, 0, 0))
+proc = subprocess.Popen([piawg, "-lan"], stdin=s_fd, stdout=s_fd, stderr=s_fd, env=env, close_fds=True, start_new_session=True)
+os.close(s_fd)
+buf = b""
+try:
+    buf = read_until(m_fd, proc, b"Select action (1-7, Enter to exit): ", buf)
+    buf = b""
+    os.write(m_fd, b"1\n")
+    buf = read_until(m_fd, proc, b"Up/Down Scroll | Press Enter to return to menu", buf)
+    assert b"\x1b[?1049l" not in buf, f"Sub-menu pager emitted premature 1049l:\n{buf!r}"
+    # Press Enter in pager -> returns directly to freshly redrawn -lan menu without Press Enter to continue...
+    buf = b""
+    os.write(m_fd, b"\n")
+    buf = read_until(m_fd, proc, b"Select action (1-7, Enter to exit): ", buf)
+    assert b"\x1b[H\x1b[2J" in buf, f"Returning from sub-menu pager did not redraw -lan menu:\n{buf!r}"
+    assert b"Press Enter to continue..." not in buf, f"Returning from sub-menu pager should not double-pause:\n{buf!r}"
+    os.write(m_fd, b"\n")
+    assert proc.wait(timeout=5) == 0
+finally:
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait(timeout=2)
+    os.close(m_fd)
+PY
+pass "sub-menu alt-screen redraw on cancel/navigation, tall-output pager, unified spacing & 10+ number alignment"
 
 echo ""
 echo "ALL DOCKER TESTS PASSED!"

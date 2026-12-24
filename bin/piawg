@@ -201,7 +201,56 @@ _unregister_cleanup() {
   _CLEANUP_PATHS=("${kept[@]}")
 }
 
+_ALT_SCREEN_ACTIVE=0
+_ALT_SCREEN_OWNED=0
+
+_use_alt_screen() {
+  [[ -t 0 && -t 1 && -n "${TERM:-}" && "${TERM}" != "dumb" && "${PIAWG_NO_ALT_SCREEN:-0}" != "1" ]]
+}
+
+if [[ "${_PIAWG_ALT_SCREEN_INHERITED:-0}" == "1" ]] && _use_alt_screen; then
+  _ALT_SCREEN_ACTIVE=1
+fi
+
+_enter_alt_screen() {
+  if _use_alt_screen && (( _ALT_SCREEN_ACTIVE == 0 )); then
+    printf '\033[?1049h'
+    _ALT_SCREEN_ACTIVE=1
+    _ALT_SCREEN_OWNED=1
+  fi
+}
+
+_leave_alt_screen() {
+  if (( _ALT_SCREEN_OWNED == 1 )); then
+    _ALT_SCREEN_OWNED=0
+    _ALT_SCREEN_ACTIVE=0
+    printf '\033[?1049l'
+  fi
+}
+
+_redraw_alt_screen() {
+  if (( _ALT_SCREEN_ACTIVE == 1 )); then
+    printf '\033[H\033[2J'
+  fi
+}
+
+_print_numbered_item() {
+  local width="$1" num="$2" label="$3"
+  if (( width <= 1 )); then
+    printf '  %d) %s\n' "$num" "$label"
+  else
+    printf ' %*d) %s\n' "$width" "$num" "$label"
+  fi
+}
+
+_mark_menu_cancelled() {
+  if [[ -n "${PIAWG_MENU_CANCEL_FILE:-}" ]]; then
+    : > "$PIAWG_MENU_CANCEL_FILE" 2>/dev/null || true
+  fi
+}
+
 _cleanup_on_exit() {
+  _leave_alt_screen
   local _p
   for _p in "${_CLEANUP_PATHS[@]}"; do
     [[ -n "$_p" ]] && rm -rf -- "$_p" 2>/dev/null || true
@@ -879,6 +928,7 @@ fb_dns2 = os.environ.get("PIAWG_FALLBACK_DNS2", "")
 fb_subnet = os.environ.get("PIAWG_FALLBACK_SUBNET", "10.8.1")
 
 CHAIN_NAME = f"PIAWG_LAN_{iface}"
+GLOBAL_KEY = "@all"
 VALID_CLIENT_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 BASE_PRIV_V4 = [
     ipaddress.IPv4Network("192.168.0.0/16"),
@@ -1328,7 +1378,7 @@ def merge_target_into_list(existing_targets, new_raw: str, priv_nets):
     return out, True
 
 
-def remove_target_from_list(existing_targets, rem_raw: str, priv_nets):
+def remove_target_from_list(existing_targets, rem_raw: str, priv_nets, scope_label: str = "the client's whitelist"):
     """Remove rem_raw from existing_targets. Supports splitting <ip>:<port> when /tcp or /udp is denied."""
     canon, net_cidr, port, protos = parse_target(rem_raw, require_private=False, priv_nets=priv_nets)
     parsed = [parse_target(t, require_private=False, priv_nets=priv_nets) for t in existing_targets]
@@ -1336,7 +1386,7 @@ def remove_target_from_list(existing_targets, rem_raw: str, priv_nets):
     if port is None:
         new_list = [existing_targets[i] for i, p in enumerate(parsed) if p[0] != canon]
         if len(new_list) == len(existing_targets):
-            raise KeyError(f"Target '{rem_raw}' is not in the client's whitelist.")
+            raise KeyError(f"Target '{rem_raw}' is not in {scope_label}.")
         return new_list
 
     changed = False
@@ -1358,12 +1408,13 @@ def remove_target_from_list(existing_targets, rem_raw: str, priv_nets):
             out.append(existing_targets[idx])
 
     if not changed:
-        raise KeyError(f"Target '{rem_raw}' is not in the client's whitelist.")
+        raise KeyError(f"Target '{rem_raw}' is not in {scope_label}.")
     return out
 
 
 def load_lan_conf(strict: bool = False):
-    """Return (default_policy, client_order, rules_map).
+    """Return (default_policy, global_targets, client_order, rules_map).
+    global_targets is a list of canonical target strings under '@all'.
     rules_map[client] = {'mode': 'full', 'targets': []} or {'mode': 'limited', 'targets': [...]}
     If lan_conf does not exist:
       - If srv_conf exists -> default='allow' (upgrade transition fallback)
@@ -1372,11 +1423,12 @@ def load_lan_conf(strict: bool = False):
     priv_nets = get_private_v4_nets()
     if not os.path.exists(lan_conf):
         fallback_pol = "allow" if os.path.isfile(srv_conf) else "deny"
-        return fallback_pol, [], {}
+        return fallback_pol, [], [], {}
     if os.path.islink(lan_conf):
         die(f"Refusing to read symlink '{lan_conf}'.")
 
     default_pol = None
+    global_targets = []
     client_order = []
     rules_map = {}
 
@@ -1405,6 +1457,22 @@ def load_lan_conf(strict: bool = False):
                 die(f"Malformed rule in {lan_conf}:{lineno}: '{line}'.")
 
             cname = parts[0]
+            if cname == GLOBAL_KEY:
+                if "full" in parts[1:]:
+                    if strict:
+                        raise ValueError(f"{lan_conf}:{lineno}: '{GLOBAL_KEY}' cannot use 'full'")
+                    die(f"'{GLOBAL_KEY}' cannot use 'full' in {lan_conf}:{lineno} (use 'default=allow' instead).")
+                for raw_t in parts[1:]:
+                    try:
+                        global_targets, _ = merge_target_into_list_allow_any_v4(
+                            global_targets, raw_t, priv_nets, strict_private=False
+                        )
+                    except ValueError as e:
+                        if strict:
+                            raise ValueError(f"{lan_conf}:{lineno}: {e}")
+                        die(f"{lan_conf}:{lineno}: {e}")
+                continue
+
             if (
                 not VALID_CLIENT_RE.match(cname)
                 or cname.startswith("-")
@@ -1453,7 +1521,7 @@ def load_lan_conf(strict: bool = False):
             cleaned_order.append(c)
             cleaned_map[c] = entry
 
-    return default_pol, cleaned_order, cleaned_map
+    return default_pol, global_targets, cleaned_order, cleaned_map
 
 
 def merge_target_into_list_allow_any_v4(existing_targets, new_raw: str, priv_nets, strict_private: bool = False):
@@ -1492,12 +1560,14 @@ def merge_target_into_list_allow_any_v4(existing_targets, new_raw: str, priv_net
     return out, True
 
 
-def save_lan_conf(default_pol: str, client_order, rules_map):
+def save_lan_conf(default_pol: str, global_targets, client_order, rules_map):
     if os.path.islink(lan_conf):
         die(f"Refusing to write symlink '{lan_conf}'.")
     parent = os.path.dirname(lan_conf) or "."
     os.makedirs(parent, mode=0o700, exist_ok=True)
     lines = [f"default={default_pol}"]
+    for t in global_targets:
+        lines.append(f"{GLOBAL_KEY} {t}")
     for cname in client_order:
         entry = rules_map.get(cname)
         if not entry:
@@ -1532,7 +1602,7 @@ def save_lan_conf(default_pol: str, client_order, rules_map):
         raise
 
 
-def build_v4_rules(default_pol: str, rules_map, sorted_peers, priv_nets):
+def build_v4_rules(default_pol: str, global_targets, rules_map, sorted_peers, priv_nets):
     """Return list of canonical iptables rule suffix strings (after '-A <CHAIN> ')."""
     if default_pol == "allow":
         return []
@@ -1548,7 +1618,16 @@ def build_v4_rules(default_pol: str, rules_map, sorted_peers, priv_nets):
             rules.append(f"-s {p['ipv4']}/32 -d {dip}/32 -p udp -m udp --dport 53 -j RETURN")
             rules.append(f"-s {p['ipv4']}/32 -d {dip}/32 -p tcp -m tcp --dport 53 -j RETURN")
 
-    # Rule 3: Client Whitelist (enabled peers only)
+    # Rule 3a: Global Whitelist (source-less, inherited by all current and future clients)
+    for t in global_targets:
+        _, net_cidr, port, protos = parse_target(t, require_private=False, priv_nets=priv_nets)
+        if port is None:
+            rules.append(f"-d {net_cidr} -j RETURN")
+        else:
+            for pr in protos:
+                rules.append(f"-d {net_cidr} -p {pr} -m {pr} --dport {port} -j RETURN")
+
+    # Rule 3b: Client Whitelist (enabled peers only)
     for p in sorted_peers:
         if p["status"] != "enabled" or not p["ipv4"]:
             continue
@@ -1673,18 +1752,18 @@ if cmd == "ensure-init":
     if mode_if_missing not in ("deny", "allow"):
         die(f"Invalid initial mode '{mode_if_missing}'.")
     if not os.path.exists(lan_conf):
-        save_lan_conf(mode_if_missing, [], {})
+        save_lan_conf(mode_if_missing, [], [], {})
     else:
         load_lan_conf(strict=False)
     sys.exit(0)
 
 if cmd == "get-default":
-    default_pol, _, _ = load_lan_conf(strict=False)
+    default_pol, _, _, _ = load_lan_conf(strict=False)
     print(default_pol)
     sys.exit(0)
 
 if cmd == "lockout-status":
-    default_pol, _, rules_map = load_lan_conf(strict=False)
+    default_pol, _, _, rules_map = load_lan_conf(strict=False)
     peers = parse_server_peers()
     if not peers:
         print("no_peers")
@@ -1715,7 +1794,7 @@ def collect_internal_dns(peers, priv_nets):
     return internal_dns_all
 
 if cmd == "summary":
-    default_pol, _, rules_map = load_lan_conf(strict=False)
+    default_pol, global_targets, _, rules_map = load_lan_conf(strict=False)
     priv_nets = get_private_v4_nets()
     peers = sort_peers(parse_server_peers())
     internal_dns_all = collect_internal_dns(peers, priv_nets)
@@ -1762,10 +1841,13 @@ if cmd == "summary":
     if disabled_count:
         parts.append(f"Disabled: {disabled_count}")
     print(" | ".join(parts))
+    if global_targets:
+        g_suffix = " (saved)" if default_pol == "allow" else ""
+        print(f"Global Allow: {', '.join(global_targets)}{g_suffix}")
     sys.exit(0)
 
 if cmd == "overview":
-    default_pol, _, rules_map = load_lan_conf(strict=False)
+    default_pol, global_targets, _, rules_map = load_lan_conf(strict=False)
     priv_nets = get_private_v4_nets()
     peers = sort_peers(parse_server_peers())
 
@@ -1777,6 +1859,9 @@ if cmd == "overview":
     internal_dns_all = collect_internal_dns(peers, priv_nets)
 
     print(f"DNS (internal): {', '.join(internal_dns_all) if internal_dns_all else 'none'}")
+    if global_targets:
+        g_suffix = " (saved)" if default_pol == "allow" else ""
+        print(f"Global Allow: {', '.join(global_targets)}{g_suffix}")
     print("")
 
     rows = []
@@ -1824,7 +1909,7 @@ if cmd == "detail":
     if not args:
         die("Missing client name.")
     target_client = args[0]
-    default_pol, _, rules_map = load_lan_conf(strict=False)
+    default_pol, global_targets, _, rules_map = load_lan_conf(strict=False)
     priv_nets = get_private_v4_nets()
     peers = parse_server_peers()
     peer = next((p for p in peers if p["name"] == target_client), None)
@@ -1867,11 +1952,14 @@ if cmd == "detail":
     print(f"{'IP:':<16}{peer['ipv4'] or '-'}")
     print(f"{'LAN Access:':<16}{access_str}")
     print(f"{'Allowed:':<16}{allowed_str}")
+    if global_targets:
+        g_suffix = " (saved)" if (default_pol == "allow" or peer["status"] == "disabled") else ""
+        print(f"{'Global Allow:':<16}{', '.join(global_targets)}{g_suffix}")
     print(f"{'DNS (internal):':<16}{dns_str}")
     sys.exit(0)
 
 if cmd == "list-compact":
-    default_pol, _, rules_map = load_lan_conf(strict=False)
+    default_pol, _, _, rules_map = load_lan_conf(strict=False)
     peers = parse_server_peers()
     for p in peers:
         cname = p["name"]
@@ -1891,13 +1979,19 @@ if cmd == "client-targets":
     if not args:
         sys.exit(1)
     cname = args[0]
-    _, _, rules_map = load_lan_conf(strict=False)
+    _, _, _, rules_map = load_lan_conf(strict=False)
     entry = rules_map.get(cname)
     if entry and entry["mode"] == "full":
         print("__FULL__")
     elif entry and entry["targets"]:
         for t in entry["targets"]:
             print(t)
+    sys.exit(0)
+
+if cmd == "global-targets":
+    _, global_targets, _, _ = load_lan_conf(strict=False)
+    for t in global_targets:
+        print(t)
     sys.exit(0)
 
 if cmd == "set-full":
@@ -1912,13 +2006,13 @@ if cmd == "set-full":
     if not any(p["name"] == cname for p in peers):
         die(f"Client '{cname}' not found.")
 
-    default_pol, client_order, rules_map = load_lan_conf(strict=False)
+    default_pol, global_targets, client_order, rules_map = load_lan_conf(strict=False)
     prev = rules_map.get(cname)
     had_specific = bool(prev and prev["mode"] == "limited" and prev["targets"])
     if cname not in client_order:
         client_order.append(cname)
     rules_map[cname] = {"mode": "full", "targets": []}
-    save_lan_conf(default_pol, client_order, rules_map)
+    save_lan_conf(default_pol, global_targets, client_order, rules_map)
     if not quiet:
         if had_specific:
             print(f"{cname} now has full LAN access (previous specific rules cleared).")
@@ -1936,10 +2030,10 @@ if cmd == "reset-client":
     if not any(p["name"] == cname for p in peers):
         die(f"Client '{cname}' not found.")
 
-    default_pol, client_order, rules_map = load_lan_conf(strict=False)
+    default_pol, global_targets, client_order, rules_map = load_lan_conf(strict=False)
     client_order = [c for c in client_order if c != cname]
     rules_map.pop(cname, None)
-    save_lan_conf(default_pol, client_order, rules_map)
+    save_lan_conf(default_pol, global_targets, client_order, rules_map)
     print(f"{cname} LAN rules cleared (reverted to default WAN-only).")
     if default_pol == "allow":
         print("::: Note: Global default policy is 'allow' (isolation paused); client will be WAN-only once switched to 'piawg -lan -default deny'.")
@@ -1951,11 +2045,51 @@ if cmd == "remove-client":
     cname = args[0]
     if not os.path.exists(lan_conf):
         sys.exit(0)
-    default_pol, client_order, rules_map = load_lan_conf(strict=False)
+    default_pol, global_targets, client_order, rules_map = load_lan_conf(strict=False)
     if cname in rules_map:
         client_order = [c for c in client_order if c != cname]
         rules_map.pop(cname, None)
-        save_lan_conf(default_pol, client_order, rules_map)
+        save_lan_conf(default_pol, global_targets, client_order, rules_map)
+    sys.exit(0)
+
+if cmd == "allow-global":
+    if not args:
+        die("Usage: piawg -lan -allow -all <target...>")
+    default_pol, global_targets, client_order, rules_map = load_lan_conf(strict=False)
+    priv_nets = get_private_v4_nets()
+    cur_targets = list(global_targets)
+    for rt in args:
+        try:
+            cur_targets, _ = merge_target_into_list(cur_targets, rt, priv_nets)
+        except ValueError as e:
+            die(str(e))
+    save_lan_conf(default_pol, cur_targets, client_order, rules_map)
+    print(f"Updated global LAN whitelist (all clients): {', '.join(cur_targets)}")
+    if default_pol == "allow":
+        print("::: Note: Global default policy is 'allow' (isolation paused); saved rules will apply once switched to 'piawg -lan -default deny'.")
+    sys.exit(0)
+
+if cmd == "deny-global":
+    if not args:
+        die("Usage: piawg -lan -deny -all <target...>")
+    default_pol, global_targets, client_order, rules_map = load_lan_conf(strict=False)
+    if not global_targets:
+        die("No global LAN targets are currently configured.")
+    priv_nets = get_private_v4_nets()
+    cur_targets = list(global_targets)
+    for rt in args:
+        try:
+            cur_targets = remove_target_from_list(cur_targets, rt, priv_nets, scope_label="the global whitelist")
+        except (ValueError, KeyError) as e:
+            msg = e.args[0] if e.args else str(e)
+            die(str(msg))
+    save_lan_conf(default_pol, cur_targets, client_order, rules_map)
+    if cur_targets:
+        print(f"Updated global LAN whitelist (all clients): {', '.join(cur_targets)}")
+    else:
+        print("Removed last global LAN target (all clients).")
+    if default_pol == "allow":
+        print("::: Note: Global default policy is 'allow' (isolation paused); updated rules will apply once switched to 'piawg -lan -default deny'.")
     sys.exit(0)
 
 if cmd == "allow-targets":
@@ -1967,7 +2101,7 @@ if cmd == "allow-targets":
     if not any(p["name"] == cname for p in peers):
         die(f"Client '{cname}' not found.")
 
-    default_pol, client_order, rules_map = load_lan_conf(strict=False)
+    default_pol, global_targets, client_order, rules_map = load_lan_conf(strict=False)
     entry = rules_map.get(cname)
     if entry and entry["mode"] == "full":
         die(
@@ -1986,7 +2120,7 @@ if cmd == "allow-targets":
     if cname not in client_order:
         client_order.append(cname)
     rules_map[cname] = {"mode": "limited", "targets": cur_targets}
-    save_lan_conf(default_pol, client_order, rules_map)
+    save_lan_conf(default_pol, global_targets, client_order, rules_map)
     print(f"Updated LAN whitelist for {cname}: {', '.join(cur_targets)}")
     if default_pol == "allow":
         print("::: Note: Global default policy is 'allow' (isolation paused); saved rules will apply once switched to 'piawg -lan -default deny'.")
@@ -2001,7 +2135,7 @@ if cmd == "deny-targets":
     if not any(p["name"] == cname for p in peers):
         die(f"Client '{cname}' not found.")
 
-    default_pol, client_order, rules_map = load_lan_conf(strict=False)
+    default_pol, global_targets, client_order, rules_map = load_lan_conf(strict=False)
     entry = rules_map.get(cname)
     if entry and entry["mode"] == "full":
         die(
@@ -2021,12 +2155,12 @@ if cmd == "deny-targets":
 
     if cur_targets:
         rules_map[cname] = {"mode": "limited", "targets": cur_targets}
-        save_lan_conf(default_pol, client_order, rules_map)
+        save_lan_conf(default_pol, global_targets, client_order, rules_map)
         print(f"Updated LAN whitelist for {cname}: {', '.join(cur_targets)}")
     else:
         client_order = [c for c in client_order if c != cname]
         rules_map.pop(cname, None)
-        save_lan_conf(default_pol, client_order, rules_map)
+        save_lan_conf(default_pol, global_targets, client_order, rules_map)
         print(f"Removed last LAN target for {cname} (reverted to WAN-only).")
     if default_pol == "allow":
         print("::: Note: Global default policy is 'allow' (isolation paused); updated rules will apply once switched to 'piawg -lan -default deny'.")
@@ -2036,8 +2170,8 @@ if cmd == "set-default":
     if len(args) != 1 or args[0] not in ("deny", "allow"):
         die("Usage: piawg -lan -default <deny|allow>")
     new_pol = args[0]
-    _, client_order, rules_map = load_lan_conf(strict=False)
-    save_lan_conf(new_pol, client_order, rules_map)
+    _, global_targets, client_order, rules_map = load_lan_conf(strict=False)
+    save_lan_conf(new_pol, global_targets, client_order, rules_map)
     if new_pol == "deny":
         print("::: Default LAN policy set to: deny (WAN-only; saved client rules active)")
     else:
@@ -2046,11 +2180,11 @@ if cmd == "set-default":
 
 if cmd == "emit-restore":
     fam = args[0] if args else "v4"
-    default_pol, _, rules_map = load_lan_conf(strict=False)
+    default_pol, global_targets, _, rules_map = load_lan_conf(strict=False)
     priv_nets = get_private_v4_nets()
     sorted_peers = sort_peers(parse_server_peers())
     if fam == "v4":
-        body_rules = build_v4_rules(default_pol, rules_map, sorted_peers, priv_nets)
+        body_rules = build_v4_rules(default_pol, global_targets, rules_map, sorted_peers, priv_nets)
     elif fam == "v6":
         body_rules = build_v6_rules(default_pol, rules_map, sorted_peers, priv_nets)
     else:
@@ -2066,7 +2200,7 @@ if cmd == "emit-restore":
 if cmd == "verify-live":
     # Reads filter -S dump from PIAWG_LIVE_V4_FILTER (and optional PIAWG_LIVE_V6_FILTER)
     try:
-        default_pol, _, rules_map = load_lan_conf(strict=True)
+        default_pol, global_targets, _, rules_map = load_lan_conf(strict=True)
     except ValueError as e:
         print(f"FAIL:Invalid lan-access.conf ({e})")
         sys.exit(0)
@@ -2145,7 +2279,7 @@ if cmd == "verify-live":
 
     priv_nets = get_private_v4_nets()
     sorted_peers = sort_peers(parse_server_peers())
-    exp_v4 = build_v4_rules(default_pol, rules_map, sorted_peers, priv_nets)
+    exp_v4 = build_v4_rules(default_pol, global_targets, rules_map, sorted_peers, priv_nets)
     err_v4 = check_dump(v4_dump, exp_v4, is_v6=False)
     if err_v4:
         print(f"FAIL:{err_v4}")
@@ -2354,9 +2488,11 @@ teardown_lan_firewall() {
 _lan_pick_single_client() {
   local -n _out_client="$1"
   local prompt_msg="$2"
+  local include_global="${3:-0}"
+  local header_title="${4:-}"
   _out_client=""
   local -a names=() labels=()
-  local status name pub ip idx pick
+  local status name pub ip idx pick total num_w
   while IFS=$'\t' read -r status name pub ip; do
     [[ -n "$name" ]] || continue
     names+=("$name")
@@ -2367,30 +2503,51 @@ _lan_pick_single_client() {
     fi
   done < <(parse_peers_sorted)
 
-  if (( ${#names[@]} == 0 )); then
-    echo "::: No clients configured."
-    return 1
+  _redraw_alt_screen
+  if [[ -n "$header_title" ]]; then
+    echo "$header_title"
   fi
 
+  if (( ${#names[@]} == 0 && include_global == 0 )); then
+    [[ -n "$header_title" ]] && echo ""
+    echo "::: No clients configured."
+    return 2
+  fi
+
+  [[ -n "$header_title" ]] && echo ""
+  total="${#names[@]}"
+  num_w="${#total}"
+  if (( include_global == 1 )); then
+    _print_numbered_item "$num_w" 0 "All clients (global)"
+  fi
   for idx in "${!names[@]}"; do
-    echo "  $((idx + 1))) ${labels[$idx]}"
+    _print_numbered_item "$num_w" "$((idx + 1))" "${labels[$idx]}"
   done
+  echo ""
 
   while true; do
     pick=""
     if ! read -e -r -p "$prompt_msg" pick; then
       echo ""
-      echo "::: Cancelled."
+      if (( _ALT_SCREEN_ACTIVE == 0 )); then
+        echo "::: Cancelled."
+      fi
       return 1
     fi
     pick="${pick#"${pick%%[![:space:]]*}"}"
     pick="${pick%"${pick##*[![:space:]]}"}"
     if [[ -z "$pick" ]]; then
-      echo "::: Cancelled."
+      if (( _ALT_SCREEN_ACTIVE == 0 )); then
+        echo "::: Cancelled."
+      fi
       return 1
     fi
     if [[ "$pick" =~ ^[0-9]+$ ]]; then
       idx=$((10#$pick))
+      if (( include_global == 1 && idx == 0 )); then
+        _out_client="@all"
+        return 0
+      fi
       if (( idx >= 1 && idx <= ${#names[@]} )); then
         _out_client="${names[$((idx - 1))]}"
         return 0
@@ -2408,14 +2565,181 @@ _lan_pick_single_client() {
   done
 }
 
-cmd_lan_interactive() {
-  local choice="" chosen_client="" raw_line="" pol_pick=""
-  local -a t_arr=()
+_lan_inspect_clients_loop() {
+  local -a names=() labels=()
+  local status name pub ip idx pick total num_w
+  while IFS=$'\t' read -r status name pub ip; do
+    [[ -n "$name" ]] || continue
+    names+=("$name")
+    if [[ "$status" == "disabled" ]]; then
+      labels+=("${name} (${ip:-?}) [disabled]")
+    else
+      labels+=("${name} (${ip:-?})")
+    fi
+  done < <(parse_peers_sorted)
+
+  if (( ${#names[@]} == 0 )); then
+    _redraw_alt_screen
+    echo "::: Inspect Client Details :::"
+    echo ""
+    echo "::: No clients configured."
+    _submenu_pause || return 1
+    return 0
+  fi
+
+  total="${#names[@]}"
+  num_w="${#total}"
+
+  local tmp_out="" tmp_page=""
+  tmp_out=$(mktemp "${TMPDIR:-/tmp}/piawg-lan-inspect.XXXXXX") || return 0
+  _register_cleanup "$tmp_out"
+
+  local has_inline=0 selected="" n="" term_rows=0 term_cols=80
+  local detail_lines=0 combined_height=0 div_w=60 divider="" page_rc=0 _pause=""
 
   while true; do
+    _redraw_alt_screen
+    echo "::: Inspect Client Details :::"
     echo ""
+    for idx in "${!names[@]}"; do
+      _print_numbered_item "$num_w" "$((idx + 1))" "${labels[$idx]}"
+    done
+
+    if (( has_inline == 1 )); then
+      echo ""
+      div_w="$term_cols"
+      (( div_w <= 0 )) && div_w=60
+      printf -v divider '%*s' "$div_w" ''
+      echo "${divider// /─}"
+      cat "$tmp_out"
+    fi
+    echo ""
+
+    selected=""
+    while true; do
+      pick=""
+      if ! read -e -r -p "Select client to inspect (Enter to return): " pick; then
+        echo ""
+        rm -f "$tmp_out" 2>/dev/null || true
+        _unregister_cleanup "$tmp_out"
+        return 0
+      fi
+      pick="${pick#"${pick%%[![:space:]]*}"}"
+      pick="${pick%"${pick##*[![:space:]]}"}"
+      if [[ -z "$pick" ]]; then
+        rm -f "$tmp_out" 2>/dev/null || true
+        _unregister_cleanup "$tmp_out"
+        return 0
+      fi
+      if [[ "$pick" =~ ^[0-9]+$ ]]; then
+        idx=$((10#$pick))
+        if (( idx >= 1 && idx <= ${#names[@]} )); then
+          selected="${names[$((idx - 1))]}"
+          break
+        fi
+      else
+        for n in "${names[@]}"; do
+          if [[ "$n" == "$pick" ]]; then
+            selected="$n"
+            break
+          fi
+        done
+        [[ -n "$selected" ]] && break
+      fi
+      err "Invalid client selection '${pick}'."
+    done
+
+    if [[ -z "${NO_COLOR:-}" ]]; then
+      FORCE_COLOR=1 "$0" -lan "$selected" >"$tmp_out" 2>&1 || true
+    else
+      "$0" -lan "$selected" >"$tmp_out" 2>&1 || true
+    fi
+
+    term_rows=0
+    term_cols=80
+    if [[ -t 1 ]]; then
+      read -r term_rows term_cols < <(stty size 2>/dev/null) || true
+    fi
+    if (( term_rows <= 0 )); then
+      term_rows="${LINES:-0}"
+      [[ "$term_rows" =~ ^[0-9]+$ ]] || term_rows=0
+    fi
+    if (( term_cols <= 0 )); then
+      term_cols="${COLUMNS:-80}"
+      [[ "$term_cols" =~ ^[0-9]+$ ]] || term_cols=80
+    fi
+
+    detail_lines=$(wc -l < "$tmp_out" 2>/dev/null || echo 0)
+    detail_lines="${detail_lines//[[:space:]]/}"
+    [[ "$detail_lines" =~ ^[0-9]+$ ]] || detail_lines=0
+    combined_height=$(( ${#names[@]} + detail_lines + 6 ))
+
+    if (( term_rows == 0 || combined_height <= term_rows )); then
+      has_inline=1
+    else
+      has_inline=0
+      _redraw_alt_screen
+      tmp_page=$(mktemp "${TMPDIR:-/tmp}/piawg-lan-inspect-page.XXXXXX") || tmp_page=""
+      if [[ -n "$tmp_page" ]]; then
+        _register_cleanup "$tmp_page"
+        {
+          echo "::: Client Details :::"
+          echo ""
+          cat "$tmp_out"
+        } > "$tmp_page"
+        page_rc=0
+        if (( _ALT_SCREEN_ACTIVE == 1 )) && command -v python3 >/dev/null 2>&1; then
+          _page_file_if_tall "$tmp_page" || page_rc=$?
+        fi
+        if (( page_rc != 2 )); then
+          cat "$tmp_page"
+          if (( _ALT_SCREEN_ACTIVE == 1 )); then
+            echo ""
+            _pause=""
+            if ! read -e -r -p "Press Enter to return to client list..." _pause; then
+              echo ""
+              rm -f "$tmp_page" "$tmp_out" 2>/dev/null || true
+              _unregister_cleanup "$tmp_page"
+              _unregister_cleanup "$tmp_out"
+              return 1
+            fi
+          fi
+        fi
+        rm -f "$tmp_page" 2>/dev/null || true
+        _unregister_cleanup "$tmp_page"
+      else
+        echo "::: Client Details :::"
+        echo ""
+        cat "$tmp_out"
+        if (( _ALT_SCREEN_ACTIVE == 1 )); then
+          echo ""
+          _pause=""
+          if ! read -e -r -p "Press Enter to return to client list..." _pause; then
+            echo ""
+            rm -f "$tmp_out" 2>/dev/null || true
+            _unregister_cleanup "$tmp_out"
+            return 1
+          fi
+        fi
+      fi
+    fi
+  done
+}
+
+cmd_lan_interactive() {
+  local choice="" chosen_client="" raw_line="" pol_pick="" pick_rc=0
+  local -a t_arr=()
+
+  _enter_alt_screen
+
+  while true; do
+    _redraw_alt_screen
+    if (( _ALT_SCREEN_ACTIVE == 0 )); then
+      echo ""
+    fi
     echo "::: LAN Access Management :::"
     run_lan_engine summary
+    echo ""
     cat << 'LAN_MENU'
   1) Show all clients
   2) Inspect client details         (<client>)
@@ -2430,10 +2754,12 @@ LAN_MENU
       choice=""
       if ! read -e -r -p "Select action (1-7, Enter to exit): " choice; then
         echo ""
+        _leave_alt_screen
         return 0
       fi
       choice="${choice//[[:space:]]/}"
       if [[ -z "$choice" ]]; then
+        _leave_alt_screen
         return 0
       fi
       case "$choice" in
@@ -2444,24 +2770,38 @@ LAN_MENU
       esac
     done
 
-    echo ""
+    if (( _ALT_SCREEN_ACTIVE == 0 )); then
+      echo ""
+    fi
     case "$choice" in
       1)
-        run_lan_engine overview
+        _redraw_alt_screen
+        _run_submenu_output run_lan_engine overview || { _leave_alt_screen; return 0; }
         ;;
       2)
-        if _lan_pick_single_client chosen_client "Select client to inspect (Enter to cancel): "; then
-          echo ""
-          "$0" -lan "$chosen_client" || true
-        fi
+        _lan_inspect_clients_loop || { _leave_alt_screen; return 0; }
         ;;
       3)
-        if _lan_pick_single_client chosen_client "Select client for full LAN access (Enter to cancel): "; then
-          "$0" -lan -full "$chosen_client" || true
+        pick_rc=0
+        _lan_pick_single_client chosen_client "Select client for full LAN access (Enter to cancel): " 0 "::: Grant Full LAN Access :::" || pick_rc=$?
+        if (( pick_rc == 0 )); then
+          _redraw_alt_screen
+          _run_submenu_output "$0" -lan -full "$chosen_client" || { _leave_alt_screen; return 0; }
+        elif (( pick_rc == 2 )); then
+          _submenu_pause || { _leave_alt_screen; return 0; }
         fi
         ;;
       4)
-        if _lan_pick_single_client chosen_client "Select client to add allowed LAN target(s) (Enter to cancel): "; then
+        pick_rc=0
+        _lan_pick_single_client chosen_client "Select client to add allowed LAN target(s) (Enter to cancel): " 1 "::: Allow Specific LAN Target :::" || pick_rc=$?
+        if (( pick_rc == 0 )); then
+          _redraw_alt_screen
+          if [[ "$chosen_client" == "@all" ]]; then
+            echo "::: Allow Global LAN Target(s) (All Clients) :::"
+          else
+            echo "::: Allow LAN Target(s) for ${chosen_client} :::"
+          fi
+          echo ""
           raw_line=""
           if ! read -e -r -p "Enter target(s) (e.g. 192.168.1.50, 192.168.2.0/24, 192.168.1.50:8096/tcp; Enter to cancel): " raw_line; then
             echo ""
@@ -2470,26 +2810,56 @@ LAN_MENU
           raw_line="${raw_line//,/ }"
           read -ra t_arr <<< "$raw_line"
           if (( ${#t_arr[@]} == 0 )); then
-            echo "::: Cancelled."
+            if (( _ALT_SCREEN_ACTIVE == 0 )); then
+              echo "::: Cancelled."
+            fi
+          elif [[ "$chosen_client" == "@all" ]]; then
+            _redraw_alt_screen
+            _run_submenu_output "$0" -lan -allow -all "${t_arr[@]}" || { _leave_alt_screen; return 0; }
           else
-            "$0" -lan -allow "$chosen_client" "${t_arr[@]}" || true
+            _redraw_alt_screen
+            _run_submenu_output "$0" -lan -allow "$chosen_client" "${t_arr[@]}" || { _leave_alt_screen; return 0; }
           fi
+        elif (( pick_rc == 2 )); then
+          _submenu_pause || { _leave_alt_screen; return 0; }
         fi
         ;;
       5)
-        if _lan_pick_single_client chosen_client "Select client to remove LAN target(s) (Enter to cancel): "; then
+        local -a glob_t=()
+        local has_global=0
+        mapfile -t glob_t < <(run_lan_engine global-targets)
+        (( ${#glob_t[@]} > 0 )) && has_global=1
+        pick_rc=0
+        _lan_pick_single_client chosen_client "Select client to remove LAN target(s) (Enter to cancel): " "$has_global" "::: Remove Allowed LAN Target :::" || pick_rc=$?
+        if (( pick_rc == 0 )); then
           local -a cur_t=()
-          mapfile -t cur_t < <(run_lan_engine client-targets "$chosen_client")
-          if (( ${#cur_t[@]} == 1 )) && [[ "${cur_t[0]}" == "__FULL__" ]]; then
-            err "${chosen_client} currently has full LAN access. Run \"piawg -lan -reset ${chosen_client}\" first to allow only specific IPs or ports."
-          elif (( ${#cur_t[@]} == 0 )); then
-            echo "::: ${chosen_client} has no whitelisted LAN targets (currently WAN-only)."
+          if [[ "$chosen_client" == "@all" ]]; then
+            cur_t=("${glob_t[@]}")
           else
-            echo "::: Current allowed targets for ${chosen_client} :::"
-            local ti
+            mapfile -t cur_t < <(run_lan_engine client-targets "$chosen_client")
+          fi
+          if (( ${#cur_t[@]} == 1 )) && [[ "${cur_t[0]}" == "__FULL__" ]]; then
+            _redraw_alt_screen
+            err "${chosen_client} currently has full LAN access. Run \"piawg -lan -reset ${chosen_client}\" first to allow only specific IPs or ports."
+            _submenu_pause || { _leave_alt_screen; return 0; }
+          elif (( ${#cur_t[@]} == 0 )); then
+            _redraw_alt_screen
+            echo "::: ${chosen_client} has no whitelisted LAN targets (currently WAN-only)."
+            _submenu_pause || { _leave_alt_screen; return 0; }
+          else
+            _redraw_alt_screen
+            if [[ "$chosen_client" == "@all" ]]; then
+              echo "::: Current global allowed targets (all clients) :::"
+            else
+              echo "::: Current allowed targets for ${chosen_client} :::"
+            fi
+            echo ""
+            local ti cur_total="${#cur_t[@]}" cur_w
+            cur_w="${#cur_total}"
             for ti in "${!cur_t[@]}"; do
-              echo "  $((ti + 1))) ${cur_t[$ti]}"
+              _print_numbered_item "$cur_w" "$((ti + 1))" "${cur_t[$ti]}"
             done
+            echo ""
             raw_line=""
             if ! read -e -r -p "Enter target number(s) or value(s) to remove (Enter to cancel): " raw_line; then
               echo ""
@@ -2498,7 +2868,9 @@ LAN_MENU
             raw_line="${raw_line//,/ }"
             read -ra t_arr <<< "$raw_line"
             if (( ${#t_arr[@]} == 0 )); then
-              echo "::: Cancelled."
+              if (( _ALT_SCREEN_ACTIVE == 0 )); then
+                echo "::: Cancelled."
+              fi
             else
               local -a mapped_t=() tok tidx
               for tok in "${t_arr[@]}"; do
@@ -2513,19 +2885,35 @@ LAN_MENU
                   mapped_t+=("$tok")
                 fi
               done
-              "$0" -lan -deny "$chosen_client" "${mapped_t[@]}" || true
+              _redraw_alt_screen
+              if [[ "$chosen_client" == "@all" ]]; then
+                _run_submenu_output "$0" -lan -deny -all "${mapped_t[@]}" || { _leave_alt_screen; return 0; }
+              else
+                _run_submenu_output "$0" -lan -deny "$chosen_client" "${mapped_t[@]}" || { _leave_alt_screen; return 0; }
+              fi
             fi
           fi
+        elif (( pick_rc == 2 )); then
+          _submenu_pause || { _leave_alt_screen; return 0; }
         fi
         ;;
       6)
-        if _lan_pick_single_client chosen_client "Select client to reset to WAN-only (Enter to cancel): "; then
-          "$0" -lan -reset "$chosen_client" || true
+        pick_rc=0
+        _lan_pick_single_client chosen_client "Select client to reset to WAN-only (Enter to cancel): " 0 "::: Reset Client to WAN-Only :::" || pick_rc=$?
+        if (( pick_rc == 0 )); then
+          _redraw_alt_screen
+          _run_submenu_output "$0" -lan -reset "$chosen_client" || { _leave_alt_screen; return 0; }
+        elif (( pick_rc == 2 )); then
+          _submenu_pause || { _leave_alt_screen; return 0; }
         fi
         ;;
       7)
+        _redraw_alt_screen
+        echo "::: Toggle Default LAN Policy :::"
+        echo ""
         echo "  1) deny  — Zero Trust WAN-only by default (enforces saved rules)"
         echo "  2) allow — Pause LAN isolation globally (preserves saved rules)"
+        echo ""
         pol_pick=""
         if ! read -e -r -p "Select default policy [1-2, Enter to cancel]: " pol_pick; then
           echo ""
@@ -2533,10 +2921,24 @@ LAN_MENU
         fi
         pol_pick="${pol_pick//[[:space:]]/}"
         case "${pol_pick,,}" in
-          "")       echo "::: Cancelled." ;;
-          1|deny)   "$0" -lan -default deny || true ;;
-          2|allow)  "$0" -lan -default allow || true ;;
-          *)        err "Invalid policy selection '${pol_pick}'." ;;
+          "")
+            if (( _ALT_SCREEN_ACTIVE == 0 )); then
+              echo "::: Cancelled."
+            fi
+            ;;
+          1|deny)
+            _redraw_alt_screen
+            _PIAWG_ALT_SCREEN_INHERITED="$_ALT_SCREEN_ACTIVE" "$0" -lan -default deny || true
+            _submenu_pause || { _leave_alt_screen; return 0; }
+            ;;
+          2|allow)
+            _redraw_alt_screen
+            _run_submenu_output "$0" -lan -default allow || { _leave_alt_screen; return 0; }
+            ;;
+          *)
+            err "Invalid policy selection '${pol_pick}'."
+            _submenu_pause || { _leave_alt_screen; return 0; }
+            ;;
         esac
         ;;
     esac
@@ -2544,21 +2946,23 @@ LAN_MENU
 }
 
 cmd_lan() {
-  local action="" default_arg="" assume_yes=0
+  local action="" default_arg="" assume_yes=0 target_all=0
   local -a pos_args=()
 
   while [[ $# -gt 0 ]]; do
     case "$1" in
       -h)
         cat << 'LAN_HELP'
-::: Manage Zero Trust LAN Isolation & Per-Client Whitelist Rules
+::: Manage Zero Trust LAN Isolation & Per-Client/Global Whitelist Rules
 :::
 ::: Usage:
 :::   piawg -lan                              Overview of all clients (interactive menu in TTY)
 :::   piawg -lan <client>                     Detailed LAN access & DNS view for a single client
 :::   piawg -lan -full <client>               Grant full LAN access (clears previous specific rules)
 :::   piawg -lan -allow <client> <target...>  Add one or more private LAN whitelist targets
+:::   piawg -lan -allow -all <target...>      Add global private LAN whitelist targets (all clients)
 :::   piawg -lan -deny <client> <target...>   Remove one or more private LAN whitelist targets
+:::   piawg -lan -deny -all <target...>       Remove global private LAN whitelist targets (all clients)
 :::   piawg -lan -reset <client>              Clear all rules for client (revert to WAN-only)
 :::   piawg -lan -default <deny|allow> [-y]   Switch global default policy (preserves saved rules)
 :::   piawg -lan -h                           Show this usage dialog
@@ -2577,6 +2981,10 @@ LAN_HELP
           exit 1
         fi
         action="${1#-}"
+        shift
+        ;;
+      -all)
+        target_all=1
         shift
         ;;
       -default)
@@ -2616,6 +3024,10 @@ LAN_HELP
   require_conf
 
   if [[ -z "$action" ]]; then
+    if (( target_all == 1 )); then
+      err "Option '-all' is only valid with '-allow' or '-deny'."
+      exit 1
+    fi
     if (( assume_yes == 1 )); then
       err "Option '-y' is only valid with 'piawg -lan -default deny -y'."
       exit 1
@@ -2635,6 +3047,11 @@ LAN_HELP
       err "Unexpected extra argument '${pos_args[1]}'. Use 'piawg -lan -allow <client> <target...>' to add rules."
       exit 1
     fi
+  fi
+
+  if (( target_all == 1 )) && [[ "$action" != "allow" && "$action" != "deny" ]]; then
+    err "Option '-all' is only valid with '-allow' or '-deny'."
+    exit 1
   fi
 
   if [[ "$action" != "default" && "$assume_yes" -eq 1 ]]; then
@@ -2666,26 +3083,48 @@ LAN_HELP
       apply_lan_firewall
       ;;
     allow)
-      if (( ${#pos_args[@]} < 2 )); then
-        err "Usage: piawg -lan -allow <client> <target...>"
-        exit 1
+      if (( target_all == 1 )); then
+        if (( ${#pos_args[@]} < 1 )); then
+          err "Usage: piawg -lan -allow -all <target...>"
+          exit 1
+        fi
+        acquire_lock
+        ensure_lan_conf
+        run_lan_engine allow-global "${pos_args[@]}"
+        apply_lan_firewall
+      else
+        if (( ${#pos_args[@]} < 2 )); then
+          err "Usage: piawg -lan -allow <client> <target...>"
+          exit 1
+        fi
+        validate_client_name "${pos_args[0]}" || exit 1
+        acquire_lock
+        ensure_lan_conf
+        run_lan_engine allow-targets "${pos_args[@]}"
+        apply_lan_firewall
       fi
-      validate_client_name "${pos_args[0]}" || exit 1
-      acquire_lock
-      ensure_lan_conf
-      run_lan_engine allow-targets "${pos_args[@]}"
-      apply_lan_firewall
       ;;
     deny)
-      if (( ${#pos_args[@]} < 2 )); then
-        err "Usage: piawg -lan -deny <client> <target...>"
-        exit 1
+      if (( target_all == 1 )); then
+        if (( ${#pos_args[@]} < 1 )); then
+          err "Usage: piawg -lan -deny -all <target...>"
+          exit 1
+        fi
+        acquire_lock
+        ensure_lan_conf
+        run_lan_engine deny-global "${pos_args[@]}"
+        apply_lan_firewall
+      else
+        if (( ${#pos_args[@]} < 2 )); then
+          err "Usage: piawg -lan -deny <client> <target...>"
+          exit 1
+        fi
+        validate_client_name "${pos_args[0]}" || exit 1
+        acquire_lock
+        ensure_lan_conf
+        run_lan_engine deny-targets "${pos_args[@]}"
+        apply_lan_firewall
       fi
-      validate_client_name "${pos_args[0]}" || exit 1
-      acquire_lock
-      ensure_lan_conf
-      run_lan_engine deny-targets "${pos_args[@]}"
-      apply_lan_firewall
       ;;
     default)
       if (( ${#pos_args[@]} != 0 )); then
@@ -2844,7 +3283,7 @@ cmd_help() {
 :::   -qr           Show client QR code (-a256 supported)
 :::    -s           Print the conf profile of one or more clients
 :::    -r           Remove one or more clients and revoke access
-:::  -lan           Manage Zero Trust LAN isolation & client whitelists
+:::  -lan           Manage Zero Trust LAN isolation & global/client whitelists
 :::  -off           Disable one or more clients (-v to list disabled)
 :::   -on           Re-enable one or more disabled clients (-v to list)
 :::   -bk           Backup server config, keys & client profiles
@@ -2960,17 +3399,23 @@ cmd_debug() {
     has_error=1
   fi
 
-  local dbg_vpn_cidr nat_ok=0 nat_scoped=0 nat_rules="" fwd_rules="" ipt_bin
+  local ipt_ver="unavailable" ip6t_ver="unavailable"
+  if command -v iptables &>/dev/null; then
+    ipt_ver=$(iptables --version 2>/dev/null | head -n1 || true)
+    ipt_ver="${ipt_ver:-unavailable}"
+  fi
+  if command -v ip6tables &>/dev/null; then
+    ip6t_ver=$(ip6tables --version 2>/dev/null | head -n1 || true)
+    ip6t_ver="${ip6t_ver:-unavailable}"
+  fi
+  echo "  [INFO] Firewall backend: ${ipt_ver}; ${ip6t_ver}"
+
+  local dbg_vpn_cidr nat_ok=0 nat_scoped=0 nat_rules="" fwd_rules=""
   dbg_vpn_cidr="$(get_server_ipv4_cidr)"
-  for ipt_bin in iptables iptables-legacy; do
-    command -v "$ipt_bin" &>/dev/null || continue
-    if [[ -z "$nat_rules" ]]; then
-      nat_rules=$("$ipt_bin" -t nat -S 2>/dev/null || true)
-    fi
-    if [[ -z "$fwd_rules" ]]; then
-      fwd_rules=$("$ipt_bin" -t filter -S FORWARD 2>/dev/null || "$ipt_bin" -S FORWARD 2>/dev/null || true)
-    fi
-  done
+  if command -v iptables &>/dev/null; then
+    nat_rules=$(iptables -t nat -S 2>/dev/null || true)
+    fwd_rules=$(iptables -t filter -S FORWARD 2>/dev/null || iptables -S FORWARD 2>/dev/null || true)
+  fi
 
   if [[ -n "$nat_rules" ]]; then
     if grep -qE -- "-A POSTROUTING .*-s ${dbg_vpn_cidr//./\\.}[[:space:]].*-j (MASQUERADE|SNAT)" <<< "$nat_rules"; then
@@ -2979,15 +3424,10 @@ cmd_debug() {
     elif grep -qE "MASQUERADE|SNAT" <<< "$nat_rules"; then
       nat_ok=1
     fi
-  elif command -v nft &>/dev/null && nft list ruleset 2>/dev/null | grep -qiE "masquerade|snat"; then
-    nat_ok=1
-    nat_scoped=2
   fi
 
   if (( nat_ok == 1 && nat_scoped == 1 )); then
     echo -e "  [\e[1;32mOK\e[0m]   NAT Masquerade/SNAT rule detected (scoped: ${dbg_vpn_cidr})"
-  elif (( nat_ok == 1 && nat_scoped == 2 )); then
-    echo -e "  [\e[1;32mOK\e[0m]   NAT Masquerade/SNAT rule detected (nftables)"
   elif (( nat_ok == 1 )); then
     echo -e "  [\e[1;33mWARN\e[0m] NAT Masquerade/SNAT rule detected, but not scoped to ${dbg_vpn_cidr}"
   else
@@ -3033,11 +3473,9 @@ cmd_debug() {
   fi
 
   local dbg_v4_filter="" dbg_v6_filter="" dbg_v6_active=0 dbg_lan_res=""
-  for ipt_bin in iptables iptables-legacy; do
-    command -v "$ipt_bin" &>/dev/null || continue
-    dbg_v4_filter=$("$ipt_bin" -t filter -S 2>/dev/null || true)
-    [[ -n "$dbg_v4_filter" ]] && break
-  done
+  if command -v iptables &>/dev/null; then
+    dbg_v4_filter=$(iptables -t filter -S 2>/dev/null || true)
+  fi
   if command -v ip6tables &>/dev/null; then
     if ip6tables -t filter -S "PIAWG_LAN_${IFACE}" >/dev/null 2>&1 || \
        { [[ -n "$(get_server_ula_prefix)" ]] && command -v ip6tables-restore &>/dev/null && [[ -n "$(ip6tables -t filter -S 2>/dev/null || true)" ]]; }; then
@@ -3420,10 +3858,13 @@ prompt_select_clients() {
     return 1
   fi
 
-  local i
+  echo ""
+  local i total="${#candidates[@]}" num_w
+  num_w="${#total}"
   for i in "${!candidates[@]}"; do
-    echo "  $((i+1))) $(format_client_label "${candidates[$i]}")"
+    _print_numbered_item "$num_w" "$((i+1))" "$(format_client_label "${candidates[$i]}")"
   done
+  echo ""
 
   local line=""
   if ! read -erp "$prompt_text" line && [[ -z "$line" ]]; then
@@ -3629,13 +4070,15 @@ ADD_HELP
     fi
     if ! read -erp "Enter a Name for the Client (Enter to cancel): " dev && [[ -z "$dev" ]]; then
       echo ""
-      echo "::: Cancelled."
+      (( _ALT_SCREEN_ACTIVE == 0 )) && echo "::: Cancelled."
+      _mark_menu_cancelled
       exit 0
     fi
     dev="${dev#"${dev%%[![:space:]]*}"}"
     dev="${dev%"${dev##*[![:space:]]}"}"
     if [[ -z "$dev" ]]; then
-      echo "::: Cancelled."
+      (( _ALT_SCREEN_ACTIVE == 0 )) && echo "::: Cancelled."
+      _mark_menu_cancelled
       exit 0
     fi
   fi
@@ -3891,7 +4334,8 @@ cmd_qr() {
       echo "::: No client profiles found."
       exit 1
     elif (( rc == 2 || ${#targets[@]} == 0 )); then
-      echo "::: Cancelled."
+      (( _ALT_SCREEN_ACTIVE == 0 )) && echo "::: Cancelled."
+      _mark_menu_cancelled
       exit 0
     fi
   fi
@@ -3940,7 +4384,8 @@ cmd_show() {
       echo "::: No client profiles found."
       exit 1
     elif (( rc == 2 || ${#targets[@]} == 0 )); then
-      echo "::: Cancelled."
+      (( _ALT_SCREEN_ACTIVE == 0 )) && echo "::: Cancelled."
+      _mark_menu_cancelled
       exit 0
     fi
   fi
@@ -4408,10 +4853,12 @@ PY
   fi
 
   echo "::: Available Backups (${target_dir}) :::"
-  local idx=1
+  echo ""
+  local idx=1 total_bk="${#backup_rows[@]}" bk_w
+  bk_w="${#total_bk}"
   for row in "${backup_rows[@]}"; do
     IFS=$'\t' read -r bfile btime bsize <<< "$row"
-    printf "  [%d] %-36s  %-32s  %s\n" "$idx" "$bfile" "$btime" "$bsize"
+    printf "  [%*d] %-36s  %-32s  %s\n" "$bk_w" "$idx" "$bfile" "$btime" "$bsize"
     idx=$((idx + 1))
   done
 
@@ -4423,13 +4870,15 @@ PY
     echo ""
     if ! read -e -r -p "Select backup number to restore (1-${#backup_files[@]}, Enter to cancel): " selection; then
       echo ""
-      echo "::: Restore cancelled."
+      (( _ALT_SCREEN_ACTIVE == 0 )) && echo "::: Restore cancelled."
+      _mark_menu_cancelled
       exit 0
     fi
     selection="${selection#"${selection%%[![:space:]]*}"}"
     selection="${selection%"${selection##*[![:space:]]}"}"
     if [[ -z "$selection" ]]; then
-      echo "::: Restore cancelled."
+      (( _ALT_SCREEN_ACTIVE == 0 )) && echo "::: Restore cancelled."
+      _mark_menu_cancelled
       exit 0
     fi
   fi
@@ -5246,12 +5695,16 @@ with tf:
                 if len(lparts) < 2:
                     fail(f"malformed rule in lan-access.conf line {lno}")
                 lcname = lparts[0]
-                if not VALID_NAME_RE.match(lcname) or lcname.startswith("-") or lcname.isdigit() or lcname.lower() in ("server", "setupvars"):
-                    fail(f"invalid client name '{lcname}' in lan-access.conf line {lno}")
-                if len(lparts) == 2 and lparts[1] == "full":
-                    continue
-                if "full" in lparts[1:]:
-                    fail(f"invalid 'full' rule combination in lan-access.conf line {lno}")
+                if lcname == "@all":
+                    if "full" in lparts[1:]:
+                        fail(f"'@all' cannot use 'full' in lan-access.conf line {lno}")
+                else:
+                    if not VALID_NAME_RE.match(lcname) or lcname.startswith("-") or lcname.isdigit() or lcname.lower() in ("server", "setupvars"):
+                        fail(f"invalid client name '{lcname}' in lan-access.conf line {lno}")
+                    if len(lparts) == 2 and lparts[1] == "full":
+                        continue
+                    if "full" in lparts[1:]:
+                        fail(f"invalid 'full' rule combination in lan-access.conf line {lno}")
                 for ltok in lparts[1:]:
                     if ltok.count(":") > 1:
                         fail(f"invalid target '{ltok}' in lan-access.conf line {lno}")
@@ -6486,21 +6939,24 @@ cmd_sync() {
     fi
 
     echo "::: Eligible IPv4-only full-tunnel clients :::"
-    echo "  0) All eligible clients (${total})"
-    local idx
+    echo ""
+    local idx num_w="${#total}"
+    _print_numbered_item "$num_w" 0 "All eligible clients (${total})"
     for (( idx = 0; idx < total; idx++ )); do
       if [[ "${elig_statuses[idx]}" == "disabled" ]]; then
-        echo "  $((idx + 1))) ${elig_names[idx]} (${elig_ips[idx]}, disabled)"
+        _print_numbered_item "$num_w" "$((idx + 1))" "${elig_names[idx]} (${elig_ips[idx]}, disabled)"
       else
-        echo "  $((idx + 1))) ${elig_names[idx]} (${elig_ips[idx]})"
+        _print_numbered_item "$num_w" "$((idx + 1))" "${elig_names[idx]} (${elig_ips[idx]})"
       fi
     done
+    echo ""
 
     local choice=""
     read -erp "Select client number (0 for all, Enter to cancel): " choice || choice=""
     choice="${choice//[[:space:]]/}"
     if [[ -z "$choice" ]]; then
-      echo "::: Cancelled."
+      (( _ALT_SCREEN_ACTIVE == 0 )) && echo "::: Cancelled."
+      _mark_menu_cancelled
       return 0
     fi
     if [[ ! "$choice" =~ ^[0-9]+$ ]] || (( 10#$choice > total )); then
@@ -6522,6 +6978,7 @@ cmd_sync() {
       read -erp "Backfill IPv6 leak prevention for ${elig_count} eligible client(s)? [y/N]: " confirm || confirm=""
       if [[ ! "$confirm" =~ ^[Yy]$ ]]; then
         echo "::: Cancelled."
+        _mark_menu_cancelled
         return 0
       fi
     fi
@@ -6838,26 +7295,21 @@ verify_awg_reload() {
     fi
   fi
 
-  local reload_vpn_cidr nat_ok=0 mss_in_ok=0 mss_out_ok=0 ipt_bin nat_out fwd_out
+  local reload_vpn_cidr nat_ok=0 mss_in_ok=0 mss_out_ok=0 nat_out="" fwd_out=""
   reload_vpn_cidr="$(get_server_ipv4_cidr)"
-  for ipt_bin in iptables iptables-legacy; do
-    command -v "$ipt_bin" &>/dev/null || continue
-    if (( nat_ok == 0 )); then
-      nat_out=$("$ipt_bin" -t nat -S 2>/dev/null || true)
-      if grep -qE -- "-A POSTROUTING .*-s ${reload_vpn_cidr//./\\.}[[:space:]].*-j (MASQUERADE|SNAT)" <<< "$nat_out"; then
-        nat_ok=1
-      fi
+  if command -v iptables &>/dev/null; then
+    nat_out=$(iptables -t nat -S 2>/dev/null || true)
+    if grep -qE -- "-A POSTROUTING .*-s ${reload_vpn_cidr//./\\.}[[:space:]].*-j (MASQUERADE|SNAT)" <<< "$nat_out"; then
+      nat_ok=1
     fi
-    if (( mss_in_ok == 0 || mss_out_ok == 0 )); then
-      fwd_out=$("$ipt_bin" -t filter -S FORWARD 2>/dev/null || "$ipt_bin" -t filter -S 2>/dev/null || true)
-      if (( mss_in_ok == 0 )) && grep -qE -- "-i ${IFACE}([[:space:]]|$).*--clamp-mss-to-pmtu" <<< "$fwd_out"; then
-        mss_in_ok=1
-      fi
-      if (( mss_out_ok == 0 )) && grep -qE -- "-o ${IFACE}([[:space:]]|$).*--clamp-mss-to-pmtu" <<< "$fwd_out"; then
-        mss_out_ok=1
-      fi
+    fwd_out=$(iptables -t filter -S FORWARD 2>/dev/null || iptables -t filter -S 2>/dev/null || true)
+    if grep -qE -- "-i ${IFACE}([[:space:]]|$).*--clamp-mss-to-pmtu" <<< "$fwd_out"; then
+      mss_in_ok=1
     fi
-  done
+    if grep -qE -- "-o ${IFACE}([[:space:]]|$).*--clamp-mss-to-pmtu" <<< "$fwd_out"; then
+      mss_out_ok=1
+    fi
+  fi
   if (( nat_ok == 0 )); then
     err "Post-reload check failed: scoped iptables NAT MASQUERADE rule (${reload_vpn_cidr}) is missing."
     verify_fail=1
@@ -6869,11 +7321,9 @@ verify_awg_reload() {
 
   if [[ "${PIAWG_TEST_LAN_FIREWALL:-0}" == "1" ]] || [[ $EUID -eq 0 ]]; then
     local reload_v4_filter="" reload_lan_res=""
-    for ipt_bin in iptables iptables-legacy; do
-      command -v "$ipt_bin" &>/dev/null || continue
-      reload_v4_filter=$("$ipt_bin" -t filter -S 2>/dev/null || true)
-      [[ -n "$reload_v4_filter" ]] && break
-    done
+    if command -v iptables &>/dev/null; then
+      reload_v4_filter=$(iptables -t filter -S 2>/dev/null || true)
+    fi
     reload_lan_res=$(PIAWG_LIVE_V4_FILTER="$reload_v4_filter" run_lan_engine verify-live)
     if [[ "$reload_lan_res" == FAIL:* ]]; then
       err "Post-reload check failed: ${reload_lan_res#FAIL:}"
@@ -7133,7 +7583,8 @@ OBFS_HELP
     fi
     if ! read -e -r -p "Select option [${prompt_range}, Enter to cancel]: " choice; then
       echo ""
-      echo "::: Operation cancelled."
+      (( _ALT_SCREEN_ACTIVE == 0 )) && echo "::: Operation cancelled."
+      _mark_menu_cancelled
       exit 0
     fi
     choice="${choice//[[:space:]]/}"
@@ -7146,7 +7597,8 @@ OBFS_HELP
           exit 1
           ;;
         "")
-          echo "::: Operation cancelled."
+          (( _ALT_SCREEN_ACTIVE == 0 )) && echo "::: Operation cancelled."
+          _mark_menu_cancelled
           exit 0
           ;;
         *)
@@ -7160,7 +7612,8 @@ OBFS_HELP
         2|3.1)    mode="3.1" ;;
         3|rotate) mode="rotate" ;;
         "")
-          echo "::: Operation cancelled."
+          (( _ALT_SCREEN_ACTIVE == 0 )) && echo "::: Operation cancelled."
+          _mark_menu_cancelled
           exit 0
           ;;
         *)
@@ -7312,7 +7765,8 @@ cmd_off() {
       echo "::: No enabled clients found."
       exit 0
     elif (( rc == 2 || ${#targets[@]} == 0 )); then
-      echo "::: Cancelled."
+      (( _ALT_SCREEN_ACTIVE == 0 )) && echo "::: Cancelled."
+      _mark_menu_cancelled
       exit 0
     fi
   fi
@@ -7401,7 +7855,8 @@ cmd_on() {
       echo "::: No disabled clients found."
       exit 0
     elif (( rc == 2 || ${#targets[@]} == 0 )); then
-      echo "::: Cancelled."
+      (( _ALT_SCREEN_ACTIVE == 0 )) && echo "::: Cancelled."
+      _mark_menu_cancelled
       exit 0
     fi
   fi
@@ -7500,7 +7955,8 @@ cmd_remove() {
       echo "::: No clients found."
       exit 0
     elif (( rc == 2 || ${#targets[@]} == 0 )); then
-      echo "::: Cancelled."
+      (( _ALT_SCREEN_ACTIVE == 0 )) && echo "::: Cancelled."
+      _mark_menu_cancelled
       exit 0
     fi
   fi
@@ -7564,39 +8020,47 @@ cmd_remove() {
 
 cmd_menu_stat_graphs() {
   local -n _out_args="$1"
-  local -a clients=()
-  local status name pub ip tag pick idx
+  local -a clients=() labels=()
+  local status name pub ip tag pick idx total num_w
   _out_args=()
 
-  echo ""
-  echo "::: Traffic Graphs Target :::"
-  echo "  0) Server total (${IFACE})"
   if [[ -f "$CONF" ]]; then
     while IFS=$'\t' read -r status name pub ip; do
       [[ -z "$name" ]] && continue
       clients+=("$name")
-      idx=${#clients[@]}
       tag=""
       [[ "$status" == "disabled" ]] && tag=" [disabled]"
       if [[ -n "$ip" ]]; then
-        echo "  ${idx}) ${name} (${ip})${tag}"
+        labels+=("${name} (${ip})${tag}")
       else
-        echo "  ${idx}) ${name}${tag}"
+        labels+=("${name}${tag}")
       fi
     done < <(parse_peers_sorted)
   fi
+
+  if (( _ALT_SCREEN_ACTIVE == 0 )); then
+    echo ""
+  fi
+  echo "::: Traffic Graphs Target :::"
+  echo ""
+  total="${#clients[@]}"
+  num_w="${#total}"
+  _print_numbered_item "$num_w" 0 "Server total (${IFACE})"
+  for idx in "${!clients[@]}"; do
+    _print_numbered_item "$num_w" "$((idx + 1))" "${labels[$idx]}"
+  done
   echo ""
 
   while true; do
     pick=""
     if ! read -e -r -p "Select target (0 for ${IFACE}, Enter to cancel): " pick; then
       echo ""
-      echo "::: Cancelled."
+      (( _ALT_SCREEN_ACTIVE == 0 )) && echo "::: Cancelled."
       return 1
     fi
     pick="${pick//[[:space:]]/}"
     if [[ -z "$pick" ]]; then
-      echo "::: Cancelled."
+      (( _ALT_SCREEN_ACTIVE == 0 )) && echo "::: Cancelled."
       return 1
     fi
     if [[ "$pick" =~ ^[0-9]+$ ]]; then
@@ -7613,12 +8077,438 @@ cmd_menu_stat_graphs() {
   done
 }
 
+_page_file_if_tall() {
+  local target_file="$1"
+  command -v python3 >/dev/null 2>&1 || return 0
+  python3 -c '
+import errno, fcntl, os, re, select, signal, struct, sys, termios, unicodedata
+
+FOOTER_TEXT = "Up/Down Scroll | Press Enter to return to menu"
+ANSI_RE = re.compile(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
+SGR_RE = re.compile(r"^\x1b\[[0-9;]*m$")
+
+def write_all(fd, data):
+    view = memoryview(data)
+    while view:
+        try:
+            n = os.write(fd, view)
+            if n <= 0:
+                break
+            view = view[n:]
+        except InterruptedError:
+            continue
+        except OSError:
+            break
+
+def get_winsize(fd):
+    rows = cols = 0
+    try:
+        packed = fcntl.ioctl(fd, termios.TIOCGWINSZ, b"\x00" * 8)
+        rows, cols = struct.unpack("HHHH", packed)[:2]
+    except Exception:
+        pass
+    if rows <= 0:
+        try:
+            rows = int(os.environ.get("LINES", "0") or 0)
+        except ValueError:
+            rows = 0
+    if cols <= 0:
+        try:
+            cols = int(os.environ.get("COLUMNS", "0") or 0)
+        except ValueError:
+            cols = 0
+        if cols <= 0 and rows > 0:
+            cols = 80
+    return rows, cols
+
+def char_width(ch):
+    o = ord(ch)
+    if o < 32 or o == 127:
+        return 0
+    if unicodedata.combining(ch):
+        return 0
+    cat = unicodedata.category(ch)
+    if cat in ("Mn", "Me", "Cf"):
+        return 0
+    if unicodedata.east_asian_width(ch) in ("W", "F"):
+        return 2
+    return 1
+
+def wrap_lines(raw_text, cols):
+    cols = max(1, cols)
+    text = raw_text.replace("\r\n", "\n").replace("\r", "")
+    logical = text.split("\n")
+    if logical and logical[-1] == "":
+        logical.pop()
+    wrapped = []
+    for line in logical:
+        cur = []
+        col = 0
+        active_sgr = ""
+        pos = 0
+        n = len(line)
+        while pos < n:
+            if line[pos] == "\x1b":
+                m = ANSI_RE.match(line, pos)
+                if m:
+                    seq = m.group(0)
+                    if SGR_RE.match(seq):
+                        cur.append(seq)
+                        if seq in ("\x1b[0m", "\x1b[m"):
+                            active_sgr = ""
+                        else:
+                            active_sgr += seq
+                    pos = m.end()
+                    continue
+                pos += 1
+                continue
+            ch = line[pos]
+            pos += 1
+            if ch == "\t":
+                tab_w = 8 - (col % 8)
+                for _ in range(tab_w):
+                    if col + 1 > cols and col > 0:
+                        if active_sgr:
+                            cur.append("\x1b[0m")
+                        wrapped.append("".join(cur))
+                        cur = [active_sgr] if active_sgr else []
+                        col = 0
+                    cur.append(" ")
+                    col += 1
+                continue
+            w = char_width(ch)
+            if w == 0 and ord(ch) < 32:
+                continue
+            if col + w > cols and col > 0:
+                if active_sgr:
+                    cur.append("\x1b[0m")
+                wrapped.append("".join(cur))
+                cur = [active_sgr] if active_sgr else []
+                col = 0
+            cur.append(ch)
+            col += w
+        if active_sgr:
+            cur.append("\x1b[0m")
+        wrapped.append("".join(cur))
+    return wrapped
+
+def render_body(out_fd, wrapped, top, view_rows):
+    parts = []
+    total = len(wrapped)
+    for i in range(view_rows):
+        idx = top + i
+        line = wrapped[idx] if idx < total else ""
+        parts.append(f"\x1b[{i + 1};1H\x1b[0m{line}\x1b[0m\x1b[K")
+    write_all(out_fd, "".join(parts).encode("utf-8", errors="replace"))
+
+def render_footer(out_fd, rows, cols):
+    txt = FOOTER_TEXT[:cols].ljust(cols)
+    write_all(out_fd, f"\x1b[{rows};1H\x1b[0m\x1b[7m{txt}\x1b[0m".encode("utf-8", errors="replace"))
+
+def read_more(in_fd, timeout=0.025):
+    try:
+        r, _, _ = select.select([in_fd], [], [], timeout)
+        if r:
+            return os.read(in_fd, 64)
+    except (OSError, ValueError):
+        pass
+    return b""
+
+def main():
+    path = sys.argv[1]
+    in_fd = sys.stdin.fileno()
+    out_fd = sys.stdout.fileno()
+    if not (os.isatty(in_fd) and os.isatty(out_fd)):
+        sys.exit(0)
+
+    rows, cols = get_winsize(out_fd)
+    if rows <= 2 or cols <= 0:
+        sys.exit(0)
+
+    with open(path, "rb") as f:
+        raw_text = f.read().decode("utf-8", errors="replace")
+
+    view_rows = rows - 1
+    wrapped = wrap_lines(raw_text, cols)
+    if len(wrapped) <= view_rows:
+        sys.exit(0)
+
+    orig_attrs = termios.tcgetattr(in_fd)
+    wakeup_r = wakeup_w = None
+    prev_wakeup_fd = None
+    prev_sigint = signal.getsignal(signal.SIGINT)
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+    prev_sigwinch = signal.getsignal(signal.SIGWINCH) if hasattr(signal, "SIGWINCH") else None
+    stop = False
+    resized = False
+    cursor_hidden = False
+
+    def _on_stop(signum, frame):
+        nonlocal stop
+        stop = True
+
+    def _on_winch(signum, frame):
+        nonlocal resized
+        resized = True
+
+    try:
+        wakeup_r, wakeup_w = os.pipe()
+        os.set_blocking(wakeup_r, False)
+        os.set_blocking(wakeup_w, False)
+        if hasattr(signal, "set_wakeup_fd"):
+            prev_wakeup_fd = signal.set_wakeup_fd(wakeup_w, warn_on_full_buffer=False)
+        signal.signal(signal.SIGINT, _on_stop)
+        signal.signal(signal.SIGTERM, _on_stop)
+        if hasattr(signal, "SIGWINCH"):
+            signal.signal(signal.SIGWINCH, _on_winch)
+
+        new_attrs = termios.tcgetattr(in_fd)
+        new_attrs[3] = new_attrs[3] & ~(termios.ICANON | termios.ECHO)
+        new_attrs[6][termios.VMIN] = 1
+        new_attrs[6][termios.VTIME] = 0
+        termios.tcsetattr(in_fd, termios.TCSADRAIN, new_attrs)
+
+        write_all(out_fd, b"\x1b[?25l")
+        cursor_hidden = True
+
+        top = 0
+        max_top = max(0, len(wrapped) - view_rows)
+        render_body(out_fd, wrapped, top, view_rows)
+        render_footer(out_fd, rows, cols)
+
+        while not stop:
+            try:
+                readable, _, _ = select.select([in_fd, wakeup_r], [], [])
+            except InterruptedError:
+                continue
+            except (OSError, ValueError):
+                break
+
+            if wakeup_r in readable:
+                try:
+                    os.read(wakeup_r, 64)
+                except OSError:
+                    pass
+                if stop:
+                    break
+                if resized:
+                    resized = False
+                    new_rows, new_cols = get_winsize(out_fd)
+                    if new_rows > 2 and new_cols > 0:
+                        rows, cols = new_rows, new_cols
+                        view_rows = rows - 1
+                        wrapped = wrap_lines(raw_text, cols)
+                        max_top = max(0, len(wrapped) - view_rows)
+                        if top > max_top:
+                            top = max_top
+                        render_body(out_fd, wrapped, top, view_rows)
+                        render_footer(out_fd, rows, cols)
+
+            if in_fd in readable:
+                try:
+                    data = os.read(in_fd, 64)
+                except OSError as exc:
+                    if exc.errno == errno.EINTR:
+                        continue
+                    break
+                if not data:
+                    break
+
+                old_top = top
+                i = 0
+                while i < len(data):
+                    b = data[i:i + 1]
+                    if b in (b"\r", b"\n"):
+                        stop = True
+                        break
+                    elif b == b"\x1b":
+                        if i + 1 >= len(data):
+                            data += read_more(in_fd)
+                        if i + 1 < len(data) and data[i + 1:i + 2] == b"[":
+                            j = i + 2
+                            while j < len(data) and not (0x40 <= data[j] <= 0x7E):
+                                j += 1
+                            if j >= len(data):
+                                data += read_more(in_fd)
+                                while j < len(data) and not (0x40 <= data[j] <= 0x7E):
+                                    j += 1
+                            seq = data[i:j + 1]
+                            i = j + 1
+                            if seq == b"\x1b[A":
+                                top = max(0, top - 1)
+                            elif seq == b"\x1b[B":
+                                top = min(max_top, top + 1)
+                            elif seq == b"\x1b[5~":
+                                top = max(0, top - view_rows)
+                            elif seq == b"\x1b[6~":
+                                top = min(max_top, top + view_rows)
+                            elif seq in (b"\x1b[H", b"\x1b[1~"):
+                                top = 0
+                            elif seq in (b"\x1b[F", b"\x1b[4~"):
+                                top = max_top
+                        elif i + 1 < len(data) and data[i + 1:i + 2] == b"O":
+                            if i + 2 >= len(data):
+                                data += read_more(in_fd)
+                            seq = data[i:i + 3]
+                            i += 3
+                            if seq == b"\x1bOA":
+                                top = max(0, top - 1)
+                            elif seq == b"\x1bOB":
+                                top = min(max_top, top + 1)
+                            elif seq == b"\x1bOH":
+                                top = 0
+                            elif seq == b"\x1bOF":
+                                top = max_top
+                        else:
+                            i += 1
+                    elif b == b"k":
+                        top = max(0, top - 1)
+                        i += 1
+                    elif b == b"j":
+                        top = min(max_top, top + 1)
+                        i += 1
+                    elif b == b"b":
+                        top = max(0, top - view_rows)
+                        i += 1
+                    elif b == b" ":
+                        top = min(max_top, top + view_rows)
+                        i += 1
+                    elif b == b"g":
+                        top = 0
+                        i += 1
+                    elif b == b"G":
+                        top = max_top
+                        i += 1
+                    else:
+                        # Ignore q, Q, and any other unbound keys
+                        i += 1
+
+                if not stop and top != old_top:
+                    render_body(out_fd, wrapped, top, view_rows)
+    finally:
+        if prev_wakeup_fd is not None and hasattr(signal, "set_wakeup_fd"):
+            try:
+                signal.set_wakeup_fd(prev_wakeup_fd)
+            except (ValueError, OSError):
+                pass
+        try:
+            signal.signal(signal.SIGINT, prev_sigint)
+            signal.signal(signal.SIGTERM, prev_sigterm)
+            if hasattr(signal, "SIGWINCH") and prev_sigwinch is not None:
+                signal.signal(signal.SIGWINCH, prev_sigwinch)
+        except Exception:
+            pass
+        for fd in (wakeup_r, wakeup_w):
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        try:
+            termios.tcsetattr(in_fd, termios.TCSAFLUSH, orig_attrs)
+        except Exception:
+            pass
+        if cursor_hidden:
+            write_all(out_fd, b"\x1b[0m\x1b[?25h")
+
+    sys.exit(2)
+
+main()
+' "$target_file"
+}
+
+_submenu_pause() {
+  (( _ALT_SCREEN_ACTIVE == 1 )) || return 0
+  local _pause=""
+  echo ""
+  if ! read -e -r -p "Press Enter to continue..." _pause; then
+    echo ""
+    return 1
+  fi
+  return 0
+}
+
+_run_submenu_output() {
+  if (( _ALT_SCREEN_ACTIVE == 1 )) && command -v python3 >/dev/null 2>&1; then
+    local tmp_out page_rc=0
+    tmp_out=$(mktemp "${TMPDIR:-/tmp}/piawg-submenu-out.XXXXXX") || tmp_out=""
+    if [[ -n "$tmp_out" ]]; then
+      _register_cleanup "$tmp_out"
+      if [[ -z "${NO_COLOR:-}" ]]; then
+        FORCE_COLOR=1 "$@" >"$tmp_out" 2>&1 || true
+      else
+        "$@" >"$tmp_out" 2>&1 || true
+      fi
+      _page_file_if_tall "$tmp_out" || page_rc=$?
+      if (( page_rc == 2 )); then
+        rm -f "$tmp_out" 2>/dev/null || true
+        _unregister_cleanup "$tmp_out"
+        return 0
+      fi
+      cat "$tmp_out"
+      rm -f "$tmp_out" 2>/dev/null || true
+      _unregister_cleanup "$tmp_out"
+      _submenu_pause || return 1
+      return 0
+    fi
+  fi
+
+  "$@" || true
+  _submenu_pause || return 1
+  return 0
+}
+
+_run_menu_action() {
+  local pageable="$1"
+  local cancel_file="$2"
+  shift 2
+  local -a cmd_args=("$@")
+
+  if (( pageable == 1 && _ALT_SCREEN_ACTIVE == 1 )) && command -v python3 >/dev/null 2>&1; then
+    local tmp_out page_rc=0
+    tmp_out=$(mktemp "${TMPDIR:-/tmp}/piawg-menu-out.XXXXXX") || tmp_out=""
+    if [[ -n "$tmp_out" ]]; then
+      _register_cleanup "$tmp_out"
+      if [[ -z "${NO_COLOR:-}" ]]; then
+        _PIAWG_ALT_SCREEN_INHERITED="$_ALT_SCREEN_ACTIVE" PIAWG_MENU_CANCEL_FILE="$cancel_file" FORCE_COLOR=1 "$0" "${cmd_args[@]}" >"$tmp_out" 2>&1 || true
+      else
+        _PIAWG_ALT_SCREEN_INHERITED="$_ALT_SCREEN_ACTIVE" PIAWG_MENU_CANCEL_FILE="$cancel_file" "$0" "${cmd_args[@]}" >"$tmp_out" 2>&1 || true
+      fi
+      _page_file_if_tall "$tmp_out" || page_rc=$?
+      if (( page_rc == 2 )); then
+        rm -f "$tmp_out" 2>/dev/null || true
+        _unregister_cleanup "$tmp_out"
+        return 2
+      fi
+      cat "$tmp_out"
+      rm -f "$tmp_out" 2>/dev/null || true
+      _unregister_cleanup "$tmp_out"
+      return 0
+    fi
+  fi
+
+  _PIAWG_ALT_SCREEN_INHERITED="$_ALT_SCREEN_ACTIVE" PIAWG_MENU_CANCEL_FILE="$cancel_file" "$0" "${cmd_args[@]}" || true
+  return 0
+}
+
 cmd_menu() {
-  local choice="" pause=""
+  local choice="" pause="" cancel_file=""
   local -a action_args=()
-  local need_pause=1
+  local need_pause=1 pageable=0 run_rc=0
+
+  trap _cleanup_on_exit EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  _enter_alt_screen
+
+  cancel_file=$(mktemp "${TMPDIR:-/tmp}/piawg-menu-cancel.XXXXXX") || cancel_file=""
+  if [[ -n "$cancel_file" ]]; then
+    rm -f "$cancel_file" 2>/dev/null || true
+    _register_cleanup "$cancel_file"
+  fi
 
   while true; do
+    _redraw_alt_screen
     cat << MENU
 ::: PiAWG Interactive Menu :::
 
@@ -7650,62 +8540,86 @@ MENU
 
     while true; do
       choice=""
-      if ! read -e -r -p "Select action (1-18, Enter to exit): " choice; then
+      if ! read -e -r -p "Select action (1-18, or 'exit' to quit): " choice; then
         echo ""
+        _leave_alt_screen
         return 0
       fi
-      choice="${choice//[[:space:]]/}"
+      choice="${choice#"${choice%%[![:space:]]*}"}"
+      choice="${choice%"${choice##*[![:space:]]}"}"
       if [[ -z "$choice" ]]; then
+        continue 2
+      fi
+      if [[ "${choice,,}" == "exit" ]]; then
+        _leave_alt_screen
         return 0
       fi
 
       action_args=()
       need_pause=1
+      pageable=0
       case "$choice" in
         1)  action_args=(-a) ;;
-        2)  action_args=(-l) ;;
+        2)  action_args=(-l); pageable=1 ;;
         3)  action_args=(-qr) ;;
         4)  action_args=(-s) ;;
         5)  action_args=(-off) ;;
         6)  action_args=(-on) ;;
         7)  action_args=(-r) ;;
         8)  action_args=(-lan); need_pause=0 ;;
-        9)  action_args=(-c) ;;
-        10) action_args=(-stat) ;;
+        9)  action_args=(-c); pageable=1 ;;
+        10) action_args=(-stat); pageable=1 ;;
         11)
+          _redraw_alt_screen
           if ! cmd_menu_stat_graphs action_args; then
-            echo ""
+            (( _ALT_SCREEN_ACTIVE == 0 )) && echo ""
             continue 2
           fi
+          pageable=1
           ;;
         12) action_args=(-stat -live); need_pause=0 ;;
-        13) action_args=(-d) ;;
-        14) action_args=(-sync) ;;
+        13) action_args=(-d); pageable=1 ;;
+        14) action_args=(-sync); pageable=1 ;;
         15) action_args=(-sync -ipv6) ;;
         16) action_args=(-obfs) ;;
-        17) action_args=(-bk) ;;
+        17) action_args=(-bk); pageable=1 ;;
         18) action_args=(-rs) ;;
         *)
-          err "Invalid selection. Enter 1-18 (or Enter to exit)."
+          err "Invalid selection. Enter 1-18 (or 'exit' to quit)."
           continue
           ;;
       esac
       break
     done
 
-    echo ""
+    _redraw_alt_screen
+    if (( _ALT_SCREEN_ACTIVE == 0 )); then
+      echo ""
+    fi
+    [[ -n "$cancel_file" ]] && rm -f "$cancel_file" 2>/dev/null || true
+    run_rc=0
     trap ':' INT
-    "$0" "${action_args[@]}" || true
+    _run_menu_action "$pageable" "$cancel_file" "${action_args[@]}" || run_rc=$?
     trap 'exit 130' INT
+
+    if (( run_rc == 2 )); then
+      need_pause=0
+    elif [[ -n "$cancel_file" && -f "$cancel_file" ]]; then
+      rm -f "$cancel_file" 2>/dev/null || true
+      need_pause=0
+    fi
 
     if (( need_pause == 1 )); then
       echo ""
       if ! read -e -r -p "Press Enter to return to menu..." pause; then
         echo ""
+        _leave_alt_screen
         return 0
       fi
     fi
-    echo ""
+    if (( _ALT_SCREEN_ACTIVE == 0 )); then
+      echo ""
+    fi
   done
 }
 
