@@ -180,8 +180,10 @@ echo "$no_dis_out" | grep -q "No disabled clients found" || fail "piawg -on with
 pass "off/on supports multi-client, -v, multi-index snapshot, and empty-list prompt"
 
 # 9. Remove cleans configs/, keys/, PSK, export dir, and reuses freed IP
-printf '\n' | "$PIAWG_BIN" -r alice >/dev/null
-[[ -f "$TEST_DIR/configs/alice.conf" ]] || fail "remove did not default to No"
+if printf '\n' | "$PIAWG_BIN" -r alice &>/dev/null; then
+  fail "non-TTY remove without -y unexpectedly succeeded"
+fi
+[[ -f "$TEST_DIR/configs/alice.conf" ]] || fail "non-TTY remove without -y deleted alice"
 "$PIAWG_BIN" -r alice -y >/dev/null
 [[ ! -f "$TEST_DIR/configs/alice.conf" && ! -f "$TEST_DIR/keys/alice_psk" && ! -f "$EXPORT_DIR/alice.conf" ]] || fail "alice files not fully removed"
 "$PIAWG_BIN" -a charlie -y >/dev/null
@@ -525,10 +527,12 @@ echo "$mismatch_out" | grep -q "PIAWG_ENDPOINT_PORT : (not set, uses 443)" || fa
 echo "$mismatch_out" | grep -q "PIAWG_SUBNET        : 10.8.1.0/24" || fail "mismatch output missing backup PIAWG_SUBNET"
 [[ -f "$RS_DIR/configs/bob.conf" && ! -f "$RS_DIR/configs/alice.conf" ]] || fail "aborted restore modified live files"
 
-# Non-interactive EOF without -y cancels cleanly with exit 0
-eof_out=$(TEST_NET_MODE="host" run_rs_piawg -rs 1 </dev/null 2>&1)
-echo "$eof_out" | grep -q "Restore cancelled" || fail "EOF on confirm prompt did not cancel cleanly"
-[[ -f "$RS_DIR/configs/bob.conf" ]] || fail "cancelled restore modified live files"
+# Non-interactive EOF without -y fails cleanly with exit 1 (M-5) and leaves live files untouched
+eof_rc=0
+eof_out=$(TEST_NET_MODE="host" run_rs_piawg -rs 1 </dev/null 2>&1) || eof_rc=$?
+(( eof_rc == 1 )) || fail "non-TTY -rs without -y should exit 1 (got rc=$eof_rc): $eof_out"
+echo "$eof_out" | grep -q -- "-y" || fail "non-TTY -rs without -y error missing -y hint: $eof_out"
+[[ -f "$RS_DIR/configs/bob.conf" ]] || fail "aborted non-TTY restore modified live files"
 
 # Restore backup #1 under matching Network Type (host -> host): verify timezone listing, live reload, alice restored, stale bob removed, perms locked
 rs_out=$(TEST_NET_MODE="host" run_rs_piawg -rs 1 -y)
@@ -2648,8 +2652,10 @@ if run_rs_piawg -rs evil-postup-rce.tgz -y &>/dev/null; then
 fi
 [[ -z "$(find "$RS_DIR" -maxdepth 1 -name '.restore.*')" ]] || fail "M1: failed restore leaked .restore.* staging directory"
 
-printf 'n\n' | TEST_NET_MODE="host" run_rs_piawg -rs 1 >/dev/null
-[[ -z "$(find "$RS_DIR" -maxdepth 1 -name '.restore.*')" ]] || fail "M1: cancelled restore leaked .restore.* staging directory"
+if printf 'n\n' | TEST_NET_MODE="host" run_rs_piawg -rs 1 &>/dev/null; then
+  fail "M1/M-5: non-TTY -rs without -y unexpectedly succeeded"
+fi
+[[ -z "$(find "$RS_DIR" -maxdepth 1 -name '.restore.*')" ]] || fail "M1: aborted non-TTY restore leaked .restore.* staging directory"
 
 python3 -B - "$PIAWG_BIN" "$RS_DIR" "$MOCK_AWG" << 'PY' || fail "M1: SIGINT during piawg -rs leaked .restore.* staging directory"
 import glob, os, pty, select, signal, subprocess, sys, time
@@ -4249,12 +4255,46 @@ sort_c_out=$(PIAWG_DIR="$SORT_DIR" REAL_AWG="$SORT_AWG" "$PIAWG_BIN" -c)
 sort_l_out=$(PIAWG_DIR="$SORT_DIR" "$PIAWG_BIN" -l)
 sort_off_v_out=$(PIAWG_DIR="$SORT_DIR" "$PIAWG_BIN" -off -v)
 sort_on_v_out=$(PIAWG_DIR="$SORT_DIR" "$PIAWG_BIN" -on -v)
-sort_qr_menu=$(printf '\n' | PIAWG_DIR="$SORT_DIR" "$PIAWG_BIN" -qr 2>&1 || true)
-sort_s_menu=$(printf '\n' | PIAWG_DIR="$SORT_DIR" "$PIAWG_BIN" -s 2>&1 || true)
-sort_r_menu=$(printf '\n' | PIAWG_DIR="$SORT_DIR" "$PIAWG_BIN" -r 2>&1 || true)
-sort_off_menu=$(printf '\n' | PIAWG_DIR="$SORT_DIR" "$PIAWG_BIN" -off 2>&1 || true)
-sort_on_menu=$(printf '\n' | PIAWG_DIR="$SORT_DIR" "$PIAWG_BIN" -on 2>&1 || true)
-sort_v6_menu=$(printf '\n' | PIAWG_DIR="$SORT_DIR" "$PIAWG_BIN" -sync -ipv6 2>&1 || true)
+_run_sort_pty_menu() {
+  python3 - "$PIAWG_BIN" "$SORT_DIR" "$@" << 'PY'
+import os, pty, select, subprocess, sys, time
+piawg, sort_dir, *args = sys.argv[1:]
+env = os.environ.copy()
+env["PIAWG_DIR"] = sort_dir
+env["PIAWG_NO_SUDO"] = "1"
+env["PIAWG_SKIP_SYNC"] = "1"
+m_fd, s_fd = pty.openpty()
+proc = subprocess.Popen([piawg] + args, stdin=s_fd, stdout=s_fd, stderr=s_fd, env=env, close_fds=True)
+os.close(s_fd)
+buf = b""
+sent = False
+deadline = time.monotonic() + 8.0
+while time.monotonic() < deadline:
+    r, _, _ = select.select([m_fd], [], [], 0.1)
+    if r:
+        try:
+            chunk = os.read(m_fd, 4096)
+        except OSError:
+            break
+        if not chunk:
+            break
+        buf += chunk
+        if not sent and b"cancel" in buf.lower():
+            os.write(m_fd, b"\n")
+            sent = True
+    elif proc.poll() is not None:
+        break
+os.close(m_fd)
+proc.wait(timeout=5)
+sys.stdout.write(buf.decode("utf-8", errors="replace"))
+PY
+}
+sort_qr_menu=$(_run_sort_pty_menu -qr)
+sort_s_menu=$(_run_sort_pty_menu -s)
+sort_r_menu=$(_run_sort_pty_menu -r)
+sort_off_menu=$(_run_sort_pty_menu -off)
+sort_on_menu=$(_run_sort_pty_menu -on)
+sort_v6_menu=$(_run_sort_pty_menu -sync -ipv6)
 sort_v6_dry=$(PIAWG_DIR="$SORT_DIR" "$PIAWG_BIN" -sync -ipv6 -all -dry-run 2>&1)
 sort_stat_out=$(NO_COLOR=1 PIAWG_DIR="$SORT_DIR" REAL_AWG="$SORT_AWG" "$PIAWG_BIN" -stat)
 sort_live_out=$(NO_COLOR=1 PIAWG_STAT_LIVE_FRAMES=1 PIAWG_DIR="$SORT_DIR" REAL_AWG="$SORT_AWG" "$PIAWG_BIN" -stat -live)
@@ -4403,15 +4443,46 @@ PY
 }
 ux_snap_before="$(ux_snapshot)"
 
-# 36a. Empty Enter & EOF (</dev/null) clean cancellation (exit 0) for -qr, -s, -r, -off, -on, -sync -ipv6
+# 36a. Non-TTY omitted target fails with exit 1 (M-5); real-PTY empty Enter & Ctrl+D EOF cancel cleanly (exit 0) for -qr, -s, -r, -off, -on, -sync -ipv6
 for subcmd in "-qr" "-s" "-r" "-off" "-on" "-sync -ipv6"; do
+  rc_nt=0
   # shellcheck disable=SC2086
-  out_enter=$(printf '\n' | PIAWG_DIR="$UX_DIR" "$PIAWG_BIN" $subcmd 2>&1) || fail "empty Enter on 'piawg $subcmd' exited non-zero: $out_enter"
-  echo "$out_enter" | grep -q "::: Cancelled." || fail "empty Enter on 'piawg $subcmd' missing '::: Cancelled.': $out_enter"
-  # shellcheck disable=SC2086
-  out_eof=$(PIAWG_DIR="$UX_DIR" "$PIAWG_BIN" $subcmd </dev/null 2>&1) || fail "EOF on 'piawg $subcmd' exited non-zero: $out_eof"
-  echo "$out_eof" | grep -q "::: Cancelled." || fail "EOF on 'piawg $subcmd' missing '::: Cancelled.': $out_eof"
+  out_eof=$(PIAWG_DIR="$UX_DIR" "$PIAWG_BIN" $subcmd </dev/null 2>&1) || rc_nt=$?
+  (( rc_nt == 1 )) || fail "non-TTY 'piawg $subcmd' without target should exit 1 (got rc=$rc_nt): $out_eof"
 done
+python3 - "$PIAWG_BIN" "$UX_DIR" "$MOCK_AWG" << 'PY' || fail "PTY empty Enter / EOF cancel checks for -qr, -s, -r, -off, -on, -sync -ipv6 failed"
+import os, pty, select, subprocess, sys, time
+piawg, ux_dir, mock_awg = sys.argv[1:4]
+env = os.environ.copy()
+env.update({"PIAWG_DIR": ux_dir, "PIAWG_NO_SUDO": "1", "PIAWG_SKIP_SYNC": "1", "REAL_AWG": mock_awg})
+for args in (["-qr"], ["-s"], ["-r"], ["-off"], ["-on"], ["-sync", "-ipv6"]):
+    for label, send_bytes in (("enter", b"\r"), ("eof", b"\x04")):
+        m_fd, s_fd = pty.openpty()
+        proc = subprocess.Popen([piawg] + args, stdin=s_fd, stdout=s_fd, stderr=s_fd, env=env, close_fds=True)
+        os.close(s_fd)
+        buf = b""
+        sent = False
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline:
+            r, _, _ = select.select([m_fd], [], [], 0.1)
+            if r:
+                try:
+                    chunk = os.read(m_fd, 4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                buf += chunk
+                if not sent and b"cancel" in buf.lower():
+                    os.write(m_fd, send_bytes)
+                    sent = True
+            elif proc.poll() is not None:
+                break
+        os.close(m_fd)
+        rc = proc.wait(timeout=5)
+        text = buf.decode("utf-8", errors="replace")
+        assert rc == 0 and "::: Cancelled." in text, f"PTY {label} on {args} failed: rc={rc}\n{text}"
+PY
 
 # 36b. Real-PTY empty Enter & Ctrl+D EOF cancellation (exit 0) for -a, -rs, -obfs, plus explicit 'q' rejection on -rs, -obfs, -sync -ipv6
 python3 - "$PIAWG_BIN" "$UX_DIR" "$MOCK_AWG" << 'PY' || fail "PTY cancel/rejection checks for -a, -rs, -obfs, -sync -ipv6 failed"
@@ -4560,39 +4631,71 @@ PY
 ux_snap_after="$(ux_snapshot)"
 [[ "$ux_snap_before" == "$ux_snap_after" ]] || fail "cancel/rejection tests unexpectedly mutated files in $UX_DIR"
 
-# 36c. -off, -on, and -r [y/N] confirmation & EOF safety (empty Enter skips, EOF does not crash under set -e and preserves sync_awg)
-off_empty_out=$(printf '\n' | PIAWG_DIR="$UX_DIR" "$PIAWG_BIN" -off uxc1 2>&1) || fail "-off empty Enter exited non-zero"
-echo "$off_empty_out" | grep -q "::: Skipped uxc1." || fail "-off empty Enter did not skip uxc1: $off_empty_out"
-grep -q '^### begin uxc1 ###$' "$UX_DIR/awg0.conf" || fail "-off empty Enter wrongly disabled uxc1"
+# 36c. -off, -on, and -r [y/N] confirmation & EOF safety in real PTY (empty Enter skips, Ctrl+D EOF does not crash under set -e and preserves sync_awg; non-TTY without -y exits 1)
+python3 - "$PIAWG_BIN" "$UX_DIR" "$MOCK_AWG" << 'PY' || fail "36c PTY [y/N] confirmation & EOF safety checks failed"
+import os, pty, select, subprocess, sys, time
+piawg, ux_dir, mock_awg = sys.argv[1:4]
+env = os.environ.copy()
+env.update({"PIAWG_DIR": ux_dir, "PIAWG_NO_SUDO": "1", "PIAWG_SKIP_SYNC": "1", "REAL_AWG": mock_awg})
 
-off_eof_out=$(PIAWG_DIR="$UX_DIR" "$PIAWG_BIN" -off uxc1 </dev/null 2>&1) || fail "-off EOF exited non-zero"
-echo "$off_eof_out" | grep -q "::: Skipped uxc1." || fail "-off EOF did not skip uxc1: $off_eof_out"
-grep -q '^### begin uxc1 ###$' "$UX_DIR/awg0.conf" || fail "-off EOF wrongly disabled uxc1"
+def run_prompts(args, replies):
+    m_fd, s_fd = pty.openpty()
+    proc = subprocess.Popen([piawg] + args, stdin=s_fd, stdout=s_fd, stderr=s_fd, env=env, close_fds=True)
+    os.close(s_fd)
+    buf = b""
+    idx = 0
+    seen = 0
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline:
+        r, _, _ = select.select([m_fd], [], [], 0.1)
+        if r:
+            try:
+                chunk = os.read(m_fd, 4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            buf += chunk
+            cnt = buf.count(b"[y/N]: ")
+            while idx < len(replies) and cnt > seen:
+                os.write(m_fd, replies[idx])
+                idx += 1
+                seen += 1
+        elif proc.poll() is not None:
+            break
+    os.close(m_fd)
+    rc = proc.wait(timeout=5)
+    return rc, buf.decode("utf-8", errors="replace")
 
-# Multi-client batch: uxc1 confirmed with 'y', uxc2 hits EOF -> uxc1 disabled & AmneziaWG reloaded, uxc2 skipped
-off_batch_out=$(printf 'y\n' | PIAWG_DIR="$UX_DIR" "$PIAWG_BIN" -off uxc1 uxc2 2>&1) || fail "-off batch with EOF exited non-zero: $off_batch_out"
-echo "$off_batch_out" | grep -q "Successfully disabled uxc1" || fail "-off batch did not disable uxc1: $off_batch_out"
-echo "$off_batch_out" | grep -q "::: Skipped uxc2." || fail "-off batch did not skip uxc2 on EOF: $off_batch_out"
-echo "$off_batch_out" | grep -q "AmneziaWG reloaded" || fail "-off batch skipped sync_awg after EOF on second client: $off_batch_out"
-grep -q '^#\[disabled\] ### begin uxc1 ###$' "$UX_DIR/awg0.conf" || fail "uxc1 not disabled in awg0.conf"
-grep -q '^### begin uxc2 ###$' "$UX_DIR/awg0.conf" || fail "uxc2 wrongly disabled in awg0.conf"
+# -off empty Enter & Ctrl+D EOF skip uxc1
+rc, out = run_prompts(["-off", "uxc1"], [b"\r"])
+assert rc == 0 and "::: Skipped uxc1." in out, f"-off empty Enter failed: rc={rc}\n{out}"
+rc, out = run_prompts(["-off", "uxc1"], [b"\x04"])
+assert rc == 0 and "::: Skipped uxc1." in out, f"-off EOF failed: rc={rc}\n{out}"
 
-# -on [y/N]: empty Enter & EOF skip; 'y' enables
-on_empty_out=$(printf '\n' | PIAWG_DIR="$UX_DIR" "$PIAWG_BIN" -on uxc1 2>&1) || fail "-on empty Enter exited non-zero"
-echo "$on_empty_out" | grep -q "::: Skipped uxc1." || fail "-on empty Enter did not skip uxc1: $on_empty_out"
-grep -q '^#\[disabled\] ### begin uxc1 ###$' "$UX_DIR/awg0.conf" || fail "-on empty Enter wrongly enabled uxc1"
+# Multi-client batch: uxc1 confirmed with 'y', uxc2 hits Ctrl+D EOF -> uxc1 disabled & AmneziaWG reloaded, uxc2 skipped
+rc, out = run_prompts(["-off", "uxc1", "uxc2"], [b"y\r", b"\x04"])
+assert rc == 0 and "Successfully disabled uxc1" in out and "::: Skipped uxc2." in out and "AmneziaWG reloaded" in out, \
+    f"-off batch failed: rc={rc}\n{out}"
+with open(os.path.join(ux_dir, "awg0.conf")) as f:
+    conf_txt = f.read()
+assert "#[disabled] ### begin uxc1 ###" in conf_txt and "\n### begin uxc2 ###" in conf_txt
 
-on_batch_out=$(printf 'y\n' | PIAWG_DIR="$UX_DIR" "$PIAWG_BIN" -on uxc1 uxc3 2>&1) || fail "-on batch with EOF exited non-zero: $on_batch_out"
-echo "$on_batch_out" | grep -q "Successfully enabled uxc1" || fail "-on batch did not enable uxc1: $on_batch_out"
-echo "$on_batch_out" | grep -q "::: Skipped uxc3." || fail "-on batch did not skip uxc3 on EOF: $on_batch_out"
-echo "$on_batch_out" | grep -q "AmneziaWG reloaded" || fail "-on batch skipped sync_awg after EOF on second client: $on_batch_out"
-grep -q '^### begin uxc1 ###$' "$UX_DIR/awg0.conf" || fail "uxc1 not re-enabled in awg0.conf"
-grep -q '^#\[disabled\] ### begin uxc3 ###$' "$UX_DIR/awg0.conf" || fail "uxc3 wrongly re-enabled in awg0.conf"
+# -on empty Enter skips; batch 'y' + Ctrl+D EOF enables uxc1 & skips uxc3
+rc, out = run_prompts(["-on", "uxc1"], [b"\r"])
+assert rc == 0 and "::: Skipped uxc1." in out, f"-on empty Enter failed: rc={rc}\n{out}"
+rc, out = run_prompts(["-on", "uxc1", "uxc3"], [b"y\r", b"\x04"])
+assert rc == 0 and "Successfully enabled uxc1" in out and "::: Skipped uxc3." in out and "AmneziaWG reloaded" in out, \
+    f"-on batch failed: rc={rc}\n{out}"
+with open(os.path.join(ux_dir, "awg0.conf")) as f:
+    conf_txt = f.read()
+assert "\n### begin uxc1 ###" in conf_txt and "#[disabled] ### begin uxc3 ###" in conf_txt
 
-# -r EOF does not crash under set -e and preserves client
-rm_eof_out=$(PIAWG_DIR="$UX_DIR" "$PIAWG_BIN" -r uxc2 </dev/null 2>&1) || fail "-r EOF exited non-zero: $rm_eof_out"
-echo "$rm_eof_out" | grep -q "::: Skipped uxc2." || fail "-r EOF did not skip uxc2: $rm_eof_out"
-[[ -f "$UX_DIR/configs/uxc2.conf" ]] || fail "-r EOF deleted uxc2.conf"
+# -r Ctrl+D EOF skips uxc2 and preserves config
+rc, out = run_prompts(["-r", "uxc2"], [b"\x04"])
+assert rc == 0 and "::: Skipped uxc2." in out, f"-r EOF failed: rc={rc}\n{out}"
+assert os.path.isfile(os.path.join(ux_dir, "configs", "uxc2.conf"))
+PY
 
 # 36d. Bare `piawg` in non-TTY environment prints cmd_help and exits 0 immediately without hanging
 bare_nontty_out=$(PIAWG_DIR="$UX_DIR" "$PIAWG_BIN" </dev/null 2>&1) || fail "non-TTY bare piawg exited non-zero"
@@ -7674,6 +7777,270 @@ for r in st["nat"].get("POSTROUTING", []):
     assert "10.8.1.0/24" not in r, f"Orphaned 10.8.1.0/24 NAT rule remained: {r}"
 PY
 pass "[M-3]: multi-NIC PIAWG_EGRESS_DEV, host '! -o %i' MASQUERADE & pre-overwrite restore PostDown teardown"
+
+# ==============================================================================
+# v2.0.0 Audit Polish Tests (M-4, M-5, M-6, L-1, L-2, L-3)
+# ==============================================================================
+
+# [M-4] Merge PIAWG_LAN_BYPASS non-RFC1918 CIDRs into get_private_v4_nets()
+M4_DIR="$TMP_ROOT/audit_m4"
+PIAWG_ENTRYPOINT_INIT_ONLY=1 PIAWG_TEST_NET_MODE="host" PIAWG_LAN_BYPASS="198.51.100.0/24" \
+  PIAWG_DIR="$M4_DIR" PIAWG_HOST="vpn.example.com" PIAWG_IPV6_BLOCK="0" REAL_AWG="$MOCK_AWG" "$ENTRYPOINT_BIN" >/dev/null
+PIAWG_DIR="$M4_DIR" PIAWG_NO_SUDO=1 PIAWG_SKIP_SYNC=1 "$PIAWG_BIN" -a m4wan -y >/dev/null
+PIAWG_DIR="$M4_DIR" PIAWG_NO_SUDO=1 PIAWG_SKIP_SYNC=1 "$PIAWG_BIN" -a m4allow -y >/dev/null
+PIAWG_DIR="$M4_DIR" PIAWG_NO_SUDO=1 PIAWG_SKIP_SYNC=1 "$PIAWG_BIN" -lan -default deny -y >/dev/null
+
+# Non-RFC1918 bypass subnet must be accepted by piawg -lan -allow
+PIAWG_DIR="$M4_DIR" PIAWG_NO_SUDO=1 PIAWG_SKIP_SYNC=1 "$PIAWG_BIN" -lan -allow m4allow 198.51.100.50:443/tcp >/dev/null || \
+  fail "M-4: piawg -lan -allow rejected target inside PIAWG_LAN_BYPASS (198.51.100.50:443/tcp)"
+# Unrelated public IP must still be rejected
+if PIAWG_DIR="$M4_DIR" PIAWG_NO_SUDO=1 PIAWG_SKIP_SYNC=1 "$PIAWG_BIN" -lan -allow m4allow 8.8.8.8 &>/dev/null; then
+  fail "M-4: piawg -lan -allow unexpectedly accepted public IP 8.8.8.8"
+fi
+# Applying LAN firewall must emit DROP rules for 198.51.100.0/24 so WAN-only clients are blocked
+M4_ST="$TMP_ROOT/audit_m4_ipt.json"
+SCOPE_IPT_STATE="$M4_ST" PATH="$SCOPE_BIN:$PATH" PIAWG_DIR="$M4_DIR" PIAWG_NO_SUDO=1 PIAWG_SKIP_SYNC=0 PIAWG_TEST_LAN_FIREWALL=1 "$PIAWG_BIN" --internal-lan-apply
+python3 - "$M4_ST" << 'PY' || fail "M-4: PIAWG_LAN_BYPASS 198.51.100.0/24 not blocked in PIAWG_LAN_awg0 or missing allow rule"
+import json, sys
+st = json.load(open(sys.argv[1]))
+lan_chain = st["filter"].get("PIAWG_LAN_awg0", [])
+assert any("-d 198.51.100.0/24" in r and "-j REJECT" in r for r in lan_chain), f"Missing REJECT for 198.51.100.0/24: {lan_chain}"
+assert any("-d 198.51.100.50/32" in r and "--dport 443" in r and "-j RETURN" in r for r in lan_chain), f"Missing RETURN for 198.51.100.50:443: {lan_chain}"
+PY
+pass "[M-4]: PIAWG_LAN_BYPASS merged into private v4 nets (WAN-only blocked, -lan -allow accepted)"
+
+# [M-5] Non-TTY exit 1 when -y or target args omitted, and unified ^[Yy]([Ee][Ss])?$ confirmation
+M5_DIR="$TMP_ROOT/audit_m5"
+PIAWG_ENTRYPOINT_INIT_ONLY=1 PIAWG_TEST_NET_MODE="host" PIAWG_DIR="$M5_DIR" PIAWG_HOST="vpn.example.com" PIAWG_IPV6_BLOCK="0" REAL_AWG="$MOCK_AWG" "$ENTRYPOINT_BIN" >/dev/null
+PIAWG_DIR="$M5_DIR" PIAWG_NO_SUDO=1 PIAWG_SKIP_SYNC=1 "$PIAWG_BIN" -a m5a -y >/dev/null
+PIAWG_DIR="$M5_DIR" PIAWG_NO_SUDO=1 PIAWG_SKIP_SYNC=1 "$PIAWG_BIN" -a m5b -y >/dev/null
+PIAWG_DIR="$M5_DIR" PIAWG_NO_SUDO=1 PIAWG_SKIP_SYNC=1 "$PIAWG_BIN" -off m5b -y >/dev/null
+# Add ULA prefix to test -sync -ipv6 -all without -y
+sed -i 's|^Address = 10\.8\.1\.1/24$|Address = 10.8.1.1/24, fd42:5555:1111::1/64|' "$M5_DIR/awg0.conf"
+PIAWG_TEST_DOCKER=1 PIAWG_TEST_NET_MODE="host" PIAWG_DIR="$M5_DIR" "$PIAWG_BIN" -bk >/dev/null
+
+for cmd_spec in "-r m5a" "-off m5a" "-on m5b" "-rs 1" "-sync -ipv6 -all" "-qr" "-s" "-off" "-on" "-r" "-sync -ipv6"; do
+  m5_rc=0
+  # shellcheck disable=SC2086
+  m5_out=$(PIAWG_TEST_DOCKER=1 PIAWG_TEST_NET_MODE="host" PIAWG_DIR="$M5_DIR" PIAWG_NO_SUDO=1 PIAWG_SKIP_SYNC=1 REAL_AWG="$MOCK_AWG" "$PIAWG_BIN" $cmd_spec </dev/null 2>&1) || m5_rc=$?
+  (( m5_rc == 1 )) || fail "M-5: non-TTY 'piawg $cmd_spec' exited $m5_rc (expected 1): $m5_out"
+done
+
+# Unified [y/N] accepts 'yes' / 'YES' interactively in PTY for -off, -on, -sync -ipv6 -all, -r
+python3 - "$PIAWG_BIN" "$M5_DIR" "$MOCK_AWG" << 'PY' || fail "M-5: unified ^[Yy]([Ee][Ss])?$ confirmation failed"
+import os, pty, select, subprocess, sys, time
+piawg, m5_dir, mock_awg = sys.argv[1:4]
+env = os.environ.copy()
+env.update({"PIAWG_DIR": m5_dir, "PIAWG_NO_SUDO": "1", "PIAWG_SKIP_SYNC": "1", "REAL_AWG": mock_awg})
+
+def run_confirm(args, reply):
+    m_fd, s_fd = pty.openpty()
+    proc = subprocess.Popen([piawg] + args, stdin=s_fd, stdout=s_fd, stderr=s_fd, env=env, close_fds=True)
+    os.close(s_fd)
+    buf = b""
+    sent = False
+    deadline = time.monotonic() + 8.0
+    while time.monotonic() < deadline:
+        r, _, _ = select.select([m_fd], [], [], 0.1)
+        if r:
+            try:
+                chunk = os.read(m_fd, 4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            buf += chunk
+            if not sent and b"[y/N]" in buf:
+                os.write(m_fd, reply)
+                sent = True
+        elif proc.poll() is not None:
+            break
+    os.close(m_fd)
+    rc = proc.wait(timeout=5)
+    return rc, buf.decode("utf-8", errors="replace")
+
+rc, out = run_confirm(["-off", "m5a"], b"yes\r")
+assert rc == 0 and "Successfully disabled m5a" in out, f"-off 'yes' failed: rc={rc}\n{out}"
+rc, out = run_confirm(["-on", "m5a"], b"YES\r")
+assert rc == 0 and "Successfully enabled m5a" in out, f"-on 'YES' failed: rc={rc}\n{out}"
+rc, out = run_confirm(["-sync", "-ipv6", "-all"], b"Yes\r")
+assert rc == 0 and "Backfilled IPv6" in out or "Updated" in out or "m5a" in out, f"-sync -ipv6 'Yes' failed: rc={rc}\n{out}"
+rc, out = run_confirm(["-r", "m5a"], b"yes\r")
+assert rc == 0 and "Successfully deleted m5a" in out, f"-r 'yes' failed: rc={rc}\n{out}"
+PY
+pass "[M-5]: non-TTY exit code 1 for missing -y/targets & unified ^[Yy]([Ee][Ss])?$ parsing"
+
+# [M-6] Lock ordering (prompt before acquire_lock + re-validate under lock) & symlink guard on .piawg.lock
+M6_DIR="$TMP_ROOT/audit_m6"
+PIAWG_ENTRYPOINT_INIT_ONLY=1 PIAWG_TEST_NET_MODE="host" PIAWG_DIR="$M6_DIR" PIAWG_HOST="vpn.example.com" PIAWG_IPV6_BLOCK="0" REAL_AWG="$MOCK_AWG" "$ENTRYPOINT_BIN" >/dev/null
+PIAWG_DIR="$M6_DIR" PIAWG_NO_SUDO=1 PIAWG_SKIP_SYNC=1 "$PIAWG_BIN" -a m6cli -y >/dev/null
+
+# Symlink guard on $DIR/.piawg.lock
+rm -f "$M6_DIR/.piawg.lock"
+ln -s "$TMP_ROOT/m6_symlink_target" "$M6_DIR/.piawg.lock"
+m6_sym_rc=0
+m6_sym_out=$(PIAWG_DIR="$M6_DIR" PIAWG_NO_SUDO=1 PIAWG_SKIP_SYNC=1 "$PIAWG_BIN" -a m6new -y 2>&1) || m6_sym_rc=$?
+(( m6_sym_rc == 1 )) || fail "M-6: symlinked .piawg.lock did not exit 1 (rc=$m6_sym_rc)"
+echo "$m6_sym_out" | grep -qi "symlinked lock file" || fail "M-6: symlinked .piawg.lock missing error message: $m6_sym_out"
+[[ ! -e "$TMP_ROOT/m6_symlink_target" ]] || fail "M-6: symlinked .piawg.lock created target file!"
+rm -f "$M6_DIR/.piawg.lock"
+
+# Prompt before acquire_lock & re-validate state under lock
+python3 - "$PIAWG_BIN" "$M6_DIR" "$MOCK_AWG" << 'PY' || fail "M-6: prompt-before-lock or under-lock re-validation failed"
+import fcntl, os, pty, select, subprocess, sys, time
+piawg, m6_dir, mock_awg = sys.argv[1:4]
+env = os.environ.copy()
+env.update({"PIAWG_DIR": m6_dir, "PIAWG_NO_SUDO": "1", "PIAWG_SKIP_SYNC": "1", "REAL_AWG": mock_awg, "PIAWG_LOCK_TIMEOUT": "2"})
+
+# Hold exclusive lock on .piawg.lock -> prompt must appear immediately and 'n' must exit 0 without blocking on lock
+lock_fd = open(os.path.join(m6_dir, ".piawg.lock"), "w")
+fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+try:
+    m_fd, s_fd = pty.openpty()
+    proc = subprocess.Popen([piawg, "-off", "m6cli"], stdin=s_fd, stdout=s_fd, stderr=s_fd, env=env, close_fds=True)
+    os.close(s_fd)
+    buf = b""
+    prompted = False
+    deadline = time.monotonic() + 4.0
+    while time.monotonic() < deadline:
+        r, _, _ = select.select([m_fd], [], [], 0.1)
+        if r:
+            try:
+                chunk = os.read(m_fd, 4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            buf += chunk
+            if not prompted and b"[y/N]" in buf:
+                prompted = True
+                os.write(m_fd, b"n\r")
+        elif proc.poll() is not None:
+            break
+    os.close(m_fd)
+    rc = proc.wait(timeout=4)
+    assert prompted and rc == 0, f"Prompt blocked on lock or non-zero rc={rc}: {buf.decode('utf-8', 'replace')}"
+finally:
+    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+    lock_fd.close()
+
+# Re-validation under lock: while paused at [y/N] of -off m6cli, disable m6cli externally, then answer 'y'
+m_fd, s_fd = pty.openpty()
+proc = subprocess.Popen([piawg, "-off", "m6cli"], stdin=s_fd, stdout=s_fd, stderr=s_fd, env=env, close_fds=True)
+os.close(s_fd)
+buf = b""
+sent = False
+deadline = time.monotonic() + 8.0
+while time.monotonic() < deadline:
+    r, _, _ = select.select([m_fd], [], [], 0.1)
+    if r:
+        try:
+            chunk = os.read(m_fd, 4096)
+        except OSError:
+            break
+        if not chunk:
+            break
+        buf += chunk
+        if not sent and b"[y/N]" in buf:
+            subprocess.run([piawg, "-off", "m6cli", "-y"], env=env, check=True, stdout=subprocess.DEVNULL)
+            os.write(m_fd, b"y\r")
+            sent = True
+    elif proc.poll() is not None:
+        break
+os.close(m_fd)
+rc = proc.wait(timeout=5)
+text = buf.decode("utf-8", errors="replace")
+assert rc == 0 and "already disabled" in text, f"Under-lock re-validation failed: rc={rc}\n{text}"
+PY
+pass "[M-6]: prompt before acquire_lock, under-lock re-validation & .piawg.lock symlink guard"
+
+# [L-1] Paged cmd_show (-s) in alt-screen on 24-row terminal with 0600 temp file unlinked on exit
+L1_DIR="$TMP_ROOT/audit_l1"
+L1_TMP="$TMP_ROOT/audit_l1_tmp"
+mkdir -p "$L1_TMP"
+PIAWG_ENTRYPOINT_INIT_ONLY=1 PIAWG_TEST_NET_MODE="host" PIAWG_DIR="$L1_DIR" PIAWG_HOST="vpn.example.com" PIAWG_IPV6_BLOCK="0" REAL_AWG="$MOCK_AWG" "$ENTRYPOINT_BIN" >/dev/null
+PIAWG_DIR="$L1_DIR" PIAWG_NO_SUDO=1 PIAWG_SKIP_SYNC=1 "$PIAWG_BIN" -a l1tall -y >/dev/null
+# Pad client config with extra comment lines so it exceeds 24 rows
+for i in $(seq 1 30); do echo "# tall-line-${i}" >> "$L1_DIR/configs/l1tall.conf"; done
+python3 - "$PIAWG_BIN" "$L1_DIR" "$L1_TMP" << 'PY' || fail "L-1: cmd_show alt-screen paging or temp cleanup failed"
+import fcntl, glob, os, pty, select, struct, subprocess, sys, termios, time
+piawg, l1_dir, l1_tmp = sys.argv[1:4]
+env = os.environ.copy()
+env.update({
+    "PIAWG_DIR": l1_dir,
+    "PIAWG_NO_SUDO": "1",
+    "PIAWG_SKIP_SYNC": "1",
+    "TMPDIR": l1_tmp,
+    "TERM": "xterm-256color",
+    "_PIAWG_ALT_SCREEN_INHERITED": "1",
+    "LINES": "24",
+    "COLUMNS": "80",
+})
+m_fd, s_fd = pty.openpty()
+fcntl.ioctl(s_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+proc = subprocess.Popen([piawg, "-s", "l1tall"], stdin=s_fd, stdout=s_fd, stderr=s_fd, env=env, close_fds=True)
+os.close(s_fd)
+buf = b""
+sent = False
+deadline = time.monotonic() + 8.0
+while time.monotonic() < deadline:
+    r, _, _ = select.select([m_fd], [], [], 0.1)
+    if r:
+        try:
+            chunk = os.read(m_fd, 4096)
+        except OSError:
+            break
+        if not chunk:
+            break
+        buf += chunk
+        if not sent and b"Up/Down Scroll" in buf:
+            os.write(m_fd, b"\r")
+            sent = True
+    elif proc.poll() is not None:
+        break
+os.close(m_fd)
+rc = proc.wait(timeout=5)
+text = buf.decode("utf-8", errors="replace")
+assert rc == 0 and "Up/Down Scroll" in text, f"L-1 pager did not activate: rc={rc}\n{text}"
+leaked = glob.glob(os.path.join(l1_tmp, "piawg-show.*"))
+assert not leaked, f"L-1 leaked temp files: {leaked}"
+PY
+pass "[L-1]: cmd_show (-s) pages tall configs in alt-screen and unlinks 0600 temp file"
+
+# [L-2] Root scratch dir (/run) ignoring TMPDIR & piawg-stat os.umask(0o077) for WAL/SHM 0600
+grep -q 'export TMPDIR="/run"' "$PIAWG_BIN" || fail "L-2: bin/piawg does not set TMPDIR=/run under EUID==0"
+grep -q '_piawg_scratch_dir()' "$PIAWG_BIN" || fail "L-2: bin/piawg missing _piawg_scratch_dir helper"
+! grep -q 'mktemp /tmp/piawg-menu-cancel' "$PIAWG_BIN" || fail "L-2: bin/piawg still hardcodes /tmp/piawg-menu-cancel"
+grep -q 'os.umask(0o077)' "$ROOT_DIR/bin/piawg-stat" || fail "L-2: bin/piawg-stat missing os.umask(0o077)"
+
+L2_DIR="$TMP_ROOT/audit_l2"
+PIAWG_ENTRYPOINT_INIT_ONLY=1 PIAWG_TEST_NET_MODE="host" PIAWG_DIR="$L2_DIR" PIAWG_HOST="vpn.example.com" PIAWG_IPV6_BLOCK="0" REAL_AWG="$MOCK_AWG" "$ENTRYPOINT_BIN" >/dev/null
+(
+  umask 0022
+  "$ROOT_DIR/bin/piawg-stat" --poll-once --db "$L2_DIR/traffic.db" --dir "$L2_DIR" --iface awg0 --conf "$L2_DIR/awg0.conf" --awg "$MOCK_AWG" >/dev/null
+)
+[[ "$(stat -c '%a' "$L2_DIR/traffic.db")" == "600" ]] || fail "L-2: traffic.db mode is not 600 (got $(stat -c '%a' "$L2_DIR/traffic.db"))"
+for suffix in "-wal" "-shm"; do
+  if [[ -f "$L2_DIR/traffic.db${suffix}" ]]; then
+    [[ "$(stat -c '%a' "$L2_DIR/traffic.db${suffix}")" == "600" ]] || fail "L-2: traffic.db${suffix} mode is not 600 (got $(stat -c '%a' "$L2_DIR/traffic.db${suffix}"))"
+  fi
+done
+pass "[L-2]: root /run scratch dir hardening & piawg-stat 0600 SQLite/WAL/SHM permissions"
+
+# [L-3] Dockerfile pinned Go minor tag + upstream refs, docker-compose security_opt & verify_awg_reload IPv6 filter
+grep -qE '^FROM --platform=\$BUILDPLATFORM golang:[0-9]+\.[0-9]+-bookworm AS go-builder$' "$ROOT_DIR/Dockerfile" || \
+  fail "L-3: Dockerfile golang builder not pinned to specific minor tag"
+grep -qE '^FROM debian:bookworm-slim' "$ROOT_DIR/Dockerfile" || \
+  fail "L-3: Dockerfile should keep debian:bookworm-slim floating for security updates"
+grep -qE '^ARG AWG_GO_REF=(v[0-9]|[0-9a-f]{7,40})' "$ROOT_DIR/Dockerfile" || \
+  fail "L-3: Dockerfile AWG_GO_REF not pinned to explicit tag/SHA"
+grep -qE '^ARG AWG_TOOLS_REF=(v[0-9]|[0-9a-f]{7,40})' "$ROOT_DIR/Dockerfile" || \
+  fail "L-3: Dockerfile AWG_TOOLS_REF not pinned to explicit tag/SHA"
+grep -q 'no-new-privileges:true' "$ROOT_DIR/docker-compose.yml" || \
+  fail "L-3: docker-compose.yml missing no-new-privileges:true"
+grep -q 'PIAWG_LIVE_V6_FILTER="\$reload_v6_filter"' "$PIAWG_BIN" || \
+  fail "L-3: verify_awg_reload() missing PIAWG_LIVE_V6_FILTER"
+pass "[L-3]: Dockerfile Go minor pin, compose no-new-privileges & verify_awg_reload IPv6 verify"
 
 echo ""
 echo "ALL DOCKER TESTS PASSED!"

@@ -56,6 +56,7 @@ if [[ $EUID -eq 0 ]]; then
   PIAWG_SETUP_VARS="$PIAWG_DIR/setupVars.conf"
   if [[ -d /run && -w /run ]]; then
     RELOAD_LOCK="/run/piawg.reloading"
+    export TMPDIR="/run"
   else
     RELOAD_LOCK="${PIAWG_DIR}/.piawg.reloading"
   fi
@@ -243,18 +244,28 @@ _print_numbered_item() {
   fi
 }
 
+_piawg_scratch_dir() {
+  if [[ $EUID -eq 0 && -d /run && -w /run ]]; then
+    printf '/run'
+  else
+    printf '%s' "${TMPDIR:-/tmp}"
+  fi
+}
+
 _mark_menu_cancelled() {
   local cf="${_PIAWG_MENU_CANCEL_FILE:-}"
   [[ -n "$cf" ]] || return 0
-  case "$cf" in
-    /tmp/piawg-menu-cancel.*)
-      local suffix="${cf#/tmp/piawg-menu-cancel.}"
-      [[ -n "$suffix" && "$suffix" != */* && "$suffix" != *".."* ]] || return 0
-      if [[ ! -L "$cf" && -f "$cf" && -O "$cf" ]]; then
-        printf '1\n' > "$cf" 2>/dev/null || true
-      fi
-      ;;
-  esac
+  local dir_part base_part
+  dir_part="$(dirname "$cf")"
+  base_part="$(basename "$cf")"
+  if [[ "$dir_part" == "/run" || "$dir_part" == "/tmp" || ( $EUID -ne 0 && -n "${TMPDIR:-}" && "$dir_part" == "${TMPDIR%/}" ) ]] && \
+     [[ "$base_part" == piawg-menu-cancel.* ]]; then
+    local suffix="${base_part#piawg-menu-cancel.}"
+    [[ -n "$suffix" && "$suffix" != */* && "$suffix" != *".."* ]] || return 0
+    if [[ ! -L "$cf" && -f "$cf" && -O "$cf" ]]; then
+      printf '1\n' > "$cf" 2>/dev/null || true
+    fi
+  fi
 }
 
 _cleanup_on_exit() {
@@ -400,10 +411,26 @@ acquire_lock() {
   local timeout="${PIAWG_LOCK_TIMEOUT:-10}"
   [[ $EUID -eq 0 ]] && timeout=10
   mkdir -p "$DIR"
-  exec 9>"$DIR/.piawg.lock"
+  local lock_file="$DIR/.piawg.lock"
+  if [[ -L "$lock_file" ]]; then
+    err "Refusing to use symlinked lock file '$lock_file'."
+    exit 1
+  fi
+  exec 9>"$lock_file"
+  if [[ -L "$lock_file" ]]; then
+    exec 9>&-
+    err "Refusing to use symlinked lock file '$lock_file'."
+    exit 1
+  fi
   if ! flock -w "$timeout" 9; then
     err "Another piawg operation is in progress (lock timeout)."
     exit 1
+  fi
+}
+
+release_lock() {
+  if { true >&9; } 2>/dev/null; then
+    exec 9>&-
   fi
 }
 
@@ -923,6 +950,7 @@ run_lan_engine() {
   PIAWG_FALLBACK_DNS1="$DNS1" \
   PIAWG_FALLBACK_DNS2="$DNS2" \
   PIAWG_FALLBACK_SUBNET="$SUBNET" \
+  PIAWG_LAN_BYPASS_RAW="${PIAWG_LAN_BYPASS:-}" \
   python3 - "$@" << 'PY'
 import ipaddress
 import os
@@ -1002,11 +1030,48 @@ def get_server_vpn_v4_net() -> ipaddress.IPv4Network:
         return ipaddress.IPv4Network("10.8.1.0/24")
 
 
+def get_lan_bypass_v4_nets():
+    raw = os.environ.get("PIAWG_LAN_BYPASS_RAW", "").strip()
+    if not raw and sv_path and os.path.isfile(sv_path) and not os.path.islink(sv_path):
+        try:
+            with open(sv_path, "r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    s = line.strip()
+                    if not s or s.startswith("#"):
+                        continue
+                    m = re.match(r"^PIAWG_LAN_BYPASS=(.*)$", s)
+                    if m:
+                        v = m.group(1).strip()
+                        if len(v) >= 2 and v[0] == '"' and v[-1] == '"':
+                            v = v[1:-1].replace('\\"', '"').replace('\\\\', '\\')
+                        elif len(v) >= 2 and v[0] == "'" and v[-1] == "'":
+                            v = v[1:-1]
+                        raw = v.strip()
+        except OSError:
+            pass
+    nets = []
+    for tok in raw.split(","):
+        tok = tok.strip()
+        if not tok:
+            continue
+        try:
+            net = ipaddress.IPv4Network(tok, strict=False)
+            if net.prefixlen == 0:
+                continue
+            nets.append(net)
+        except ValueError:
+            continue
+    return nets
+
+
 def get_private_v4_nets():
     nets = list(BASE_PRIV_V4)
     vpn_net = get_server_vpn_v4_net()
     if not any(vpn_net.subnet_of(p) for p in nets):
         nets.append(vpn_net)
+    for bypass_net in get_lan_bypass_v4_nets():
+        if not any(bypass_net.subnet_of(p) for p in nets):
+            nets.append(bypass_net)
     return nets
 
 
@@ -2713,7 +2778,7 @@ _lan_show_standalone_result() {
   local tmp_out="$2"
   local tmp_page="" page_rc=0 _pause=""
   _redraw_alt_screen
-  tmp_page=$(mktemp "${TMPDIR:-/tmp}/piawg-lan-page.XXXXXX") || tmp_page=""
+  tmp_page=$(mktemp "$(_piawg_scratch_dir)/piawg-lan-page.XXXXXX") || tmp_page=""
   if [[ -n "$tmp_page" ]]; then
     _register_cleanup "$tmp_page"
     {
@@ -2770,10 +2835,10 @@ _lan_clients_action_loop() {
   local fallback_title="$4"
 
   local tmp_out="" tmp_list="" tmp_step2="" tmp_check=""
-  tmp_out=$(mktemp "${TMPDIR:-/tmp}/piawg-lan-out.XXXXXX") || return 0
-  tmp_list=$(mktemp "${TMPDIR:-/tmp}/piawg-lan-list.XXXXXX") || { rm -f "$tmp_out" 2>/dev/null || true; return 0; }
-  tmp_step2=$(mktemp "${TMPDIR:-/tmp}/piawg-lan-step2.XXXXXX") || { rm -f "$tmp_out" "$tmp_list" 2>/dev/null || true; return 0; }
-  tmp_check=$(mktemp "${TMPDIR:-/tmp}/piawg-lan-check.XXXXXX") || { rm -f "$tmp_out" "$tmp_list" "$tmp_step2" 2>/dev/null || true; return 0; }
+  tmp_out=$(mktemp "$(_piawg_scratch_dir)/piawg-lan-out.XXXXXX") || return 0
+  tmp_list=$(mktemp "$(_piawg_scratch_dir)/piawg-lan-list.XXXXXX") || { rm -f "$tmp_out" 2>/dev/null || true; return 0; }
+  tmp_step2=$(mktemp "$(_piawg_scratch_dir)/piawg-lan-step2.XXXXXX") || { rm -f "$tmp_out" "$tmp_list" 2>/dev/null || true; return 0; }
+  tmp_check=$(mktemp "$(_piawg_scratch_dir)/piawg-lan-check.XXXXXX") || { rm -f "$tmp_out" "$tmp_list" "$tmp_step2" 2>/dev/null || true; return 0; }
   _register_cleanup "$tmp_out"
   _register_cleanup "$tmp_list"
   _register_cleanup "$tmp_step2"
@@ -4682,6 +4747,10 @@ cmd_qr() {
   done
 
   if [[ ${#targets[@]} -eq 0 ]]; then
+    if [[ ! -t 0 ]]; then
+      err "No client specified in non-interactive mode. Usage: piawg -qr [-a256] <client_or_index ...>"
+      exit 1
+    fi
     echo "::: Available client profiles :::"
     local rc=0
     prompt_select_clients targets "all" "Enter index/name of the client(s) to show (Enter to cancel): " || rc=$?
@@ -4732,6 +4801,10 @@ cmd_show() {
   done
 
   if [[ ${#targets[@]} -eq 0 ]]; then
+    if [[ ! -t 0 ]]; then
+      err "No client specified in non-interactive mode. Usage: piawg -s <client_or_index ...>"
+      exit 1
+    fi
     echo "::: Available client profiles :::"
     local rc=0
     prompt_select_clients targets "all" "Enter index/name of the client(s) to show (Enter to cancel): " || rc=$?
@@ -4745,6 +4818,7 @@ cmd_show() {
     fi
   fi
 
+  local -a show_devs=() show_confs=()
   local token dev conf_file
   for token in "${targets[@]}"; do
     dev=$(resolve_index_or_name "$token" "all") || exit 1
@@ -4754,8 +4828,38 @@ cmd_show() {
       err "Client config for '${dev}' not found in '$CONFIGS_DIR' or '$DIR'."
       exit 1
     fi
-    echo "::: Config for $(format_client_label "$dev") (${conf_file}) :::"
-    cat "$conf_file"
+    show_devs+=("$dev")
+    show_confs+=("$conf_file")
+  done
+
+  if (( _ALT_SCREEN_ACTIVE == 1 )) && command -v python3 >/dev/null 2>&1; then
+    local tmp_show="" page_rc=0 idx
+    tmp_show=$(mktemp "$(_piawg_scratch_dir)/piawg-show.XXXXXX") || tmp_show=""
+    if [[ -n "$tmp_show" ]]; then
+      chmod 600 "$tmp_show" 2>/dev/null || true
+      _register_cleanup "$tmp_show"
+      {
+        for (( idx = 0; idx < ${#show_devs[@]}; idx++ )); do
+          echo "::: Config for $(format_client_label "${show_devs[idx]}") (${show_confs[idx]}) :::"
+          cat "${show_confs[idx]}"
+        done
+      } > "$tmp_show"
+      _page_file_if_tall "$tmp_show" || page_rc=$?
+      if (( page_rc == 2 )); then
+        _mark_menu_cancelled
+      else
+        cat "$tmp_show"
+      fi
+      rm -f "$tmp_show" 2>/dev/null || true
+      _unregister_cleanup "$tmp_show"
+      return 0
+    fi
+  fi
+
+  local idx
+  for (( idx = 0; idx < ${#show_devs[@]}; idx++ )); do
+    echo "::: Config for $(format_client_label "${show_devs[idx]}") (${show_confs[idx]}) :::"
+    cat "${show_confs[idx]}"
   done
 }
 
@@ -4833,7 +4937,7 @@ _run_backup() {
     "$PIAWG_STAT_BIN" --flush-daemon --db "${DIR}/traffic.db" --dir "$DIR" --iface "$IFACE" --conf "$CONF" --awg "$REAL_AWG" 2>/dev/null || true
   fi
   if [[ -f "${DIR}/traffic.db" && ! -L "${DIR}/traffic.db" ]]; then
-    tmp_db_snap=$(mktemp -d "${TMPDIR:-/tmp}/piawg-dbbk.XXXXXX") || return 1
+    tmp_db_snap=$(mktemp -d "$(_piawg_scratch_dir)/piawg-dbbk.XXXXXX") || return 1
     if [[ -n "$tmp_db_snap" ]]; then
       _register_cleanup "$tmp_db_snap"
       chmod 700 "$tmp_db_snap" || return 1
@@ -4851,7 +4955,7 @@ _run_backup() {
     fi
   fi
 
-  tmp_tar=$(mktemp "${TMPDIR:-/tmp}/piawg-bk.XXXXXX.tar") || return 1
+  tmp_tar=$(mktemp "$(_piawg_scratch_dir)/piawg-bk.XXXXXX.tar") || return 1
   _register_cleanup "$tmp_tar"
   chmod 600 "$tmp_tar" || return 1
   (
@@ -5468,8 +5572,6 @@ PY
     err "Refusing to restore '${archive_path}': not a regular file."
     exit 1
   fi
-
-  acquire_lock
 
   if [[ -L "$DIR" || -L "$CONF" || -L "$PIAWG_SETUP_VARS" || -L "$KEYS_DIR" || -L "$CONFIGS_DIR" ]]; then
     err "Refusing to restore: target directory or config path under '${DIR}' is a symlink."
@@ -6458,6 +6560,10 @@ PY
   fi
 
   if (( auto_yes == 0 )); then
+    if [[ ! -t 0 ]]; then
+      err "Confirmation required in non-interactive mode. Re-run with -y to proceed."
+      exit 1
+    fi
     local confirm="" prompt_verb="Restore"
     if (( is_pivpn_import == 1 )); then
       prompt_verb="Import PiVPN backup"
@@ -6471,6 +6577,19 @@ PY
       _mark_menu_cancelled
       exit 0
     fi
+  fi
+
+  acquire_lock
+
+  if [[ -L "$DIR" || -L "$CONF" || -L "$PIAWG_SETUP_VARS" || -L "$KEYS_DIR" || -L "$CONFIGS_DIR" ]]; then
+    err "Refusing to restore: target directory or config path under '${DIR}' is a symlink."
+    exit 1
+  fi
+  if [[ -f "$CONF" ]]; then
+    cur_obfs_profile="$(detect_obfs_profile "$CONF")"
+    bk_obfs_profile="$(detect_obfs_profile "${stage_dir}/${IFACE}.conf")"
+    obfs_profile_changed=0
+    [[ "$cur_obfs_profile" != "$bk_obfs_profile" ]] && obfs_profile_changed=1
   fi
 
   # Automatic pre-restore safety backup (aborts by default on failure; -force overrides for disaster recovery)
@@ -7520,6 +7639,10 @@ cmd_sync() {
   fi
 
   if (( sync_all == 0 )) && [[ -z "$target_client" ]]; then
+    if [[ ! -t 0 ]]; then
+      err "No target specified in non-interactive mode. Pass -all or a <client> name."
+      exit 1
+    fi
     local -a elig_statuses=() elig_names=() elig_ips=()
     local st nm ip_addr
     while IFS=$'\t' read -r st nm ip_addr; do
@@ -7577,12 +7700,16 @@ cmd_sync() {
   fi
 
   if (( sync_all == 1 && dry_run == 0 && assume_yes == 0 )); then
+    if [[ ! -t 0 ]]; then
+      err "Confirmation required in non-interactive mode. Re-run with -y to proceed."
+      exit 1
+    fi
     local elig_count
     elig_count=$(list_ipv6_eligible_clients | wc -l)
     if (( elig_count > 0 )); then
       local confirm=""
       read -erp "Backfill IPv6 leak prevention for ${elig_count} eligible client(s)? [y/N]: " confirm || confirm=""
-      if [[ ! "$confirm" =~ ^[Yy]$ ]]; then
+      if [[ ! "$confirm" =~ ^[Yy]([Ee][Ss])?$ ]]; then
         echo "::: Cancelled."
         _mark_menu_cancelled
         return 0
@@ -7969,7 +8096,7 @@ run_awg_quick_filtered() {
   fi
 
   local quick_log rc=0
-  quick_log=$(mktemp "${TMPDIR:-/tmp}/piawg-quick.XXXXXX")
+  quick_log=$(mktemp "$(_piawg_scratch_dir)/piawg-quick.XXXXXX")
   _register_cleanup "$quick_log"
   if (( has_setsid == 1 )); then
     (trap '' HUP; exec setsid -w "$AWG_QUICK" "$action" "$target") </dev/null 9>&- >"$quick_log" 2>&1 || rc=$?
@@ -8382,6 +8509,10 @@ cmd_off() {
   fi
 
   if [[ ${#targets[@]} -eq 0 ]]; then
+    if [[ ! -t 0 ]]; then
+      err "No client specified in non-interactive mode. Usage: piawg -off [-y] <client_or_index ...>"
+      exit 1
+    fi
     echo "::: Enabled clients :::"
     local rc=0
     prompt_select_clients targets "enabled" "Please enter the index/name of the client(s) to disable (Enter to cancel): " || rc=$?
@@ -8396,16 +8527,20 @@ cmd_off() {
   fi
 
   # Snapshot target names before mutating $CONF so numeric indices never shift mid-loop
-  acquire_lock
   local -a resolved_devs=()
-  local token dev
+  local token dev st confirm
   for token in "${targets[@]}"; do
     dev=$(resolve_index_or_name "$token" "enabled") || exit 1
     validate_client_name "$dev" || exit 1
     resolved_devs+=("$dev")
   done
 
-  local changed=0 st confirm
+  if (( assume_yes == 0 )) && [[ ! -t 0 ]]; then
+    err "Confirmation required in non-interactive mode. Re-run with -y to proceed."
+    exit 1
+  fi
+
+  local changed=0
   for dev in "${resolved_devs[@]}"; do
     st=$(client_status "$dev")
     if [[ "$st" == "disabled" ]]; then
@@ -8421,10 +8556,22 @@ cmd_off() {
       if ! read -erp "Confirm you want to disable ${dev}? [y/N]: " confirm && [[ -z "$confirm" ]]; then
         [[ -t 0 ]] && echo ""
       fi
-      if [[ ! "$confirm" =~ ^[Yy]$ ]]; then
+      if [[ ! "$confirm" =~ ^[Yy]([Ee][Ss])?$ ]]; then
         echo "::: Skipped ${dev}."
         continue
       fi
+    fi
+
+    acquire_lock
+    st=$(client_status "$dev")
+    if [[ "$st" == "disabled" ]]; then
+      echo "::: Client '${dev}' is already disabled."
+      release_lock
+      continue
+    elif [[ "$st" != "enabled" ]]; then
+      release_lock
+      err "Client '${dev}' not found."
+      exit 1
     fi
 
     if [[ -x "$PIAWG_STAT_BIN" ]] && [[ -f "${DIR}/traffic.db" || -e "${DIR}/traffic.db-wal" ]]; then
@@ -8434,6 +8581,7 @@ cmd_off() {
     echo "::: Updated server config"
     sync_awg
     apply_lan_firewall
+    release_lock
     echo "::: Successfully disabled ${dev}"
     changed=$((changed + 1))
   done
@@ -8472,6 +8620,10 @@ cmd_on() {
   fi
 
   if [[ ${#targets[@]} -eq 0 ]]; then
+    if [[ ! -t 0 ]]; then
+      err "No client specified in non-interactive mode. Usage: piawg -on [-y] <client_or_index ...>"
+      exit 1
+    fi
     echo "::: Disabled clients :::"
     local rc=0
     prompt_select_clients targets "disabled" "Please enter the index/name of the client(s) to enable (Enter to cancel): " || rc=$?
@@ -8486,16 +8638,20 @@ cmd_on() {
   fi
 
   # Snapshot target names before mutating $CONF so numeric indices never shift mid-loop
-  acquire_lock
   local -a resolved_devs=()
-  local token dev
+  local token dev st confirm
   for token in "${targets[@]}"; do
     dev=$(resolve_index_or_name "$token" "disabled") || exit 1
     validate_client_name "$dev" || exit 1
     resolved_devs+=("$dev")
   done
 
-  local changed=0 st confirm
+  if (( assume_yes == 0 )) && [[ ! -t 0 ]]; then
+    err "Confirmation required in non-interactive mode. Re-run with -y to proceed."
+    exit 1
+  fi
+
+  local changed=0
   for dev in "${resolved_devs[@]}"; do
     st=$(client_status "$dev")
     if [[ "$st" == "enabled" ]]; then
@@ -8511,10 +8667,22 @@ cmd_on() {
       if ! read -erp "Confirm you want to enable ${dev}? [y/N]: " confirm && [[ -z "$confirm" ]]; then
         [[ -t 0 ]] && echo ""
       fi
-      if [[ ! "$confirm" =~ ^[Yy]$ ]]; then
+      if [[ ! "$confirm" =~ ^[Yy]([Ee][Ss])?$ ]]; then
         echo "::: Skipped ${dev}."
         continue
       fi
+    fi
+
+    acquire_lock
+    st=$(client_status "$dev")
+    if [[ "$st" == "enabled" ]]; then
+      echo "::: Client '${dev}' is already enabled."
+      release_lock
+      continue
+    elif [[ "$st" != "disabled" ]]; then
+      release_lock
+      err "Client '${dev}' not found."
+      exit 1
     fi
 
     modify_peer_block "enable" "$dev"
@@ -8524,6 +8692,7 @@ cmd_on() {
     fi
     sync_awg
     apply_lan_firewall
+    release_lock
     echo "::: Successfully enabled ${dev}"
     changed=$((changed + 1))
   done
@@ -8572,6 +8741,10 @@ cmd_remove() {
   done
 
   if [[ ${#targets[@]} -eq 0 ]]; then
+    if [[ ! -t 0 ]]; then
+      err "No client specified in non-interactive mode. Usage: piawg -r [-y] <client_or_index ...>"
+      exit 1
+    fi
     echo "::: Available clients :::"
     local rc=0
     prompt_select_clients targets "all" "Please enter the index/name of the client(s) to remove (Enter to cancel): " || rc=$?
@@ -8586,16 +8759,20 @@ cmd_remove() {
   fi
 
   # Snapshot target names before mutating $CONF so numeric indices never shift mid-loop
-  acquire_lock
   local -a resolved_devs=()
-  local token dev
+  local token dev st confirm
   for token in "${targets[@]}"; do
     dev=$(resolve_index_or_name "$token" "all") || exit 1
     validate_client_name "$dev" || exit 1
     resolved_devs+=("$dev")
   done
 
-  local deleted=0 st confirm
+  if (( assume_yes == 0 )) && [[ ! -t 0 ]]; then
+    err "Confirmation required in non-interactive mode. Re-run with -y to proceed."
+    exit 1
+  fi
+
+  local deleted=0
   for dev in "${resolved_devs[@]}"; do
     st=$(client_status "$dev")
     if [[ -z "$st" ]]; then
@@ -8608,10 +8785,18 @@ cmd_remove() {
       if ! read -erp "Do you really want to delete ${dev}? [y/N]: " confirm && [[ -z "$confirm" ]]; then
         [[ -t 0 ]] && echo ""
       fi
-      if [[ ! "$confirm" =~ ^[Yy]$ ]]; then
+      if [[ ! "$confirm" =~ ^[Yy]([Ee][Ss])?$ ]]; then
         echo "::: Skipped ${dev}."
         continue
       fi
+    fi
+
+    acquire_lock
+    st=$(client_status "$dev")
+    if [[ -z "$st" ]]; then
+      release_lock
+      err "Client '${dev}' not found."
+      exit 1
     fi
 
     if [[ -x "$PIAWG_STAT_BIN" ]] && [[ -f "${DIR}/traffic.db" || -e "${DIR}/traffic.db-wal" ]]; then
@@ -8637,6 +8822,7 @@ cmd_remove() {
     fi
     sync_awg
     apply_lan_firewall
+    release_lock
     echo "::: Successfully deleted ${dev}"
     deleted=$((deleted + 1))
   done
@@ -9073,7 +9259,7 @@ _submenu_pause() {
 _run_submenu_output() {
   if (( _ALT_SCREEN_ACTIVE == 1 )) && command -v python3 >/dev/null 2>&1; then
     local tmp_out page_rc=0
-    tmp_out=$(mktemp "${TMPDIR:-/tmp}/piawg-submenu-out.XXXXXX") || tmp_out=""
+    tmp_out=$(mktemp "$(_piawg_scratch_dir)/piawg-submenu-out.XXXXXX") || tmp_out=""
     if [[ -n "$tmp_out" ]]; then
       _register_cleanup "$tmp_out"
       if [[ -z "${NO_COLOR:-}" ]]; then
@@ -9108,7 +9294,7 @@ _run_menu_action() {
 
   if (( pageable == 1 && _ALT_SCREEN_ACTIVE == 1 )) && command -v python3 >/dev/null 2>&1; then
     local tmp_out page_rc=0
-    tmp_out=$(mktemp "${TMPDIR:-/tmp}/piawg-menu-out.XXXXXX") || tmp_out=""
+    tmp_out=$(mktemp "$(_piawg_scratch_dir)/piawg-menu-out.XXXXXX") || tmp_out=""
     if [[ -n "$tmp_out" ]]; then
       _register_cleanup "$tmp_out"
       if [[ -z "${NO_COLOR:-}" ]]; then
@@ -9143,7 +9329,7 @@ cmd_menu() {
   trap 'exit 143' TERM
   _enter_alt_screen
 
-  cancel_file=$(mktemp /tmp/piawg-menu-cancel.XXXXXX) || cancel_file=""
+  cancel_file=$(mktemp "$(_piawg_scratch_dir)/piawg-menu-cancel.XXXXXX") || cancel_file=""
   if [[ -n "$cancel_file" ]]; then
     : > "$cancel_file" 2>/dev/null || true
     _register_cleanup "$cancel_file"
