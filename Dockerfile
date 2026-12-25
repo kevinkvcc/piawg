@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
 # Stage 1: Native cross-compile amneziawg-go (userspace daemon) without QEMU overhead
-FROM --platform=$BUILDPLATFORM golang:1.25-bookworm AS go-builder
+FROM --platform=$BUILDPLATFORM golang:1.27-bookworm AS go-builder
 ARG TARGETOS
 ARG TARGETARCH
 ARG AWG_GO_REPO=https://github.com/amnezia-vpn/amneziawg-go.git
