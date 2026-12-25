@@ -628,14 +628,19 @@ sync_ipvlan_lan_bypass_peers() {
 
   local egress_dev="" detail="" l2_drv="" srv_addr="" tok="" srv_ip="" srv_prefix="" srv_cidr="" egress_ip="" _i
   egress_dev=$(awk '
-    /^\[Interface\][ \t]*(#.*)?$/ { in_i=1; next }
-    /^\[/ { in_i=0; next }
-    in_i && /^PostUp[ \t]*=.*MASQUERADE/ {
+    /^[ \t]*\[Interface\][ \t]*(#.*)?$/ { in_i=1; next }
+    /^[ \t]*\[/ { in_i=0; next }
+    in_i && /^[ \t]*PostUp[ \t]*=.*MASQUERADE/ {
       n = split($0, cmds, ";")
       for (c = 1; c <= n; c++) {
         if (cmds[c] ~ /MASQUERADE/) {
           m = split(cmds[c], t, /[ \t]+/)
-          for (j = 1; j < m; j++) if (t[j] == "-o") { print t[j+1]; exit }
+          for (j = 1; j < m; j++) {
+            if (t[j] == "-o" && (j == 1 || t[j-1] != "!") && t[j+1] != "%i") {
+              print t[j+1]
+              exit
+            }
+          }
         }
       }
     }
@@ -936,6 +941,7 @@ fb_dns2 = os.environ.get("PIAWG_FALLBACK_DNS2", "")
 fb_subnet = os.environ.get("PIAWG_FALLBACK_SUBNET", "10.8.1")
 
 CHAIN_NAME = f"PIAWG_LAN_{iface}"
+IN_CHAIN_NAME = f"PIAWG_LAN_IN_{iface}"
 GLOBAL_KEY = "@all"
 VALID_CLIENT_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 BASE_PRIV_V4 = [
@@ -944,10 +950,13 @@ BASE_PRIV_V4 = [
     ipaddress.IPv4Network("172.16.0.0/12"),
     ipaddress.IPv4Network("169.254.0.0/16"),
     ipaddress.IPv4Network("100.64.0.0/10"),
+    ipaddress.IPv4Network("224.0.0.0/4"),
+    ipaddress.IPv4Network("240.0.0.0/4"),
 ]
 BASE_PRIV_V6 = [
     ipaddress.IPv6Network("fc00::/7"),
     ipaddress.IPv6Network("fe80::/10"),
+    ipaddress.IPv6Network("ff00::/8"),
 ]
 
 
@@ -1611,13 +1620,71 @@ def save_lan_conf(default_pol: str, global_targets, client_order, rules_map):
 
 
 def build_v4_rules(default_pol: str, global_targets, rules_map, sorted_peers, priv_nets):
-    """Return list of canonical iptables rule suffix strings (after '-A <CHAIN> ')."""
+    """Return list of canonical iptables FORWARD/DOCKER-USER rule suffix strings (after '-A <CHAIN> ')."""
     if default_pol == "allow":
         return []
 
     rules = ["-m conntrack --ctstate RELATED,ESTABLISHED -j RETURN"]
 
-    # Rule 2: Internal DNS Auto-Allow (enabled peers only)
+    # Rule 2: Internal DNS Auto-Allow (enabled peers only, plus companion DNAT match for co-hosted Docker DNS)
+    for p in sorted_peers:
+        if p["status"] != "enabled" or not p["ipv4"]:
+            continue
+        dns_v4, _ = get_client_internal_dns(p["name"], priv_nets)
+        for dip in dns_v4:
+            rules.append(f"-s {p['ipv4']}/32 -d {dip}/32 -p udp -m udp --dport 53 -j RETURN")
+            rules.append(f"-s {p['ipv4']}/32 -p udp -m conntrack --ctstate DNAT --ctorigdst {dip}/32 --ctorigdstport 53 -j RETURN")
+            rules.append(f"-s {p['ipv4']}/32 -d {dip}/32 -p tcp -m tcp --dport 53 -j RETURN")
+            rules.append(f"-s {p['ipv4']}/32 -p tcp -m conntrack --ctstate DNAT --ctorigdst {dip}/32 --ctorigdstport 53 -j RETURN")
+
+    # Rule 3a: Global Whitelist (source-less, inherited by all current and future clients + PREROUTING DNAT companion)
+    for t in global_targets:
+        _, net_cidr, port, protos = parse_target(t, require_private=False, priv_nets=priv_nets)
+        if port is None:
+            rules.append(f"-d {net_cidr} -j RETURN")
+            rules.append(f"-m conntrack --ctstate DNAT --ctorigdst {net_cidr} -j RETURN")
+        else:
+            for pr in protos:
+                rules.append(f"-d {net_cidr} -p {pr} -m {pr} --dport {port} -j RETURN")
+                rules.append(f"-p {pr} -m conntrack --ctstate DNAT --ctorigdst {net_cidr} --ctorigdstport {port} -j RETURN")
+
+    # Rule 3b: Client Whitelist (enabled peers only + PREROUTING DNAT companion)
+    for p in sorted_peers:
+        if p["status"] != "enabled" or not p["ipv4"]:
+            continue
+        entry = rules_map.get(p["name"])
+        if not entry:
+            continue
+        src = f"{p['ipv4']}/32"
+        if entry["mode"] == "full":
+            rules.append(f"-s {src} -j RETURN")
+        else:
+            for t in entry["targets"]:
+                _, net_cidr, port, protos = parse_target(t, require_private=False, priv_nets=priv_nets)
+                if port is None:
+                    rules.append(f"-s {src} -d {net_cidr} -j RETURN")
+                    rules.append(f"-s {src} -m conntrack --ctstate DNAT --ctorigdst {net_cidr} -j RETURN")
+                else:
+                    for pr in protos:
+                        rules.append(f"-s {src} -d {net_cidr} -p {pr} -m {pr} --dport {port} -j RETURN")
+                        rules.append(f"-s {src} -p {pr} -m conntrack --ctstate DNAT --ctorigdst {net_cidr} --ctorigdstport {port} -j RETURN")
+
+    # Rule 4: Deny All Private & Multicast/Reserved Ranges (TCP RST first for fast fail per RFC 5927, then ICMP reject)
+    for pnet in priv_nets:
+        rules.append(f"-p tcp -d {pnet.with_prefixlen} -j REJECT --reject-with tcp-reset")
+        rules.append(f"-d {pnet.with_prefixlen} -j REJECT --reject-with icmp-admin-prohibited")
+
+    return rules
+
+
+def build_v4_in_rules(default_pol: str, global_targets, rules_map, sorted_peers, priv_nets):
+    """Return list of canonical iptables INPUT rule suffix strings (for PIAWG_LAN_IN_<iface>)."""
+    if default_pol == "allow":
+        return []
+
+    rules = ["-m conntrack --ctstate RELATED,ESTABLISHED -j RETURN"]
+
+    # Internal DNS Auto-Allow (enabled peers only)
     for p in sorted_peers:
         if p["status"] != "enabled" or not p["ipv4"]:
             continue
@@ -1626,7 +1693,7 @@ def build_v4_rules(default_pol: str, global_targets, rules_map, sorted_peers, pr
             rules.append(f"-s {p['ipv4']}/32 -d {dip}/32 -p udp -m udp --dport 53 -j RETURN")
             rules.append(f"-s {p['ipv4']}/32 -d {dip}/32 -p tcp -m tcp --dport 53 -j RETURN")
 
-    # Rule 3a: Global Whitelist (source-less, inherited by all current and future clients)
+    # Global Whitelist (@all)
     for t in global_targets:
         _, net_cidr, port, protos = parse_target(t, require_private=False, priv_nets=priv_nets)
         if port is None:
@@ -1635,7 +1702,7 @@ def build_v4_rules(default_pol: str, global_targets, rules_map, sorted_peers, pr
             for pr in protos:
                 rules.append(f"-d {net_cidr} -p {pr} -m {pr} --dport {port} -j RETURN")
 
-    # Rule 3b: Client Whitelist (enabled peers only)
+    # Client Whitelist (-full / -allow, enabled peers only)
     for p in sorted_peers:
         if p["status"] != "enabled" or not p["ipv4"]:
             continue
@@ -1654,16 +1721,14 @@ def build_v4_rules(default_pol: str, global_targets, rules_map, sorted_peers, pr
                     for pr in protos:
                         rules.append(f"-s {src} -d {net_cidr} -p {pr} -m {pr} --dport {port} -j RETURN")
 
-    # Rule 4: Deny All Private Ranges (TCP RST first for fast fail per RFC 5927, then ICMP reject)
-    for pnet in priv_nets:
-        rules.append(f"-p tcp -d {pnet.with_prefixlen} -j REJECT --reject-with tcp-reset")
-        rules.append(f"-d {pnet.with_prefixlen} -j REJECT --reject-with icmp-admin-prohibited")
-
+    # Unconditional catch-all reject on INPUT (blocks public IPv4, multicast/broadcast & host services for WAN-only clients)
+    rules.append("-p tcp -j REJECT --reject-with tcp-reset")
+    rules.append("-j REJECT")
     return rules
 
 
 def build_v6_rules(default_pol: str, rules_map, sorted_peers, priv_nets):
-    """Return list of canonical ip6tables rule suffix strings (after '-A <CHAIN> ')."""
+    """Return list of canonical ip6tables FORWARD/DOCKER-USER rule suffix strings (after '-A <CHAIN> ')."""
     if default_pol == "allow":
         return []
 
@@ -1681,7 +1746,7 @@ def build_v6_rules(default_pol: str, rules_map, sorted_peers, priv_nets):
                 rules.append(f"-s {src6} -d {dip6}/128 -p udp -m udp --dport 53 -j RETURN")
                 rules.append(f"-s {src6} -d {dip6}/128 -p tcp -m tcp --dport 53 -j RETURN")
 
-    # Full-access client IPv6 allow (allows host-local ULA INPUT; FORWARD still hits IPv6 leak-block REJECT when PIAWG_IPV6_BLOCK=1)
+    # Full-access client IPv6 allow (FORWARD still hits IPv6 leak-block REJECT when PIAWG_IPV6_BLOCK=1)
     for p in sorted_peers:
         if p["status"] != "enabled" or not p["ipv6_list"]:
             continue
@@ -1697,6 +1762,40 @@ def build_v6_rules(default_pol: str, rules_map, sorted_peers, priv_nets):
     return rules
 
 
+def build_v6_in_rules(default_pol: str, rules_map, sorted_peers, priv_nets):
+    """Return list of canonical ip6tables INPUT rule suffix strings (for PIAWG_LAN_IN_<iface>)."""
+    if default_pol == "allow":
+        return []
+
+    rules = ["-m conntrack --ctstate RELATED,ESTABLISHED -j RETURN"]
+
+    # Internal IPv6 DNS Auto-Allow (if peer has ULA & private IPv6 DNS)
+    for p in sorted_peers:
+        if p["status"] != "enabled" or not p["ipv6_list"]:
+            continue
+        _, dns_v6 = get_client_internal_dns(p["name"], priv_nets)
+        if not dns_v6:
+            continue
+        for src6 in p["ipv6_list"]:
+            for dip6 in dns_v6:
+                rules.append(f"-s {src6} -d {dip6}/128 -p udp -m udp --dport 53 -j RETURN")
+                rules.append(f"-s {src6} -d {dip6}/128 -p tcp -m tcp --dport 53 -j RETURN")
+
+    # Full-access client IPv6 allow (allows host-local INPUT for -full clients)
+    for p in sorted_peers:
+        if p["status"] != "enabled" or not p["ipv6_list"]:
+            continue
+        entry = rules_map.get(p["name"])
+        if entry and entry["mode"] == "full":
+            for src6 in p["ipv6_list"]:
+                rules.append(f"-s {src6} -j RETURN")
+
+    # Unconditional catch-all reject on INPUT (blocks GUA IPv6, ULA, link-local & multicast host services for WAN-only clients)
+    rules.append("-p tcp -j REJECT --reject-with tcp-reset")
+    rules.append("-j REJECT")
+    return rules
+
+
 def parse_iptables_rule_tuple(rule_body: str, is_v6: bool = False):
     """Normalize an iptables -S rule body (after '-A CHAIN ') into a hashable semantic tuple."""
     toks = rule_body.strip().split()
@@ -1707,6 +1806,8 @@ def parse_iptables_rule_tuple(rule_body: str, is_v6: bool = False):
     proto = ""
     dport = ""
     ctstate = frozenset()
+    ctorigdst = ""
+    ctorigdstport = ""
     target = ""
     reject_with = ""
 
@@ -1738,6 +1839,13 @@ def parse_iptables_rule_tuple(rule_body: str, is_v6: bool = False):
         elif t in ("--ctstate", "--state") and i + 1 < len(toks):
             ctstate = frozenset(x.strip().upper() for x in toks[i + 1].split(",") if x.strip())
             i += 2
+        elif t == "--ctorigdst" and i + 1 < len(toks):
+            net_cls = ipaddress.IPv6Network if is_v6 else ipaddress.IPv4Network
+            ctorigdst = net_cls(toks[i + 1], strict=False).with_prefixlen
+            i += 2
+        elif t == "--ctorigdstport" and i + 1 < len(toks):
+            ctorigdstport = str(int(toks[i + 1]))
+            i += 2
         elif t == "-j" and i + 1 < len(toks):
             target = toks[i + 1]
             i += 2
@@ -1749,7 +1857,10 @@ def parse_iptables_rule_tuple(rule_body: str, is_v6: bool = False):
             target = f"{target}|RAW:{t}"
             i += 1
 
-    return (src, dst, in_if, out_if, proto, dport, ctstate, target, reject_with)
+    if target == "REJECT" and not reject_with:
+        reject_with = "icmp6-port-unreachable" if is_v6 else "icmp-port-unreachable"
+
+    return (src, dst, in_if, out_if, proto, dport, ctstate, ctorigdst, ctorigdstport, target, reject_with)
 
 
 cmd = sys.argv[1] if len(sys.argv) > 1 else ""
@@ -2193,15 +2304,20 @@ if cmd == "emit-restore":
     sorted_peers = sort_peers(parse_server_peers())
     if fam == "v4":
         body_rules = build_v4_rules(default_pol, global_targets, rules_map, sorted_peers, priv_nets)
+        in_body_rules = build_v4_in_rules(default_pol, global_targets, rules_map, sorted_peers, priv_nets)
     elif fam == "v6":
         body_rules = build_v6_rules(default_pol, rules_map, sorted_peers, priv_nets)
+        in_body_rules = build_v6_in_rules(default_pol, rules_map, sorted_peers, priv_nets)
     else:
         die(f"Unknown address family '{fam}'.")
 
     print("*filter")
     print(f":{CHAIN_NAME} - [0:0]")
+    print(f":{IN_CHAIN_NAME} - [0:0]")
     for r in body_rules:
         print(f"-A {CHAIN_NAME} {r}")
+    for r in in_body_rules:
+        print(f"-A {IN_CHAIN_NAME} {r}")
     print("COMMIT")
     sys.exit(0)
 
@@ -2221,10 +2337,10 @@ if cmd == "verify-live":
         if default_pol == "allow":
             print("ALLOW_UNHOOKED")
         else:
-            print(f"FAIL:Cannot read live iptables filter rules for {CHAIN_NAME}")
+            print(f"FAIL:Cannot read live iptables filter rules for {CHAIN_NAME} / {IN_CHAIN_NAME}")
         sys.exit(0)
 
-    def check_dump(dump_txt: str, expected_rules, is_v6: bool):
+    def check_dump(dump_txt: str, expected_fwd_rules, expected_in_rules, is_v6: bool):
         fam_label = "ip6tables" if is_v6 else "iptables"
         chains_defined = set()
         chain_rules = {}
@@ -2242,60 +2358,64 @@ if cmd == "verify-live":
                     body = parts[2] if len(parts) == 3 else ""
                     chain_rules.setdefault(ch, []).append(body)
 
-        if default_pol == "allow" and CHAIN_NAME not in chains_defined:
-            # Acceptable if isolation is paused and chain hasn't been instantiated yet
+        if default_pol == "allow" and CHAIN_NAME not in chains_defined and IN_CHAIN_NAME not in chains_defined:
+            # Acceptable if isolation is paused and chains haven't been instantiated yet
             return None
 
-        if CHAIN_NAME not in chains_defined:
-            return f"{fam_label} chain {CHAIN_NAME} is missing"
-
-        req_hooks = ["FORWARD", "INPUT"]
-        if "DOCKER-USER" in chains_defined:
-            req_hooks.append("DOCKER-USER")
-
         if default_pol == "deny":
-            for hch in req_hooks:
+            for req_ch in (CHAIN_NAME, IN_CHAIN_NAME):
+                if req_ch not in chains_defined:
+                    return f"{fam_label} chain {req_ch} is missing"
+
+            req_hooks = [("FORWARD", CHAIN_NAME), ("INPUT", IN_CHAIN_NAME)]
+            if "DOCKER-USER" in chains_defined:
+                req_hooks.append(("DOCKER-USER", CHAIN_NAME))
+
+            for hch, targ_ch in req_hooks:
                 hrules = chain_rules.get(hch, [])
                 hook_idx = None
                 first_iface_other_idx = None
-                hook_count = 0
                 for idx, rb in enumerate(hrules):
                     tup = parse_iptables_rule_tuple(rb, is_v6=is_v6)
-                    # tup = (src, dst, in_if, out_if, proto, dport, ctstate, target, reject_with)
-                    if tup == ("", "", iface, "", "", "", frozenset(), CHAIN_NAME, ""):
-                        hook_count += 1
+                    # tup = (src, dst, in_if, out_if, proto, dport, ctstate, ctorigdst, ctorigdstport, target, reject_with)
+                    if tup == ("", "", iface, "", "", "", frozenset(), "", "", targ_ch, ""):
                         if hook_idx is None:
                             hook_idx = idx
                     elif tup[2] == iface:
                         if first_iface_other_idx is None:
                             first_iface_other_idx = idx
                 if hook_idx is None:
-                    return f"{fam_label} {hch} hook '-i {iface} -j {CHAIN_NAME}' is missing"
+                    return f"{fam_label} {hch} hook '-i {iface} -j {targ_ch}' is missing"
                 if first_iface_other_idx is not None and hook_idx > first_iface_other_idx:
-                    return f"{fam_label} {hch} hook '-i {iface} -j {CHAIN_NAME}' is positioned after another '-i {iface}' rule"
+                    return f"{fam_label} {hch} hook '-i {iface} -j {targ_ch}' is positioned after another '-i {iface}' rule"
 
-        live_bodies = chain_rules.get(CHAIN_NAME, [])
-        try:
-            live_tuples = [parse_iptables_rule_tuple(b, is_v6=is_v6) for b in live_bodies]
-            exp_tuples = [parse_iptables_rule_tuple(b, is_v6=is_v6) for b in expected_rules]
-        except Exception as e:
-            return f"{fam_label} {CHAIN_NAME} rule parse mismatch ({e})"
+        for ch_name, exp_rules in ((CHAIN_NAME, expected_fwd_rules), (IN_CHAIN_NAME, expected_in_rules)):
+            if default_pol == "allow" and ch_name not in chains_defined:
+                continue
+            live_bodies = chain_rules.get(ch_name, [])
+            try:
+                live_tuples = [parse_iptables_rule_tuple(b, is_v6=is_v6) for b in live_bodies]
+                exp_tuples = [parse_iptables_rule_tuple(b, is_v6=is_v6) for b in exp_rules]
+            except Exception as e:
+                return f"{fam_label} {ch_name} rule parse mismatch ({e})"
 
-        if live_tuples != exp_tuples:
-            return f"{fam_label} {CHAIN_NAME} rules out of sync with lan-access.conf (live={len(live_tuples)}, expected={len(exp_tuples)})"
+            if live_tuples != exp_tuples:
+                return f"{fam_label} {ch_name} rules out of sync with lan-access.conf (live={len(live_tuples)}, expected={len(exp_tuples)})"
         return None
 
     priv_nets = get_private_v4_nets()
     sorted_peers = sort_peers(parse_server_peers())
     exp_v4 = build_v4_rules(default_pol, global_targets, rules_map, sorted_peers, priv_nets)
-    err_v4 = check_dump(v4_dump, exp_v4, is_v6=False)
+    exp_v4_in = build_v4_in_rules(default_pol, global_targets, rules_map, sorted_peers, priv_nets)
+    err_v4 = check_dump(v4_dump, exp_v4, exp_v4_in, is_v6=False)
     if err_v4:
         print(f"FAIL:{err_v4}")
         sys.exit(0)
 
     if v6_checked and v6_dump.strip():
         exp_v6 = build_v6_rules(default_pol, rules_map, sorted_peers, priv_nets)
-        err_v6 = check_dump(v6_dump, exp_v6, is_v6=True)
+        exp_v6_in = build_v6_in_rules(default_pol, rules_map, sorted_peers, priv_nets)
+        err_v6 = check_dump(v6_dump, exp_v6, exp_v6_in, is_v6=True)
         if err_v6:
             print(f"FAIL:{err_v6}")
             sys.exit(0)
@@ -2395,7 +2515,7 @@ _ensure_lan_jump_hook() {
   fi
 
   # Insert at position 1 FIRST (zero fail-open window), then prune any lower duplicate hooks in reverse index order
-  "$ipt_bin" -t filter -I "$hook_chain" 1 -i "$IFACE" -j "$target_chain"
+  "$ipt_bin" -t filter -I "$hook_chain" 1 -i "$IFACE" -j "$target_chain" || return 1
   dump=$("$ipt_bin" -t filter -S "$hook_chain" 2>/dev/null) || return 0
   local lower_dups dnum
   lower_dups=$(IFACE_ENV="$IFACE" TARG_ENV="$target_chain" HOOK_ENV="$hook_chain" awk '
@@ -2422,7 +2542,7 @@ _ensure_lan_jump_hook() {
 }
 
 apply_lan_firewall() {
-  ensure_lan_conf
+  ensure_lan_conf || return 1
   if [[ "${PIAWG_SKIP_SYNC:-0}" == "1" && "${PIAWG_TEST_LAN_FIREWALL:-0}" != "1" ]]; then
     return 0
   fi
@@ -2431,7 +2551,8 @@ apply_lan_firewall() {
   fi
 
   local chain_name="PIAWG_LAN_${IFACE}"
-  local payload_v4
+  local in_chain_name="PIAWG_LAN_IN_${IFACE}"
+  local payload_v4 _i
   payload_v4="$(run_lan_engine emit-restore v4)" || return 1
 
   _resolve_ipt_pair 4
@@ -2440,23 +2561,55 @@ apply_lan_firewall() {
     return 1
   fi
 
-  printf '%s\n' "$payload_v4" | "$_IPT_RESTORE_CMD" --noflush
-  _ensure_lan_jump_hook "$_IPT_CMD" "INPUT" "$chain_name"
-  _ensure_lan_jump_hook "$_IPT_CMD" "FORWARD" "$chain_name"
+  if ! printf '%s\n' "$payload_v4" | "$_IPT_RESTORE_CMD" --noflush; then
+    err "iptables-restore failed; cannot enforce IPv4 LAN isolation."
+    return 1
+  fi
+  _ensure_lan_jump_hook "$_IPT_CMD" "INPUT" "$in_chain_name" || return 1
+  for (( _i=0; _i<10; _i++ )); do
+    "$_IPT_CMD" -t filter -D INPUT -i "$IFACE" -j "$chain_name" 2>/dev/null || break
+  done
+  _ensure_lan_jump_hook "$_IPT_CMD" "FORWARD" "$chain_name" || return 1
   if "$_IPT_CMD" -t filter -L DOCKER-USER >/dev/null 2>&1; then
-    _ensure_lan_jump_hook "$_IPT_CMD" "DOCKER-USER" "$chain_name"
+    _ensure_lan_jump_hook "$_IPT_CMD" "DOCKER-USER" "$chain_name" || return 1
   fi
 
-  # IPv6 enforcement (both PIAWG_IPV6_BLOCK=1 and PIAWG_IPV6_BLOCK=0 whenever ip6tables-restore is supported)
+  # IPv6 enforcement: strict error propagation when IPv6 ULA is active on $CONF; opportunistic otherwise
+  local ula_active=0
+  if [[ -f "$CONF" && -n "$(get_server_ula_prefix)" ]]; then
+    ula_active=1
+  fi
   _resolve_ipt_pair 6
-  if [[ -n "$_IP6T_CMD" && -n "$_IP6T_RESTORE_CMD" ]] && "$_IP6T_CMD" -t filter -S FORWARD >/dev/null 2>&1; then
+  if (( ula_active == 1 )); then
+    if [[ -z "$_IP6T_CMD" || -z "$_IP6T_RESTORE_CMD" ]]; then
+      err "ip6tables / ip6tables-restore not found while IPv6 ULA is active on ${CONF}."
+      return 1
+    fi
+    local payload_v6
+    payload_v6="$(run_lan_engine emit-restore v6)" || return 1
+    if ! printf '%s\n' "$payload_v6" | "$_IP6T_RESTORE_CMD" --noflush; then
+      err "ip6tables-restore failed while IPv6 ULA is active on ${CONF}."
+      return 1
+    fi
+    _ensure_lan_jump_hook "$_IP6T_CMD" "INPUT" "$in_chain_name" || return 1
+    for (( _i=0; _i<10; _i++ )); do
+      "$_IP6T_CMD" -t filter -D INPUT -i "$IFACE" -j "$chain_name" 2>/dev/null || break
+    done
+    _ensure_lan_jump_hook "$_IP6T_CMD" "FORWARD" "$chain_name" || return 1
+    if "$_IP6T_CMD" -t filter -L DOCKER-USER >/dev/null 2>&1; then
+      _ensure_lan_jump_hook "$_IP6T_CMD" "DOCKER-USER" "$chain_name" || return 1
+    fi
+  elif [[ -n "$_IP6T_CMD" && -n "$_IP6T_RESTORE_CMD" ]] && "$_IP6T_CMD" -t filter -S FORWARD >/dev/null 2>&1; then
     local payload_v6
     if payload_v6="$(run_lan_engine emit-restore v6 2>/dev/null)"; then
       if printf '%s\n' "$payload_v6" | "$_IP6T_RESTORE_CMD" --noflush >/dev/null 2>&1; then
-        _ensure_lan_jump_hook "$_IP6T_CMD" "INPUT" "$chain_name"
-        _ensure_lan_jump_hook "$_IP6T_CMD" "FORWARD" "$chain_name"
+        _ensure_lan_jump_hook "$_IP6T_CMD" "INPUT" "$in_chain_name" || true
+        for (( _i=0; _i<10; _i++ )); do
+          "$_IP6T_CMD" -t filter -D INPUT -i "$IFACE" -j "$chain_name" 2>/dev/null || break
+        done
+        _ensure_lan_jump_hook "$_IP6T_CMD" "FORWARD" "$chain_name" || true
         if "$_IP6T_CMD" -t filter -L DOCKER-USER >/dev/null 2>&1; then
-          _ensure_lan_jump_hook "$_IP6T_CMD" "DOCKER-USER" "$chain_name"
+          _ensure_lan_jump_hook "$_IP6T_CMD" "DOCKER-USER" "$chain_name" || true
         fi
       fi
     fi
@@ -2470,26 +2623,30 @@ teardown_lan_firewall() {
   if [[ $EUID -ne 0 && "${PIAWG_TEST_LAN_FIREWALL:-0}" != "1" ]]; then
     return 0
   fi
-  local chain_name="PIAWG_LAN_${IFACE}" _i hch
+  local chain_name="PIAWG_LAN_${IFACE}" in_chain_name="PIAWG_LAN_IN_${IFACE}" _i hch ch
   _resolve_ipt_pair 4
   if [[ -n "$_IPT_CMD" ]]; then
-    for hch in INPUT FORWARD DOCKER-USER; do
-      for (( _i=0; _i<10; _i++ )); do
-        "$_IPT_CMD" -t filter -D "$hch" -i "$IFACE" -j "$chain_name" 2>/dev/null || break
+    for ch in "$chain_name" "$in_chain_name"; do
+      for hch in INPUT FORWARD DOCKER-USER; do
+        for (( _i=0; _i<10; _i++ )); do
+          "$_IPT_CMD" -t filter -D "$hch" -i "$IFACE" -j "$ch" 2>/dev/null || break
+        done
       done
+      "$_IPT_CMD" -t filter -F "$ch" 2>/dev/null || true
+      "$_IPT_CMD" -t filter -X "$ch" 2>/dev/null || true
     done
-    "$_IPT_CMD" -t filter -F "$chain_name" 2>/dev/null || true
-    "$_IPT_CMD" -t filter -X "$chain_name" 2>/dev/null || true
   fi
   _resolve_ipt_pair 6
   if [[ -n "$_IP6T_CMD" ]]; then
-    for hch in INPUT FORWARD DOCKER-USER; do
-      for (( _i=0; _i<10; _i++ )); do
-        "$_IP6T_CMD" -t filter -D "$hch" -i "$IFACE" -j "$chain_name" 2>/dev/null || break
+    for ch in "$chain_name" "$in_chain_name"; do
+      for hch in INPUT FORWARD DOCKER-USER; do
+        for (( _i=0; _i<10; _i++ )); do
+          "$_IP6T_CMD" -t filter -D "$hch" -i "$IFACE" -j "$ch" 2>/dev/null || break
+        done
       done
+      "$_IP6T_CMD" -t filter -F "$ch" 2>/dev/null || true
+      "$_IP6T_CMD" -t filter -X "$ch" 2>/dev/null || true
     done
-    "$_IP6T_CMD" -t filter -F "$chain_name" 2>/dev/null || true
-    "$_IP6T_CMD" -t filter -X "$chain_name" 2>/dev/null || true
   fi
 }
 
@@ -3091,6 +3248,51 @@ LAN_MENU
   done
 }
 
+_apply_lan_mutation() {
+  ensure_lan_conf || return 1
+  local had_lan_conf=0 lan_bak="" engine_out="" rc=0
+  if [[ -f "$LAN_CONF" && ! -L "$LAN_CONF" ]]; then
+    had_lan_conf=1
+    lan_bak=$(mktemp "${DIR}/.lan-access.bak.XXXXXX") || return 1
+    _register_cleanup "$lan_bak"
+    cp -p "$LAN_CONF" "$lan_bak"
+  fi
+
+  if ! engine_out="$(run_lan_engine "$@")"; then
+    if [[ -n "$lan_bak" ]]; then
+      rm -f "$lan_bak"
+      _unregister_cleanup "$lan_bak"
+    fi
+    return 1
+  fi
+
+  apply_lan_firewall || rc=$?
+  if (( rc != 0 )); then
+    if (( had_lan_conf == 1 )) && [[ -n "$lan_bak" && -f "$lan_bak" ]]; then
+      chmod 600 "$lan_bak" 2>/dev/null || true
+      [[ $EUID -eq 0 ]] && chown 0:0 "$lan_bak" 2>/dev/null || true
+      mv -f "$lan_bak" "$LAN_CONF"
+      _unregister_cleanup "$lan_bak"
+    else
+      rm -f "$LAN_CONF" 2>/dev/null || true
+      if [[ -n "$lan_bak" ]]; then
+        rm -f "$lan_bak" 2>/dev/null || true
+        _unregister_cleanup "$lan_bak"
+      fi
+    fi
+    apply_lan_firewall >/dev/null 2>&1 || true
+    err "Failed to apply live LAN firewall rules; rolled back ${LAN_CONF}."
+    return "$rc"
+  fi
+
+  if [[ -n "$lan_bak" ]]; then
+    rm -f "$lan_bak"
+    _unregister_cleanup "$lan_bak"
+  fi
+  [[ -n "$engine_out" ]] && printf '%s\n' "$engine_out"
+  return 0
+}
+
 cmd_lan() {
   local action="" default_arg="" assume_yes=0 target_all=0
   local -a pos_args=()
@@ -3213,9 +3415,7 @@ LAN_HELP
       fi
       validate_client_name "${pos_args[0]}" || exit 1
       acquire_lock
-      ensure_lan_conf
-      run_lan_engine set-full "${pos_args[0]}"
-      apply_lan_firewall
+      _apply_lan_mutation set-full "${pos_args[0]}"
       ;;
     reset)
       if (( ${#pos_args[@]} != 1 )); then
@@ -3224,9 +3424,7 @@ LAN_HELP
       fi
       validate_client_name "${pos_args[0]}" || exit 1
       acquire_lock
-      ensure_lan_conf
-      run_lan_engine reset-client "${pos_args[0]}"
-      apply_lan_firewall
+      _apply_lan_mutation reset-client "${pos_args[0]}"
       ;;
     allow)
       if (( target_all == 1 )); then
@@ -3235,9 +3433,7 @@ LAN_HELP
           exit 1
         fi
         acquire_lock
-        ensure_lan_conf
-        run_lan_engine allow-global "${pos_args[@]}"
-        apply_lan_firewall
+        _apply_lan_mutation allow-global "${pos_args[@]}"
       else
         if (( ${#pos_args[@]} < 2 )); then
           err "Usage: piawg -lan -allow <client> <target...>"
@@ -3245,9 +3441,7 @@ LAN_HELP
         fi
         validate_client_name "${pos_args[0]}" || exit 1
         acquire_lock
-        ensure_lan_conf
-        run_lan_engine allow-targets "${pos_args[@]}"
-        apply_lan_firewall
+        _apply_lan_mutation allow-targets "${pos_args[@]}"
       fi
       ;;
     deny)
@@ -3257,9 +3451,7 @@ LAN_HELP
           exit 1
         fi
         acquire_lock
-        ensure_lan_conf
-        run_lan_engine deny-global "${pos_args[@]}"
-        apply_lan_firewall
+        _apply_lan_mutation deny-global "${pos_args[@]}"
       else
         if (( ${#pos_args[@]} < 2 )); then
           err "Usage: piawg -lan -deny <client> <target...>"
@@ -3267,9 +3459,7 @@ LAN_HELP
         fi
         validate_client_name "${pos_args[0]}" || exit 1
         acquire_lock
-        ensure_lan_conf
-        run_lan_engine deny-targets "${pos_args[@]}"
-        apply_lan_firewall
+        _apply_lan_mutation deny-targets "${pos_args[@]}"
       fi
       ;;
     default)
@@ -3302,9 +3492,7 @@ LAN_HELP
         fi
       fi
       acquire_lock
-      ensure_lan_conf
-      run_lan_engine set-default "$default_arg"
-      apply_lan_firewall
+      _apply_lan_mutation set-default "$default_arg"
       ;;
   esac
 }
@@ -3556,37 +3744,41 @@ cmd_debug() {
   fi
   echo "  [INFO] Firewall backend: ${ipt_ver}; ${ip6t_ver}"
 
-  local dbg_vpn_cidr nat_ok=0 nat_scoped=0 nat_rules="" fwd_rules=""
+  local dbg_vpn_cidr nat_status="" nat_rules="" fwd_rules=""
   dbg_vpn_cidr="$(get_server_ipv4_cidr)"
   if command -v iptables &>/dev/null; then
     nat_rules=$(iptables -t nat -S 2>/dev/null || true)
     fwd_rules=$(iptables -t filter -S FORWARD 2>/dev/null || iptables -S FORWARD 2>/dev/null || true)
   fi
 
-  if [[ -n "$nat_rules" ]]; then
-    if grep -qE -- "-A POSTROUTING .*-s ${dbg_vpn_cidr//./\\.}[[:space:]].*-j (MASQUERADE|SNAT)" <<< "$nat_rules"; then
-      nat_ok=1
-      nat_scoped=1
-    elif grep -qE "MASQUERADE|SNAT" <<< "$nat_rules"; then
-      nat_ok=1
-    fi
-  fi
-
-  if (( nat_ok == 1 && nat_scoped == 1 )); then
-    echo -e "  [\e[1;32mOK\e[0m]   NAT Masquerade/SNAT rule detected (scoped: ${dbg_vpn_cidr})"
-  elif (( nat_ok == 1 )); then
-    echo -e "  [\e[1;33mWARN\e[0m] NAT Masquerade/SNAT rule detected, but not scoped to ${dbg_vpn_cidr}"
-  else
-    echo -e "  [\e[1;31mFAIL\e[0m] No NAT Masquerade rule found (clients cannot reach internet)"
-    has_error=1
-  fi
+  nat_status="$(_evaluate_live_nat_rules "$CONF" "$dbg_vpn_cidr" "$IFACE" "$nat_rules")"
+  case "$nat_status" in
+    OK:*)
+      echo -e "  [\e[1;32mOK\e[0m]   NAT Masquerade/SNAT rule detected (scoped: ${dbg_vpn_cidr}) [${nat_status#OK:}]"
+      ;;
+    OK_SCOPED)
+      echo -e "  [\e[1;32mOK\e[0m]   NAT Masquerade/SNAT rule detected (scoped: ${dbg_vpn_cidr})"
+      ;;
+    PARTIAL:*)
+      echo -e "  [\e[1;31mFAIL\e[0m] NAT Masquerade rule(s) incomplete for ${dbg_vpn_cidr} (${nat_status#PARTIAL:})"
+      has_error=1
+      ;;
+    UNSCOPED)
+      echo -e "  [\e[1;33mWARN\e[0m] NAT Masquerade/SNAT rule detected, but not scoped to ${dbg_vpn_cidr}"
+      ;;
+    *)
+      echo -e "  [\e[1;31mFAIL\e[0m] No NAT Masquerade rule found (clients cannot reach internet)"
+      has_error=1
+      ;;
+  esac
 
   if [[ -n "$fwd_rules" ]]; then
     local fwd_check
     fwd_check=$(printf '%s\n' "$fwd_rules" | awk -v iface="$IFACE" '
-      BEGIN { mss_in=0; mss_out=0; acc_in=0; acc_rel=0; n=0 }
+      BEGIN { mss_in=0; mss_out=0; acc_in=0; acc_rel=0; du=0; n=0 }
       {
         n++
+        if ($0 ~ /-j DOCKER-USER([[:space:]]|$)/) { if (!du) du = n }
         if ($0 ~ ("-i " iface "([[:space:]]|$)") && $0 ~ /--clamp-mss-to-pmtu/) { if (!mss_in) mss_in = n }
         if ($0 ~ ("-o " iface "([[:space:]]|$)") && $0 ~ /--clamp-mss-to-pmtu/) { if (!mss_out) mss_out = n }
         if ($0 ~ ("-i " iface "([[:space:]]|$)") && $0 ~ /-j ACCEPT([[:space:]]|$)/ && $0 !~ /RELATED,ESTABLISHED/) { if (!acc_in) acc_in = n }
@@ -3594,10 +3786,12 @@ cmd_debug() {
       }
       END {
         if (mss_in && mss_out && acc_in && acc_rel) {
-          if (mss_in < acc_in && mss_in < acc_rel && mss_out < acc_in && mss_out < acc_rel) {
-            print "OK"
-          } else {
+          if (mss_in >= acc_in || mss_in >= acc_rel || mss_out >= acc_in || mss_out >= acc_rel) {
             print "ORDER"
+          } else if (du && (acc_in < du || acc_rel < du)) {
+            print "DOCKER_USER_BYPASS"
+          } else {
+            print "OK"
           }
         } else {
           miss = ""
@@ -3613,6 +3807,8 @@ cmd_debug() {
       echo -e "  [\e[1;32mOK\e[0m]   Scoped FORWARD & bidirectional TCPMSS rules active (${IFACE})"
     elif [[ "$fwd_check" == "ORDER" ]]; then
       echo -e "  [\e[1;33mWARN\e[0m] Scoped TCPMSS rules for ${IFACE} are positioned after FORWARD ACCEPT rules"
+    elif [[ "$fwd_check" == "DOCKER_USER_BYPASS" ]]; then
+      echo -e "  [\e[1;33mWARN\e[0m] Scoped FORWARD ACCEPT rules for ${IFACE} are positioned ahead of DOCKER-USER (restart container to upgrade)"
     else
       echo -e "  [\e[1;33mWARN\e[0m] Scoped FORWARD/TCPMSS rule(s) missing for ${IFACE}: ${fwd_check#MISSING:}"
     fi
@@ -3624,6 +3820,7 @@ cmd_debug() {
   fi
   if command -v ip6tables &>/dev/null; then
     if ip6tables -t filter -S "PIAWG_LAN_${IFACE}" >/dev/null 2>&1 || \
+       ip6tables -t filter -S "PIAWG_LAN_IN_${IFACE}" >/dev/null 2>&1 || \
        { [[ -n "$(get_server_ula_prefix)" ]] && command -v ip6tables-restore &>/dev/null && [[ -n "$(ip6tables -t filter -S 2>/dev/null || true)" ]]; }; then
       dbg_v6_filter=$(ip6tables -t filter -S 2>/dev/null || true)
       [[ -n "$dbg_v6_filter" ]] && dbg_v6_active=1
@@ -3637,7 +3834,7 @@ cmd_debug() {
   )
   case "$dbg_lan_res" in
     OK_DENY)
-      echo -e "  [\e[1;32mOK\e[0m]   Zero Trust LAN isolation active (PIAWG_LAN_${IFACE} in sync with lan-access.conf)"
+      echo -e "  [\e[1;32mOK\e[0m]   Zero Trust LAN isolation active (PIAWG_LAN_${IFACE} & PIAWG_LAN_IN_${IFACE} in sync with lan-access.conf)"
       ;;
     OK_ALLOW|ALLOW_UNHOOKED)
       echo -e "  [\e[1;33mWARN\e[0m] LAN isolation paused (default=allow) — run 'piawg -lan -full <client>' then 'piawg -lan -default deny' to enable Zero Trust"
@@ -3671,6 +3868,8 @@ cmd_debug() {
 
   local dbg_dev dbg_link=""
   dbg_dev="${PIAWG_EGRESS_DEV:-}"
+  dbg_dev="${dbg_dev%%,*}"
+  dbg_dev="${dbg_dev//[[:space:]]/}"
   if [[ -z "$dbg_dev" ]]; then
     dbg_dev="$(extract_postup_egress_dev "$CONF")"
   fi
@@ -3686,6 +3885,16 @@ cmd_debug() {
           echo -e "  [\e[1;32mOK\e[0m]   ${dbg_drv} conntrack scrubber & LAN bypass routing active"
         else
           echo -e "  [\e[1;32mOK\e[0m]   ${dbg_drv} conntrack scrubber active (ctscrub0 -> ctscrub1)"
+        fi
+        local sysctl_dbg_dev="${dbg_dev//./\/}" dbg_rp_all dbg_rp_ct1 dbg_rp_egress
+        dbg_rp_all=$(sysctl -n net.ipv4.conf.all.rp_filter 2>/dev/null || echo "0")
+        dbg_rp_ct1=$(sysctl -n net.ipv4.conf.ctscrub1.rp_filter 2>/dev/null || echo "0")
+        dbg_rp_egress=$(sysctl -n "net.ipv4.conf.${sysctl_dbg_dev}.rp_filter" 2>/dev/null || echo "0")
+        if [[ "$dbg_rp_ct1" == "1" || ( "$dbg_rp_all" == "1" && "$dbg_rp_ct1" != "2" ) ]]; then
+          echo -e "  [\e[1;31mFAIL\e[0m] Strict rp_filter=1 active on ${dbg_drv} scrubber (all=${dbg_rp_all}, ctscrub1=${dbg_rp_ct1}, ${dbg_dev}=${dbg_rp_egress}) — pass '--sysctl net.ipv4.conf.all.rp_filter=0 --sysctl net.ipv4.conf.default.rp_filter=0' to container"
+          has_error=1
+        elif [[ "$dbg_rp_all" == "1" || "$dbg_rp_egress" == "1" ]]; then
+          echo -e "  [\e[1;33mWARN\e[0m] Strict rp_filter=1 detected (all=${dbg_rp_all}, ctscrub1=${dbg_rp_ct1}, ${dbg_dev}=${dbg_rp_egress}) — recommend '--sysctl net.ipv4.conf.all.rp_filter=0 --sysctl net.ipv4.conf.default.rp_filter=0' on container"
         fi
       else
         echo -e "  [\e[1;31mFAIL\e[0m] ${dbg_drv} network detected without conntrack scrubber (reverse-NAT broken)"
@@ -4835,35 +5044,220 @@ extract_interface_fingerprint() {
   local file="$1"
   [[ -f "$file" ]] || return 0
   awk '
-    /^\[Interface\][ \t]*(#.*)?$/ { in_i=1; next }
-    /^\[/ { in_i=0; next }
-    in_i {
+    {
       line = $0
       sub(/[ \t]*#.*$/, "", line)
       gsub(/^[ \t]+|[ \t\r]+$/, "", line)
-      if (line != "") print line
+      if (line == "") next
+      if (substr(line, 1, 1) == "[") {
+        low = tolower(line)
+        if (low == "[interface]") {
+          in_i = 1
+          next
+        } else if (low == "[peer]") {
+          in_i = 0
+          next
+        } else {
+          printf "::: Error: Invalid section header '\''%s'\'' in %s\n", line, FILENAME > "/dev/stderr"
+          bad = 1
+          exit 1
+        }
+      }
+      if (in_i) print line
     }
+    END { if (bad) exit 1 }
   ' "$file"
 }
 
-extract_postup_egress_dev() {
+extract_postup_egress_devs() {
   local file="$1"
   [[ -f "$file" ]] || return 0
   awk '
-    /^\[Interface\][ \t]*(#.*)?$/ { in_i=1; next }
-    /^\[/ { in_i=0; next }
-    in_i && /^PostUp[ \t]*=.*MASQUERADE/ {
+    /^[ \t]*\[Interface\][ \t]*(#.*)?$/ { in_i=1; next }
+    /^[ \t]*\[/ { in_i=0; next }
+    in_i && /^[ \t]*PostUp[ \t]*=.*MASQUERADE/ {
       n = split($0, cmds, ";")
       for (c = 1; c <= n; c++) {
         if (cmds[c] ~ /MASQUERADE/) {
           m = split(cmds[c], tok, /[ \t]+/)
           for (j = 1; j < m; j++) {
-            if (tok[j] == "-o") { print tok[j+1]; exit }
+            if (tok[j] == "-o" && (j == 1 || tok[j-1] != "!") && tok[j+1] != "%i" && !seen[tok[j+1]]++) {
+              print tok[j+1]
+            }
           }
         }
       }
     }
   ' "$file"
+}
+
+extract_postup_egress_dev() {
+  extract_postup_egress_devs "$1" | head -n 1
+}
+
+_evaluate_live_nat_rules() {
+  # Evaluates live 'iptables -t nat -S' against expected PostUp MASQUERADE rules in $1.
+  # Prints: OK:<egress_summary> | OK_SCOPED | PARTIAL:<missing> | UNSCOPED | MISSING
+  local conf_file="$1" vpn_cidr="$2" iface_name="$3" nat_dump="$4"
+  [[ -n "$nat_dump" ]] || { printf 'MISSING\n'; return 0; }
+  local exp_specs=""
+  if [[ -f "$conf_file" ]]; then
+    exp_specs=$(awk -v iface="$iface_name" '
+      /^[ \t]*\[Interface\][ \t]*(#.*)?$/ { in_i=1; next }
+      /^[ \t]*\[/ { in_i=0; next }
+      in_i && /^[ \t]*PostUp[ \t]*=.*MASQUERADE/ {
+        n = split($0, cmds, ";")
+        for (c = 1; c <= n; c++) {
+          if (cmds[c] ~ /MASQUERADE/) {
+            m = split(cmds[c], tok, /[ \t]+/)
+            found_o = 0
+            for (j = 1; j < m; j++) {
+              if (tok[j] == "-o") {
+                dev = (tok[j+1] == "%i" ? iface : tok[j+1])
+                spec = ((j > 1 && tok[j-1] == "!") ? "!" dev : dev)
+                if (!seen[spec]++) out = (out == "" ? spec : out "," spec)
+                found_o = 1
+                break
+              }
+            }
+          }
+        }
+      }
+      END { if (out != "") print out }
+    ' "$conf_file")
+  fi
+
+  EXP_SPECS="$exp_specs" VPN_CIDR="$vpn_cidr" awk '
+    BEGIN {
+      cidr = ENVIRON["VPN_CIDR"]
+      n_exp = split(ENVIRON["EXP_SPECS"], exp_arr, ",")
+      if (ENVIRON["EXP_SPECS"] == "") n_exp = 0
+      any_nat = 0
+      any_scoped = 0
+      live_list = ""
+    }
+    /^-A POSTROUTING / && / -j (MASQUERADE|SNAT)([ \t]|$)/ {
+      any_nat = 1
+      m = split($0, tok, /[ \t]+/)
+      src = ""; o_spec = ""
+      for (j = 1; j < m; j++) {
+        if (tok[j] == "-s") src = tok[j+1]
+        else if (tok[j] == "-o") {
+          o_spec = ((j > 1 && tok[j-1] == "!") ? "!" tok[j+1] : tok[j+1])
+        }
+      }
+      if (src == cidr) {
+        any_scoped = 1
+        key = (o_spec != "" ? o_spec : "*")
+        if (!live_seen[key]++) {
+          live_list = (live_list == "" ? key : live_list "," key)
+        }
+      }
+    }
+    END {
+      if (!any_nat) {
+        print "MISSING"
+        exit
+      }
+      if (!any_scoped) {
+        print "UNSCOPED"
+        exit
+      }
+      if (n_exp > 0) {
+        miss = ""
+        for (i = 1; i <= n_exp; i++) {
+          s = exp_arr[i]
+          if (!(s in live_seen)) {
+            miss = (miss == "" ? s : miss "," s)
+          }
+        }
+        if (miss != "") {
+          print "PARTIAL:missing egress " miss
+          exit
+        }
+      }
+      if (live_list != "" && live_list != "*") {
+        print "OK:egress=" live_list
+      } else {
+        print "OK_SCOPED"
+      }
+    }
+  ' <<< "$nat_dump"
+}
+
+_teardown_prev_conf_hooks() {
+  local prev_conf="$1"
+  [[ -f "$prev_conf" && ! -L "$prev_conf" ]] || return 0
+  _resolve_ipt_pair 4
+  _resolve_ipt_pair 6
+  PIAWG_TD_CONF="$prev_conf" \
+  PIAWG_TD_IFACE="$IFACE" \
+  PIAWG_TD_IPT4="${_IPT_CMD:-}" \
+  PIAWG_TD_IPT6="${_IP6T_CMD:-}" \
+  python3 - << 'PY'
+import os, re, shlex, subprocess
+
+conf_path = os.environ["PIAWG_TD_CONF"]
+iface = os.environ["PIAWG_TD_IFACE"]
+ipt4 = os.environ.get("PIAWG_TD_IPT4", "")
+ipt6 = os.environ.get("PIAWG_TD_IPT6", "")
+
+_IPT_ARGS_PAT = r'(?:[A-Za-z0-9_./:%@ ,=-]+|!(?=[ \t]+-[A-Za-z]))+'
+SAFE_CMD_RE = re.compile(
+    rf'^ip6?tables[ \t]+{_IPT_ARGS_PAT}'
+    rf'(?:[ \t]+2>/dev/null[ \t]+\|\|[ \t]+true)?$'
+)
+SAFE_WHILE_RE = re.compile(
+    rf'^while[ \t]+(ip6?tables[ \t]+{_IPT_ARGS_PAT})[ \t]+2>/dev/null$'
+)
+
+def run_ipt(cmd_str: str, loop: bool):
+    cmd_str = re.sub(r'[ \t]+2>/dev/null(?:[ \t]+\|\|[ \t]+true)?$', '', cmd_str.strip())
+    cmd_str = cmd_str.replace("%i", iface)
+    argv = shlex.split(cmd_str)
+    if not argv:
+        return
+    if argv[0] == "iptables":
+        if not ipt4:
+            return
+        argv[0] = ipt4
+    elif argv[0] == "ip6tables":
+        if not ipt6:
+            return
+        argv[0] = ipt6
+    else:
+        return
+    iters = 32 if loop else 1
+    for _ in range(iters):
+        res = subprocess.run(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if res.returncode != 0:
+            break
+
+in_iface = False
+with open(conf_path, "r", encoding="utf-8", errors="replace") as f:
+    for raw in f:
+        clean = re.sub(r'[ \t]*#.*$', '', raw).strip()
+        if not clean:
+            continue
+        if clean.startswith("["):
+            in_iface = (clean.lower() == "[interface]")
+            continue
+        if in_iface and "=" in clean:
+            k, v = clean.split("=", 1)
+            if k.strip().lower() == "postdown":
+                segs = [s.strip() for s in v.strip().split(";") if s.strip()]
+                idx = 0
+                while idx < len(segs):
+                    seg = segs[idx]
+                    mw = SAFE_WHILE_RE.match(seg)
+                    if mw and idx + 2 < len(segs) and segs[idx + 1] == "do :" and segs[idx + 2] == "done":
+                        run_ipt(mw.group(1), loop=True)
+                        idx += 3
+                        continue
+                    if SAFE_CMD_RE.match(seg):
+                        run_ipt(seg, loop=False)
+                    idx += 1
+PY
 }
 
 extract_postup_lan_bypass() {
@@ -5087,7 +5481,9 @@ PY
   _register_cleanup "$stage_dir"
   chmod 700 "$stage_dir"
 
-  local restore_egress_dev restore_default_mtu
+  local restore_egress_dev restore_default_mtu restore_net_mode restore_egress_override
+  restore_net_mode="$(detect_net_mode)"
+  restore_egress_override="${PIAWG_EGRESS_DEV:-}"
   restore_egress_dev=$(ip route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}' || true)
   if [[ -z "$restore_egress_dev" || ! "$restore_egress_dev" =~ ^[a-zA-Z0-9_.:@-]{1,15}$ ]]; then
     restore_egress_dev="eth0"
@@ -5110,22 +5506,24 @@ PY
   #   1. PiVPN OpenVPN (etc/openvpn/ or *.ovpn) -> abort immediately
   #   2. PiVPN WireGuard (etc/wireguard/wg0.conf) -> validate, CRLF normalize, 2-pass rename, convert to pure wg
   #   3. PiAWG native (<iface>.conf, allow 1 wrapper dir) -> existing validation & hook RCE guard
-  if ! python3 - "$archive_path" "$stage_dir" "$IFACE" "$force_restore" "$restore_default_mtu" "$restore_egress_dev" "$restore_lan_bypass" << 'PY'
+  if ! python3 - "$archive_path" "$stage_dir" "$IFACE" "$force_restore" "$restore_default_mtu" "$restore_egress_dev" "$restore_lan_bypass" "$restore_net_mode" "$restore_egress_override" << 'PY'
 import datetime, os, re, sys, tarfile
 
-archive_path, stage_dir, iface, force_flag, default_mtu, egress_dev, lan_bypass_raw = sys.argv[1:8]
+archive_path, stage_dir, iface, force_flag, default_mtu, egress_dev, lan_bypass_raw, net_mode, egress_override_raw = sys.argv[1:10]
 MAX_ARCHIVE_BYTES = 20 * 1024 * 1024  # 20 MiB compressed cap
 MAX_MEMBERS = 2000
 MAX_BYTES = 50 * 1024 * 1024          # 50 MiB uncompressed cap
 SAFE_FILE_RE = re.compile(r'^[A-Za-z0-9._-]{1,128}$')
 PIVPN_SAFE_FILE_RE = re.compile(r'^[A-Za-z0-9.@_-]{1,128}$')
 VALID_NAME_RE = re.compile(r'^[A-Za-z0-9_-]+$')
+VALID_DEV_RE = re.compile(r'^[a-zA-Z0-9_.:@-]{1,15}$')
+_IPT_ARGS_PAT = r'(?:[A-Za-z0-9_./:%@ ,=-]+|!(?=[ \t]+-[A-Za-z]))+'
 SAFE_IPTABLES_CMD_RE = re.compile(
-    r'^ip6?tables[ \t]+[A-Za-z0-9_./:%@ ,=-]+'
-    r'(?:[ \t]+2>/dev/null[ \t]+\|\|[ \t]+(?:true|ip6?tables[ \t]+[A-Za-z0-9_./:%@ ,=-]+))?$'
+    rf'^ip6?tables[ \t]+{_IPT_ARGS_PAT}'
+    rf'(?:[ \t]+2>/dev/null[ \t]+\|\|[ \t]+(?:true|ip6?tables[ \t]+{_IPT_ARGS_PAT}))?$'
 )
 SAFE_IPTABLES_WHILE_RE = re.compile(
-    r'^while[ \t]+ip6?tables[ \t]+[A-Za-z0-9_./:%@ ,=-]+[ \t]+2>/dev/null$'
+    rf'^while[ \t]+ip6?tables[ \t]+{_IPT_ARGS_PAT}[ \t]+2>/dev/null$'
 )
 OBFS_KEYS = {
     "jc", "jmin", "jmax",
@@ -5484,8 +5882,8 @@ with tf:
                 out_wg_lines.append(f"MTU = {pivpn_mtu}")
             vpn_cidr = f"{pivpn_subnet}.0/24"
             up_parts = [
-                "iptables -C FORWARD -o %i -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || iptables -I FORWARD -o %i -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT",
-                "iptables -C FORWARD -i %i -j ACCEPT 2>/dev/null || iptables -I FORWARD -i %i -j ACCEPT",
+                "iptables -C FORWARD -o %i -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || iptables -A FORWARD -o %i -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT",
+                "iptables -C FORWARD -i %i -j ACCEPT 2>/dev/null || iptables -A FORWARD -i %i -j ACCEPT",
             ]
             down_parts = [
                 "while iptables -D FORWARD -o %i -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null; do :; done",
@@ -5495,8 +5893,21 @@ with tf:
                 for _cidr in lan_bypass_cidrs:
                     up_parts.append(f"iptables -t nat -C POSTROUTING -s {vpn_cidr} -d {_cidr} -j RETURN 2>/dev/null || iptables -t nat -I POSTROUTING -s {vpn_cidr} -d {_cidr} -j RETURN")
                     down_parts.append(f"while iptables -t nat -D POSTROUTING -s {vpn_cidr} -d {_cidr} -j RETURN 2>/dev/null; do :; done")
-            up_parts.append(f"iptables -t nat -C POSTROUTING -s {vpn_cidr} -o {egress_dev} -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -s {vpn_cidr} -o {egress_dev} -j MASQUERADE")
-            down_parts.append(f"while iptables -t nat -D POSTROUTING -s {vpn_cidr} -o {egress_dev} -j MASQUERADE 2>/dev/null; do :; done")
+            override_devs = []
+            for _od in (egress_override_raw or "").split(","):
+                _od = re.sub(r'\s+', '', _od)
+                if _od and VALID_DEV_RE.match(_od) and _od not in override_devs:
+                    override_devs.append(_od)
+            if override_devs:
+                for _od in override_devs:
+                    up_parts.append(f"iptables -t nat -C POSTROUTING -s {vpn_cidr} -o {_od} -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -s {vpn_cidr} -o {_od} -j MASQUERADE")
+                    down_parts.append(f"while iptables -t nat -D POSTROUTING -s {vpn_cidr} -o {_od} -j MASQUERADE 2>/dev/null; do :; done")
+            elif net_mode == "host":
+                up_parts.append(f"iptables -t nat -C POSTROUTING -s {vpn_cidr} ! -o %i -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -s {vpn_cidr} ! -o %i -j MASQUERADE")
+                down_parts.append(f"while iptables -t nat -D POSTROUTING -s {vpn_cidr} ! -o %i -j MASQUERADE 2>/dev/null; do :; done")
+            else:
+                up_parts.append(f"iptables -t nat -C POSTROUTING -s {vpn_cidr} -o {egress_dev} -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -s {vpn_cidr} -o {egress_dev} -j MASQUERADE")
+                down_parts.append(f"while iptables -t nat -D POSTROUTING -s {vpn_cidr} -o {egress_dev} -j MASQUERADE 2>/dev/null; do :; done")
             out_wg_lines.append("PostUp = " + "; ".join(up_parts))
             out_wg_lines.append("PostDown = " + "; ".join(down_parts))
             out_wg_lines.append(f"PostUp = {mss_up}")
@@ -5504,11 +5915,29 @@ with tf:
 
         for line in wg_text.splitlines():
             stripped = line.strip()
-            if re.match(r'^\[Interface\](\s*#.*)?$', stripped, re.IGNORECASE):
-                has_iface_section = True
-                in_iface = True
-                out_wg_lines.append(line)
-                continue
+            clean_sec = re.sub(r'[ \t]*#.*$', '', stripped).strip()
+            if clean_sec.startswith("["):
+                if clean_sec.lower() == "[interface]":
+                    has_iface_section = True
+                    in_iface = True
+                    out_wg_lines.append(line)
+                    continue
+                elif clean_sec.lower() == "[peer]":
+                    if in_iface:
+                        if not iface_emitted:
+                            emit_iface_rules()
+                        in_iface = False
+                    in_legacy_dis_block = False
+                    out_wg_lines.append(line)
+                    continue
+                else:
+                    fail(f"invalid section header '{clean_sec}' in wg0.conf")
+
+            if clean_sec and not clean_sec.startswith("#") and "=" in clean_sec:
+                _gk = clean_sec.split("=", 1)[0].strip().lower()
+                if _gk in HOOK_KEYS:
+                    stripped_hooks = True
+                    continue
 
             mm = PEER_MARKER_RE.match(line)
             if mm:
@@ -5541,14 +5970,6 @@ with tf:
                     out_wg_lines.append("#[disabled] " + line[len("#DISABLED# "):])
                     continue
                 in_legacy_dis_block = False
-
-            if stripped.startswith("["):
-                if in_iface:
-                    if not iface_emitted:
-                        emit_iface_rules()
-                    in_iface = False
-                out_wg_lines.append(line)
-                continue
 
             if stripped.startswith("#[disabled] [") or stripped.startswith("# [DISABLED] ") or stripped.startswith("#DISABLED# ["):
                 if in_iface and not iface_emitted:
@@ -5893,38 +6314,38 @@ with tf:
             if not seen_def:
                 fail("lan-access.conf is missing 'default=deny' or 'default=allow'")
 
-        if force_flag != "1":
-            conf_text = raw_conf.decode("utf-8", errors="replace")
-            in_iface = False
-            for raw_line in conf_text.splitlines():
-                stripped = raw_line.strip()
-                if not stripped or stripped.startswith("#"):
-                    continue
-                if re.match(r'^\[Interface\](\s*#.*)?$', stripped, re.IGNORECASE):
-                    in_iface = True
-                    continue
-                if stripped.startswith("["):
-                    in_iface = False
-                    continue
-                if in_iface and "=" in stripped:
-                    k, v = stripped.split("=", 1)
-                    k_low = k.strip().lower()
-                    v_clean = v.strip()
-                    if k_low in ("preup", "predown"):
-                        fail(f"unsafe '{k.strip()}' hook in {iface}.conf (re-run with -force only if trusted)")
-                    if k_low in ("postup", "postdown"):
-                        segs = [s.strip() for s in v_clean.split(";") if s.strip()]
-                        idx = 0
-                        while idx < len(segs):
-                            seg = segs[idx]
-                            if SAFE_IPTABLES_WHILE_RE.match(seg):
-                                if idx + 2 < len(segs) and segs[idx + 1] == "do :" and segs[idx + 2] == "done":
-                                    idx += 3
-                                    continue
-                                fail(f"non-standard command in '{k.strip()}' hook of {iface}.conf (re-run with -force only if trusted)")
-                            if not SAFE_IPTABLES_CMD_RE.match(seg):
-                                fail(f"non-standard command in '{k.strip()}' hook of {iface}.conf (re-run with -force only if trusted)")
-                            idx += 1
+        # Always validate section headers and PreUp/PostUp/PreDown/PostDown/SaveConfig across ALL lines (never bypassed by -force)
+        conf_text = raw_conf.decode("utf-8", errors="replace")
+        for raw_line in conf_text.splitlines():
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            clean_line = re.sub(r'[ \t]*#.*$', '', stripped).strip()
+            if not clean_line:
+                continue
+            if clean_line.startswith("["):
+                if clean_line.lower() not in ("[interface]", "[peer]"):
+                    fail(f"invalid section header '{clean_line}' in {iface}.conf")
+                continue
+            if "=" in stripped:
+                k, v = stripped.split("=", 1)
+                k_low = k.strip().lower()
+                v_clean = v.strip()
+                if k_low in ("preup", "predown", "saveconfig"):
+                    fail(f"unsafe '{k.strip()}' directive in {iface}.conf")
+                if k_low in ("postup", "postdown"):
+                    segs = [s.strip() for s in v_clean.split(";") if s.strip()]
+                    idx = 0
+                    while idx < len(segs):
+                        seg = segs[idx]
+                        if SAFE_IPTABLES_WHILE_RE.match(seg):
+                            if idx + 2 < len(segs) and segs[idx + 1] == "do :" and segs[idx + 2] == "done":
+                                idx += 3
+                                continue
+                            fail(f"non-standard command in '{k.strip()}' hook of {iface}.conf")
+                        if not SAFE_IPTABLES_CMD_RE.match(seg):
+                            fail(f"non-standard command in '{k.strip()}' hook of {iface}.conf")
+                        idx += 1
 
         # Safe byte-copy extraction into staging directory (no tar.extractall, O_NOFOLLOW + actual byte cap)
         written_bytes = 0
@@ -5982,8 +6403,8 @@ PY
   fi
 
   local old_iface_fp new_iface_fp
-  old_iface_fp="$(extract_interface_fingerprint "$CONF")"
-  new_iface_fp="$(extract_interface_fingerprint "${stage_dir}/${IFACE}.conf")"
+  old_iface_fp="$(extract_interface_fingerprint "$CONF")" || { rm -rf "$stage_dir"; _unregister_cleanup "$stage_dir"; exit 1; }
+  new_iface_fp="$(extract_interface_fingerprint "${stage_dir}/${IFACE}.conf")" || { rm -rf "$stage_dir"; _unregister_cleanup "$stage_dir"; exit 1; }
 
   local cur_net_mode bk_net_mode bk_host bk_port bk_ep_port bk_addr bk_subnet safe_chosen
   safe_chosen="$(sanitize_tty "$chosen_name")"
@@ -6137,10 +6558,38 @@ PY
     fi
   fi
 
+  # Determine whether live syncconf is sufficient or a full restart is needed BEFORE overwriting $CONF
+  local need_restart=0
+  local -a restart_reasons=()
+
+  if (( is_pivpn_import == 1 )); then
+    need_restart=1
+    restart_reasons+=("Imported PiVPN WireGuard configuration (native 'wg' profile)")
+  elif [[ "$old_iface_fp" != "$new_iface_fp" ]]; then
+    need_restart=1
+    restart_reasons+=("[Interface] settings (ListenPort, MTU, obfuscation, or PostUp/NAT rules) changed")
+  fi
+
+  local restored_egress_dev
+  while IFS= read -r restored_egress_dev; do
+    [[ -n "$restored_egress_dev" ]] || continue
+    if [[ "${PIAWG_SKIP_SYNC:-0}" != "1" ]] && ! ip link show "$restored_egress_dev" &>/dev/null; then
+      need_restart=1
+      restart_reasons+=("Restored NAT egress interface '${restored_egress_dev}' does not exist on this host/container")
+    fi
+  done < <(extract_postup_egress_devs "${stage_dir}/${IFACE}.conf")
+
   # Apply staged files atomically/cleanly under reload lock so watchdog does not respawn collector mid-restore
   acquire_reload_lock || exit 1
   if [[ -x "$PIAWG_STAT_BIN" ]]; then
     "$PIAWG_STAT_BIN" --stop-daemon --db "${DIR}/traffic.db" --dir "$DIR" 2>/dev/null || true
+  fi
+
+  # Tear down previous $CONF PostDown/NAT rules before overwriting $CONF when restart is needed so old subnet rules never orphan
+  if (( need_restart == 1 )) && [[ -f "$CONF" ]]; then
+    if [[ "${PIAWG_SKIP_SYNC:-0}" != "1" ]] && { [[ $EUID -eq 0 ]] || [[ "${PIAWG_TEST_LAN_FIREWALL:-0}" == "1" ]]; }; then
+      _teardown_prev_conf_hooks "$CONF" || true
+    fi
   fi
 
   mkdir -p "$DIR" "$KEYS_DIR" "$CONFIGS_DIR"
@@ -6180,6 +6629,7 @@ PY
   if [[ -f "${stage_dir}/setupVars.conf" ]]; then
     chmod 600 "${stage_dir}/setupVars.conf"
     mv -f "${stage_dir}/setupVars.conf" "$PIAWG_SETUP_VARS"
+    upsert_setup_var_file "$PIAWG_SETUP_VARS" "PIAWG_IFACE" "$IFACE"
     if ! grep -q '^PIAWG_LAN_BYPASS=' "$PIAWG_SETUP_VARS" 2>/dev/null; then
       upsert_setup_var_file "$PIAWG_SETUP_VARS" "PIAWG_LAN_BYPASS" "$bk_lan_bypass"
     fi
@@ -6203,6 +6653,7 @@ PY
       upsert_setup_var_file "$PIAWG_SETUP_VARS" "PIAWG_NET_MODE" "$cur_net_mode"
     fi
   elif [[ -f "$PIAWG_SETUP_VARS" && ! -L "$PIAWG_SETUP_VARS" ]]; then
+    upsert_setup_var_file "$PIAWG_SETUP_VARS" "PIAWG_IFACE" "$IFACE"
     local r_port r_mtu
     r_port="$(read_iface_key_from_file "$CONF" "ListenPort")"
     r_mtu="$(read_iface_key_from_file "$CONF" "MTU")"
@@ -6298,31 +6749,16 @@ PY
     echo "::: Note: Existing PreUp/PostUp/PreDown/PostDown/SaveConfig hook(s) from wg0.conf were stripped and replaced with clean PiAWG NAT/TCPMSS rules. Set PIAWG_LAN_BYPASS in .env if LAN bypass is needed."
   fi
 
-  # Determine whether live syncconf is sufficient or a full restart is needed
-  local need_restart=0
-  local restart_reasons=()
-
-  if (( is_pivpn_import == 1 )); then
-    need_restart=1
-    restart_reasons+=("Imported PiVPN WireGuard configuration (native 'wg' profile)")
-  elif [[ "$old_iface_fp" != "$new_iface_fp" ]]; then
-    need_restart=1
-    restart_reasons+=("[Interface] settings (ListenPort, MTU, obfuscation, or PostUp/NAT rules) changed")
-  fi
-
-  local restored_egress
-  restored_egress="$(extract_postup_egress_dev "$CONF")"
-  if [[ -n "$restored_egress" && "${PIAWG_SKIP_SYNC:-0}" != "1" ]]; then
-    if ! ip link show "$restored_egress" &>/dev/null; then
-      need_restart=1
-      restart_reasons+=("Restored NAT egress interface '${restored_egress}' does not exist on this host/container")
-    fi
-  fi
-
   if (( need_restart == 0 )); then
     sync_awg
   fi
-  apply_lan_firewall || true
+  if ! apply_lan_firewall; then
+    rm -rf "$stage_dir"
+    _unregister_cleanup "$stage_dir"
+    release_reload_lock
+    err "Restore failed to apply Zero Trust LAN firewall rules."
+    exit 1
+  fi
   if (( restored_legacy_lan_policy == 1 )); then
     echo "::: Note: Backup had no lan-access.conf (v1.x / PiVPN) — reset LAN policy to default=allow to prevent lockout. Run 'piawg -lan -full <client>' then 'piawg -lan -default deny' to enable Zero Trust."
   fi
@@ -7465,13 +7901,11 @@ verify_awg_reload() {
     fi
   fi
 
-  local reload_vpn_cidr nat_ok=0 mss_in_ok=0 mss_out_ok=0 nat_out="" fwd_out=""
+  local reload_vpn_cidr reload_nat_st="" mss_in_ok=0 mss_out_ok=0 nat_out="" fwd_out=""
   reload_vpn_cidr="$(get_server_ipv4_cidr)"
   if command -v iptables &>/dev/null; then
     nat_out=$(iptables -t nat -S 2>/dev/null || true)
-    if grep -qE -- "-A POSTROUTING .*-s ${reload_vpn_cidr//./\\.}[[:space:]].*-j (MASQUERADE|SNAT)" <<< "$nat_out"; then
-      nat_ok=1
-    fi
+    reload_nat_st="$(_evaluate_live_nat_rules "$CONF" "$reload_vpn_cidr" "$IFACE" "$nat_out")"
     fwd_out=$(iptables -t filter -S FORWARD 2>/dev/null || iptables -t filter -S 2>/dev/null || true)
     if grep -qE -- "-i ${IFACE}([[:space:]]|$).*--clamp-mss-to-pmtu" <<< "$fwd_out"; then
       mss_in_ok=1
@@ -7480,8 +7914,8 @@ verify_awg_reload() {
       mss_out_ok=1
     fi
   fi
-  if (( nat_ok == 0 )); then
-    err "Post-reload check failed: scoped iptables NAT MASQUERADE rule (${reload_vpn_cidr}) is missing."
+  if [[ "$reload_nat_st" != OK:* && "$reload_nat_st" != "OK_SCOPED" ]]; then
+    err "Post-reload check failed: scoped iptables NAT MASQUERADE rule (${reload_vpn_cidr}) is missing or incomplete (${reload_nat_st:-MISSING})."
     verify_fail=1
   fi
   if (( mss_in_ok == 0 || mss_out_ok == 0 )); then
@@ -7490,11 +7924,24 @@ verify_awg_reload() {
   fi
 
   if [[ "${PIAWG_TEST_LAN_FIREWALL:-0}" == "1" ]] || [[ $EUID -eq 0 ]]; then
-    local reload_v4_filter="" reload_lan_res=""
+    local reload_v4_filter="" reload_v6_filter="" reload_v6_active=0 reload_lan_res=""
     if command -v iptables &>/dev/null; then
       reload_v4_filter=$(iptables -t filter -S 2>/dev/null || true)
     fi
-    reload_lan_res=$(PIAWG_LIVE_V4_FILTER="$reload_v4_filter" run_lan_engine verify-live)
+    if command -v ip6tables &>/dev/null; then
+      if ip6tables -t filter -S "PIAWG_LAN_${IFACE}" >/dev/null 2>&1 || \
+         ip6tables -t filter -S "PIAWG_LAN_IN_${IFACE}" >/dev/null 2>&1 || \
+         { [[ -n "$(get_server_ula_prefix)" ]] && command -v ip6tables-restore &>/dev/null && [[ -n "$(ip6tables -t filter -S 2>/dev/null || true)" ]]; }; then
+        reload_v6_filter=$(ip6tables -t filter -S 2>/dev/null || true)
+        [[ -n "$reload_v6_filter" ]] && reload_v6_active=1
+      fi
+    fi
+    reload_lan_res=$(
+      PIAWG_LIVE_V4_FILTER="$reload_v4_filter" \
+      PIAWG_LIVE_V6_FILTER="$reload_v6_filter" \
+      PIAWG_LIVE_V6_ACTIVE="$reload_v6_active" \
+      run_lan_engine verify-live
+    )
     if [[ "$reload_lan_res" == FAIL:* ]]; then
       err "Post-reload check failed: ${reload_lan_res#FAIL:}"
       verify_fail=1
@@ -7569,7 +8016,10 @@ rebuild_awg_iface() {
 
   run_awg_quick_filtered down "$quick_target" || true
   if [[ "${PIAWG_TEST_LAN_FIREWALL:-0}" == "1" ]] || [[ $EUID -eq 0 ]]; then
-    apply_lan_firewall || true
+    if ! apply_lan_firewall; then
+      release_reload_lock
+      return 1
+    fi
   fi
   if ! run_awg_quick_filtered up "$quick_target"; then
     release_reload_lock
@@ -7586,7 +8036,7 @@ rebuild_awg_iface() {
 
   sync_ipvlan_lan_bypass_peers || true
   if [[ "${PIAWG_TEST_LAN_FIREWALL:-0}" == "1" ]] || [[ $EUID -eq 0 ]]; then
-    apply_lan_firewall || true
+    apply_lan_firewall || return 1
   fi
 
   if ! verify_awg_reload "$target_profile"; then

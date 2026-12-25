@@ -86,8 +86,10 @@ services:
       - PIAWG_IPV6_BLOCK=${PIAWG_IPV6_BLOCK:-1}
       # Optional: comma-separated LAN CIDRs to bypass NAT (e.g. 192.168.1.0/24)
       - PIAWG_LAN_BYPASS=${PIAWG_LAN_BYPASS:-}
-      # Optional: override auto-detected egress interface for NAT (mainly for multi-NIC host mode)
+      # Optional: comma-separated egress NIC(s) for NAT (e.g. eth0 or br0,br1; leave empty for auto-detect / host ! -o <iface>)
       - PIAWG_EGRESS_DEV=${PIAWG_EGRESS_DEV:-}
+      # Optional: tunnel interface name (1-15 alphanumeric or '_' characters)
+      - PIAWG_IFACE=${PIAWG_IFACE:-awg0}
 ```
 
 </details>
@@ -120,7 +122,7 @@ docker exec -it piawg piawg -a
 - **Network Mode Port Forwarding:**
   - **`Bridge` (default):** Use `docker-compose.yml` as-is and forward UDP `PIAWG_PORT` on your router to the **host IP**.
   - **`Host`:** Set `network_mode: host`, remove `ports:` and `sysctls:`, and forward UDP `PIAWG_PORT` to the **host IP**. PiAWG automatically limits its firewall rules to its own VPN interface and subnet so it plays nicely with other Docker services, VPNs, and reverse proxies on the same host.
-  - **`Custom` (`br0` / `macvlan` / `ipvlan`):** Give the container a dedicated LAN IP, remove `ports:`, and forward UDP `PIAWG_PORT` to the **container IP**.
+  - **`Custom` (`br0` / `macvlan` / `ipvlan`):** Give the container a dedicated LAN IP, remove `ports:`, and forward UDP `PIAWG_PORT` to the **container IP**. On hosts with strict reverse-path filtering (`rp_filter=1`), pass `--sysctl net.ipv4.conf.all.rp_filter=0 --sysctl net.ipv4.conf.default.rp_filter=0` (or add both under `sysctls:` in `docker-compose.yml`) instead of editing host OS sysctls.
 
 ### Updating
 
@@ -148,7 +150,7 @@ Your server config, keys, client profiles, and traffic history live in `./data` 
 | `PIAWG_USE_PSK` | `1` | Generate a PresharedKey (PSK) for new clients by default (`1` = yes, `0` = no) |
 | `PIAWG_IPV6_BLOCK` | `1` | Automatic IPv6 leak protection (`1` = enabled, `0` = disabled) |
 | `PIAWG_LAN_BYPASS` | *(empty)* | Optional comma-separated home LAN subnet(s) (e.g. `192.168.1.0/24`) to show real VPN IPs on your LAN. `Host` / `Custom` mode only (requires a static route on your router for `PIAWG_SUBNET`). Leave empty otherwise. |
-| `PIAWG_EGRESS_DEV` | *(auto)* | Optional egress network interface for NAT (e.g. `eth0`, `ens18`, `wlan0`). Auto-detected when empty; mainly for multi-NIC `Host` mode. |
+| `PIAWG_EGRESS_DEV` | *(auto)* | Optional egress network interface(s) for NAT (single or comma-separated, e.g. `eth0` or `br0,br1`). When empty, `Host` mode uses `! -o <iface>` (covering multi-NIC/VLAN hosts without NATing intra-VPN traffic), while `Bridge` and `Custom` (`br0` / `macvlan` / `ipvlan`) modes auto-detect the default-route NIC. |
 | `PIAWG_IFACE` | `awg0` | Optional tunnel interface name (1–15 alphanumeric or `_` characters, e.g. `wg0`). Used dynamically across CLI commands, firewall rules, diagnostics, and `-stat`. |
 | `TZ` | `UTC` | Container timezone for logs, timestamps, and traffic graphs |
 
@@ -449,7 +451,7 @@ Handles older PiVPN disabled-client formats and separate server key files, clean
 
 ## Troubleshooting
 
-- **VPN connects (or handshake fails) with no internet:** Check that UDP `PIAWG_PORT` is forwarded on your router to the right LAN IP, confirm `PIAWG_HOST` resolves to your public IP, and run `docker exec -it piawg piawg -d`.
+- **VPN connects (or handshake fails) with no internet:** Check that UDP `PIAWG_PORT` is forwarded on your router to the right LAN IP, confirm `PIAWG_HOST` resolves to your public IP, and run `docker exec -it piawg piawg -d`. On `Custom` (`br0` / `macvlan` / `ipvlan`) networks where `piawg -d` flags `rp_filter=1`, pass `--sysctl net.ipv4.conf.all.rp_filter=0 --sysctl net.ipv4.conf.default.rp_filter=0` to the container.
 - **Port `443/udp` conflict in `Host` mode:** Another service (like Nginx or Caddy using HTTP/3) may already listen on UDP `443`. Change `PIAWG_PORT` in `.env` (e.g. `51820`), restart the container, update your router's port forward, and run `piawg -sync`.
 - **Websites hang on 4G/5G or hotel Wi-Fi:** Make sure `PIAWG_MTU=1280` is set. If upgrading from an older setup using `1350`, update `PIAWG_MTU=1280`, recreate the container, run `piawg -sync`, and re-import your client config.
 - **Clients stopped connecting after `piawg -obfs`:** Changing or rotating obfuscation updates the tunnel parameters. Re-import `./data/configs/<name>.conf` or rescan with `piawg -qr <name>`.

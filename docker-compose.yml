@@ -34,5 +34,7 @@ services:
       - PIAWG_IPV6_BLOCK=${PIAWG_IPV6_BLOCK:-1}
       # Optional: comma-separated LAN CIDRs to bypass NAT (e.g. 192.168.1.0/24)
       - PIAWG_LAN_BYPASS=${PIAWG_LAN_BYPASS:-}
-      # Optional: override auto-detected egress interface for NAT (mainly for multi-NIC host mode)
+      # Optional: comma-separated egress NIC(s) for NAT (e.g. eth0 or br0,br1; leave empty for auto-detect / host ! -o <iface>)
       - PIAWG_EGRESS_DEV=${PIAWG_EGRESS_DEV:-}
+      # Optional: tunnel interface name (1-15 alphanumeric or '_' characters)
+      - PIAWG_IFACE=${PIAWG_IFACE:-awg0}
