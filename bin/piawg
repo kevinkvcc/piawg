@@ -1057,9 +1057,11 @@ def get_lan_bypass_v4_nets():
         try:
             net = ipaddress.IPv4Network(tok, strict=False)
             if net.prefixlen == 0:
+                sys.stderr.write(f"::: Warning: Skipping invalid CIDR '{tok}' in PIAWG_LAN_BYPASS\n")
                 continue
             nets.append(net)
         except ValueError:
+            sys.stderr.write(f"::: Warning: Skipping invalid CIDR '{tok}' in PIAWG_LAN_BYPASS\n")
             continue
     return nets
 

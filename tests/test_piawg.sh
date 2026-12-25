@@ -8042,5 +8042,31 @@ grep -q 'PIAWG_LIVE_V6_FILTER="\$reload_v6_filter"' "$PIAWG_BIN" || \
   fail "L-3: verify_awg_reload() missing PIAWG_LIVE_V6_FILTER"
 pass "[L-3]: Dockerfile Go minor pin, compose no-new-privileges & verify_awg_reload IPv6 verify"
 
+# [M-4 alignment] Consistent PIAWG_LAN_BYPASS CIDR validation across entrypoint.sh and bin/piawg
+M4A_DIR="$TMP_ROOT/audit_m4_align"
+m4a_init_out=$(
+  PIAWG_ENTRYPOINT_INIT_ONLY=1 PIAWG_TEST_NET_MODE="host" \
+    PIAWG_LAN_BYPASS="198.051.100.0/24, 203.0.113.0 /24, 0.0.0.0/0, 198.51.100.0/24" \
+    PIAWG_DIR="$M4A_DIR" PIAWG_HOST="vpn.example.com" PIAWG_IPV6_BLOCK="0" REAL_AWG="$MOCK_AWG" \
+    "$ENTRYPOINT_BIN" 2>&1
+)
+echo "$m4a_init_out" | grep -q "Skipping invalid CIDR '198.051.100.0/24'" || fail "M-4 align: entrypoint did not warn on leading-zero octet CIDR: $m4a_init_out"
+echo "$m4a_init_out" | grep -q "Skipping invalid CIDR '203.0.113.0 /24'" || fail "M-4 align: entrypoint did not warn on inner-whitespace CIDR: $m4a_init_out"
+echo "$m4a_init_out" | grep -q "Skipping invalid CIDR '0.0.0.0/0'" || fail "M-4 align: entrypoint did not warn on /0 CIDR: $m4a_init_out"
+! grep -q "203.0.113.0/24 -j RETURN" "$M4A_DIR/awg0.conf" || fail "M-4 align: entrypoint installed NAT bypass for inner-whitespace CIDR"
+! grep -q "0.0.0.0/0 -j RETURN" "$M4A_DIR/awg0.conf" || fail "M-4 align: entrypoint installed NAT bypass for /0 CIDR"
+grep -q "198.51.100.0/24 -j RETURN" "$M4A_DIR/awg0.conf" || fail "M-4 align: entrypoint dropped valid 198.51.100.0/24 CIDR"
+
+PIAWG_DIR="$M4A_DIR" PIAWG_NO_SUDO=1 PIAWG_SKIP_SYNC=1 "$PIAWG_BIN" -a m4acli -y >/dev/null 2>&1
+PIAWG_DIR="$M4A_DIR" PIAWG_NO_SUDO=1 PIAWG_SKIP_SYNC=1 "$PIAWG_BIN" -lan -default deny -y >/dev/null 2>&1
+m4a_err=$(PIAWG_DIR="$M4A_DIR" PIAWG_NO_SUDO=1 PIAWG_SKIP_SYNC=1 "$PIAWG_BIN" -lan -allow m4acli 198.51.100.50:443/tcp 2>&1 >/dev/null) || \
+  fail "M-4 align: bin/piawg rejected valid 198.51.100.50:443/tcp"
+echo "$m4a_err" | grep -q "Skipping invalid CIDR '198.051.100.0/24'" || fail "M-4 align: bin/piawg did not warn on leading-zero octet CIDR: $m4a_err"
+echo "$m4a_err" | grep -q "Skipping invalid CIDR '203.0.113.0 /24'" || fail "M-4 align: bin/piawg did not warn on inner-whitespace CIDR: $m4a_err"
+if PIAWG_DIR="$M4A_DIR" PIAWG_NO_SUDO=1 PIAWG_SKIP_SYNC=1 "$PIAWG_BIN" -lan -allow m4acli 203.0.113.5 &>/dev/null; then
+  fail "M-4 align: bin/piawg accepted target from malformed inner-whitespace CIDR 203.0.113.0 /24"
+fi
+pass "[M-4 alignment]: malformed PIAWG_LAN_BYPASS CIDRs rejected with warnings in both entrypoint.sh and bin/piawg"
+
 echo ""
 echo "ALL DOCKER TESTS PASSED!"

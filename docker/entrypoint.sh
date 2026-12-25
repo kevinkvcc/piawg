@@ -115,11 +115,15 @@ is_valid_ipv4_cidr() {
   local cidr="$1"
   [[ "$cidr" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}(/[0-9]{1,2})?$ ]] || return 1
   local ip="${cidr%%/*}" mask="${cidr#*/}"
-  if [[ "$cidr" == */* ]] && (( 10#$mask > 32 )); then
-    return 1
+  if [[ "$cidr" == */* ]]; then
+    [[ "$mask" =~ ^0[0-9]+$ ]] && return 1
+    (( 10#$mask >= 1 && 10#$mask <= 32 )) || return 1
   fi
-  local o1 o2 o3 o4
+  local o1 o2 o3 o4 o
   IFS='.' read -r o1 o2 o3 o4 <<< "$ip"
+  for o in "$o1" "$o2" "$o3" "$o4"; do
+    [[ "$o" =~ ^0[0-9]+$ ]] && return 1
+  done
   (( 10#$o1 <= 255 && 10#$o2 <= 255 && 10#$o3 <= 255 && 10#$o4 <= 255 ))
 }
 
@@ -571,7 +575,8 @@ build_nat_rules() {
     local -a cidrs=()
     IFS=',' read -ra cidrs <<< "$bypass_list"
     for cidr in "${cidrs[@]}"; do
-      cidr="${cidr//[[:space:]]/}"
+      cidr="${cidr#"${cidr%%[![:space:]]*}"}"
+      cidr="${cidr%"${cidr##*[![:space:]]}"}"
       [[ -z "$cidr" ]] && continue
       if ! is_valid_ipv4_cidr "$cidr"; then
         log "WARNING: Skipping invalid CIDR '${cidr}' in PIAWG_LAN_BYPASS"
