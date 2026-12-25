@@ -244,9 +244,17 @@ _print_numbered_item() {
 }
 
 _mark_menu_cancelled() {
-  if [[ -n "${PIAWG_MENU_CANCEL_FILE:-}" ]]; then
-    : > "$PIAWG_MENU_CANCEL_FILE" 2>/dev/null || true
-  fi
+  local cf="${_PIAWG_MENU_CANCEL_FILE:-}"
+  [[ -n "$cf" ]] || return 0
+  case "$cf" in
+    /tmp/piawg-menu-cancel.*)
+      local suffix="${cf#/tmp/piawg-menu-cancel.}"
+      [[ -n "$suffix" && "$suffix" != */* && "$suffix" != *".."* ]] || return 0
+      if [[ ! -L "$cf" && -f "$cf" && -O "$cf" ]]; then
+        printf '1\n' > "$cf" 2>/dev/null || true
+      fi
+      ;;
+  esac
 }
 
 _cleanup_on_exit() {
@@ -2485,154 +2493,274 @@ teardown_lan_firewall() {
   fi
 }
 
-_lan_pick_single_client() {
-  local -n _out_client="$1"
-  local prompt_msg="$2"
-  local include_global="${3:-0}"
-  local header_title="${4:-}"
-  _out_client=""
-  local -a names=() labels=()
-  local status name pub ip idx pick total num_w
-  while IFS=$'\t' read -r status name pub ip; do
-    [[ -n "$name" ]] || continue
-    names+=("$name")
-    if [[ "$status" == "disabled" ]]; then
-      labels+=("${name} (${ip:-?}) [disabled]")
-    else
-      labels+=("${name} (${ip:-?})")
-    fi
-  done < <(parse_peers_sorted)
-
-  _redraw_alt_screen
-  if [[ -n "$header_title" ]]; then
-    echo "$header_title"
+_get_term_size() {
+  local -n _ts_rows="$1"
+  local -n _ts_cols="$2"
+  _ts_rows=0
+  _ts_cols=80
+  if [[ -t 1 ]]; then
+    read -r _ts_rows _ts_cols < <(stty size 2>/dev/null) || true
   fi
-
-  if (( ${#names[@]} == 0 && include_global == 0 )); then
-    [[ -n "$header_title" ]] && echo ""
-    echo "::: No clients configured."
-    return 2
+  if (( _ts_rows <= 0 )); then
+    _ts_rows="${LINES:-0}"
+    [[ "$_ts_rows" =~ ^[0-9]+$ ]] || _ts_rows=0
   fi
-
-  [[ -n "$header_title" ]] && echo ""
-  total="${#names[@]}"
-  num_w="${#total}"
-  if (( include_global == 1 )); then
-    _print_numbered_item "$num_w" 0 "All clients (global)"
+  if (( _ts_cols <= 0 )); then
+    _ts_cols="${COLUMNS:-80}"
+    [[ "$_ts_cols" =~ ^[0-9]+$ ]] || _ts_cols=80
   fi
-  for idx in "${!names[@]}"; do
-    _print_numbered_item "$num_w" "$((idx + 1))" "${labels[$idx]}"
-  done
-  echo ""
-
-  while true; do
-    pick=""
-    if ! read -e -r -p "$prompt_msg" pick; then
-      echo ""
-      if (( _ALT_SCREEN_ACTIVE == 0 )); then
-        echo "::: Cancelled."
-      fi
-      return 1
-    fi
-    pick="${pick#"${pick%%[![:space:]]*}"}"
-    pick="${pick%"${pick##*[![:space:]]}"}"
-    if [[ -z "$pick" ]]; then
-      if (( _ALT_SCREEN_ACTIVE == 0 )); then
-        echo "::: Cancelled."
-      fi
-      return 1
-    fi
-    if [[ "$pick" =~ ^[0-9]+$ ]]; then
-      idx=$((10#$pick))
-      if (( include_global == 1 && idx == 0 )); then
-        _out_client="@all"
-        return 0
-      fi
-      if (( idx >= 1 && idx <= ${#names[@]} )); then
-        _out_client="${names[$((idx - 1))]}"
-        return 0
-      fi
-    else
-      local n
-      for n in "${names[@]}"; do
-        if [[ "$n" == "$pick" ]]; then
-          _out_client="$n"
-          return 0
-        fi
-      done
-    fi
-    err "Invalid client selection '${pick}'."
-  done
 }
 
-_lan_inspect_clients_loop() {
-  local -a names=() labels=()
-  local status name pub ip idx pick total num_w
-  while IFS=$'\t' read -r status name pub ip; do
-    [[ -n "$name" ]] || continue
-    names+=("$name")
-    if [[ "$status" == "disabled" ]]; then
-      labels+=("${name} (${ip:-?}) [disabled]")
-    else
-      labels+=("${name} (${ip:-?})")
+_count_wrapped_lines() {
+  local cols="$1"
+  local target_file="$2"
+  (( cols <= 0 )) && cols=80
+  if command -v python3 >/dev/null 2>&1; then
+    local py_lines=""
+    py_lines=$(python3 -c '
+import re, sys, unicodedata
+cols = max(1, int(sys.argv[1]))
+path = sys.argv[2]
+ansi_re = re.compile(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
+with open(path, "rb") as f:
+    raw = f.read().decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "")
+lines = raw.split("\n")
+if lines and lines[-1] == "":
+    lines.pop()
+total = 0
+for line in lines:
+    plain = ansi_re.sub("", line)
+    w = 0
+    for ch in plain:
+        if ch == "\t":
+            w += 8 - (w % 8)
+        elif ord(ch) >= 32 and ord(ch) != 127 and not unicodedata.combining(ch) and unicodedata.category(ch) not in ("Mn", "Me", "Cf"):
+            w += 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+    total += max(1, (w + cols - 1) // cols)
+print(total)
+' "$cols" "$target_file" 2>/dev/null) || py_lines=""
+    if [[ "$py_lines" =~ ^[0-9]+$ ]]; then
+      echo "$py_lines"
+      return 0
     fi
-  done < <(parse_peers_sorted)
-
-  if (( ${#names[@]} == 0 )); then
-    _redraw_alt_screen
-    echo "::: Inspect Client Details :::"
-    echo ""
-    echo "::: No clients configured."
-    _submenu_pause || return 1
-    return 0
   fi
+  local raw_lines
+  raw_lines=$(wc -l < "$target_file" 2>/dev/null || echo 0)
+  raw_lines="${raw_lines//[[:space:]]/}"
+  [[ "$raw_lines" =~ ^[0-9]+$ ]] || raw_lines=0
+  echo "$raw_lines"
+}
 
-  total="${#names[@]}"
-  num_w="${#total}"
+_lan_show_standalone_result() {
+  local fallback_title="$1"
+  local tmp_out="$2"
+  local tmp_page="" page_rc=0 _pause=""
+  _redraw_alt_screen
+  tmp_page=$(mktemp "${TMPDIR:-/tmp}/piawg-lan-page.XXXXXX") || tmp_page=""
+  if [[ -n "$tmp_page" ]]; then
+    _register_cleanup "$tmp_page"
+    {
+      echo "$fallback_title"
+      echo ""
+      cat "$tmp_out"
+    } > "$tmp_page"
+    if (( _ALT_SCREEN_ACTIVE == 1 )) && command -v python3 >/dev/null 2>&1; then
+      _page_file_if_tall "$tmp_page" || page_rc=$?
+    fi
+    if (( page_rc != 2 )); then
+      cat "$tmp_page"
+      if (( _ALT_SCREEN_ACTIVE == 1 )); then
+        echo ""
+        if ! read -e -r -p "Press Enter to return to client list..." _pause; then
+          echo ""
+          rm -f "$tmp_page" 2>/dev/null || true
+          _unregister_cleanup "$tmp_page"
+          return 1
+        fi
+      fi
+    fi
+    rm -f "$tmp_page" 2>/dev/null || true
+    _unregister_cleanup "$tmp_page"
+  else
+    echo "$fallback_title"
+    echo ""
+    cat "$tmp_out"
+    if (( _ALT_SCREEN_ACTIVE == 1 )); then
+      echo ""
+      if ! read -e -r -p "Press Enter to return to client list..." _pause; then
+        echo ""
+        return 1
+      fi
+    fi
+  fi
+  return 0
+}
 
-  local tmp_out="" tmp_page=""
-  tmp_out=$(mktemp "${TMPDIR:-/tmp}/piawg-lan-inspect.XXXXXX") || return 0
+_lan_run_subcmd_capture() {
+  local out_file="$1"
+  shift
+  if [[ -z "${NO_COLOR:-}" ]]; then
+    FORCE_COLOR=1 "$0" "$@" >"$out_file" 2>&1 || true
+  else
+    "$0" "$@" >"$out_file" 2>&1 || true
+  fi
+}
+
+_lan_clients_action_loop() {
+  local mode="$1"
+  local header_title="$2"
+  local prompt_msg="$3"
+  local fallback_title="$4"
+
+  local tmp_out="" tmp_list="" tmp_step2="" tmp_check=""
+  tmp_out=$(mktemp "${TMPDIR:-/tmp}/piawg-lan-out.XXXXXX") || return 0
+  tmp_list=$(mktemp "${TMPDIR:-/tmp}/piawg-lan-list.XXXXXX") || { rm -f "$tmp_out" 2>/dev/null || true; return 0; }
+  tmp_step2=$(mktemp "${TMPDIR:-/tmp}/piawg-lan-step2.XXXXXX") || { rm -f "$tmp_out" "$tmp_list" 2>/dev/null || true; return 0; }
+  tmp_check=$(mktemp "${TMPDIR:-/tmp}/piawg-lan-check.XXXXXX") || { rm -f "$tmp_out" "$tmp_list" "$tmp_step2" 2>/dev/null || true; return 0; }
   _register_cleanup "$tmp_out"
+  _register_cleanup "$tmp_list"
+  _register_cleanup "$tmp_step2"
+  _register_cleanup "$tmp_check"
 
-  local has_inline=0 selected="" n="" term_rows=0 term_cols=80
-  local detail_lines=0 combined_height=0 div_w=60 divider="" page_rc=0 _pause=""
+  _lan_loop_cleanup() {
+    rm -f "$tmp_out" "$tmp_list" "$tmp_step2" "$tmp_check" 2>/dev/null || true
+    _unregister_cleanup "$tmp_out"
+    _unregister_cleanup "$tmp_list"
+    _unregister_cleanup "$tmp_step2"
+    _unregister_cleanup "$tmp_check"
+  }
+
+  local has_result=0 is_new_result=0
+  local term_rows=0 term_cols=80 div_w=60 divider="" total_wrapped=0
+  local include_global=0 status name pub ip idx pick total num_w max_base_w
+  local _lc_name _lc_val base_lbl row_lbl st_lbl selected n raw_line step2_prompt
+  local ti cur_total cur_w tok tidx
 
   while true; do
-    _redraw_alt_screen
-    echo "::: Inspect Client Details :::"
-    echo ""
-    for idx in "${!names[@]}"; do
-      _print_numbered_item "$num_w" "$((idx + 1))" "${labels[$idx]}"
-    done
+    local -a names=() base_labels=() glob_t=()
+    declare -A lan_compact=()
 
-    if (( has_inline == 1 )); then
+    while IFS=$'\t' read -r _lc_name _lc_val; do
+      [[ -n "$_lc_name" ]] && lan_compact["$_lc_name"]="$_lc_val"
+    done < <(run_lan_engine list-compact)
+
+    max_base_w=0
+    while IFS=$'\t' read -r status name pub ip; do
+      [[ -n "$name" ]] || continue
+      names+=("$name")
+      if [[ "$status" == "disabled" ]]; then
+        base_lbl="${name} (${ip:-?}) [disabled]"
+      else
+        base_lbl="${name} (${ip:-?})"
+      fi
+      base_labels+=("$base_lbl")
+      if (( ${#base_lbl} > max_base_w )); then
+        max_base_w="${#base_lbl}"
+      fi
+    done < <(parse_peers_sorted)
+
+    include_global=0
+    if [[ "$mode" == "allow" ]]; then
+      include_global=1
+    elif [[ "$mode" == "deny" ]]; then
+      mapfile -t glob_t < <(run_lan_engine global-targets)
+      (( ${#glob_t[@]} > 0 )) && include_global=1
+    fi
+
+    if (( ${#names[@]} == 0 && include_global == 0 )); then
+      if (( is_new_result == 1 )); then
+        if ! _lan_show_standalone_result "$fallback_title" "$tmp_out"; then
+          _lan_loop_cleanup
+          return 1
+        fi
+        _lan_loop_cleanup
+        return 0
+      fi
+      _redraw_alt_screen
+      echo "$header_title"
       echo ""
-      div_w="$term_cols"
-      (( div_w <= 0 )) && div_w=60
-      printf -v divider '%*s' "$div_w" ''
-      echo "${divider// /─}"
+      echo "::: No clients configured."
+      if ! _submenu_pause; then
+        _lan_loop_cleanup
+        return 1
+      fi
+      _lan_loop_cleanup
+      return 0
+    fi
+
+    total="${#names[@]}"
+    num_w="${#total}"
+    {
+      echo "$header_title"
+      echo ""
+      if (( include_global == 1 )); then
+        _print_numbered_item "$num_w" 0 "All clients (global)"
+      fi
+      for idx in "${!names[@]}"; do
+        st_lbl="${lan_compact[${names[$idx]}]:-WAN-only}"
+        printf -v row_lbl '%-*s  %s' "$max_base_w" "${base_labels[$idx]}" "$st_lbl"
+        _print_numbered_item "$num_w" "$((idx + 1))" "$row_lbl"
+      done
+    } > "$tmp_list"
+
+    _get_term_size term_rows term_cols
+    div_w="$term_cols"
+    (( div_w <= 0 )) && div_w=60
+    printf -v divider '%*s' "$div_w" ''
+    divider="${divider// /─}"
+
+    if (( has_result == 1 && term_rows > 0 )); then
+      {
+        cat "$tmp_list"
+        echo ""
+        printf '%s\n' "$divider"
+        cat "$tmp_out"
+        echo ""
+        printf '%s\n' "$prompt_msg"
+      } > "$tmp_check"
+      total_wrapped=$(_count_wrapped_lines "$term_cols" "$tmp_check")
+      if (( total_wrapped > term_rows )); then
+        if (( is_new_result == 1 )); then
+          if ! _lan_show_standalone_result "$fallback_title" "$tmp_out"; then
+            _lan_loop_cleanup
+            return 1
+          fi
+          is_new_result=0
+        fi
+        has_result=0
+      fi
+    fi
+
+    _redraw_alt_screen
+    cat "$tmp_list"
+    if (( has_result == 1 )); then
+      echo ""
+      echo "$divider"
       cat "$tmp_out"
     fi
     echo ""
+    is_new_result=0
 
     selected=""
     while true; do
       pick=""
-      if ! read -e -r -p "Select client to inspect (Enter to return): " pick; then
+      if ! read -e -r -p "$prompt_msg" pick; then
         echo ""
-        rm -f "$tmp_out" 2>/dev/null || true
-        _unregister_cleanup "$tmp_out"
+        _lan_loop_cleanup
         return 0
       fi
       pick="${pick#"${pick%%[![:space:]]*}"}"
       pick="${pick%"${pick##*[![:space:]]}"}"
       if [[ -z "$pick" ]]; then
-        rm -f "$tmp_out" 2>/dev/null || true
-        _unregister_cleanup "$tmp_out"
+        _lan_loop_cleanup
         return 0
       fi
       if [[ "$pick" =~ ^[0-9]+$ ]]; then
         idx=$((10#$pick))
+        if (( include_global == 1 && idx == 0 )); then
+          selected="@all"
+          break
+        fi
         if (( idx >= 1 && idx <= ${#names[@]} )); then
           selected="${names[$((idx - 1))]}"
           break
@@ -2649,86 +2777,199 @@ _lan_inspect_clients_loop() {
       err "Invalid client selection '${pick}'."
     done
 
-    if [[ -z "${NO_COLOR:-}" ]]; then
-      FORCE_COLOR=1 "$0" -lan "$selected" >"$tmp_out" 2>&1 || true
-    else
-      "$0" -lan "$selected" >"$tmp_out" 2>&1 || true
-    fi
-
-    term_rows=0
-    term_cols=80
-    if [[ -t 1 ]]; then
-      read -r term_rows term_cols < <(stty size 2>/dev/null) || true
-    fi
-    if (( term_rows <= 0 )); then
-      term_rows="${LINES:-0}"
-      [[ "$term_rows" =~ ^[0-9]+$ ]] || term_rows=0
-    fi
-    if (( term_cols <= 0 )); then
-      term_cols="${COLUMNS:-80}"
-      [[ "$term_cols" =~ ^[0-9]+$ ]] || term_cols=80
-    fi
-
-    detail_lines=$(wc -l < "$tmp_out" 2>/dev/null || echo 0)
-    detail_lines="${detail_lines//[[:space:]]/}"
-    [[ "$detail_lines" =~ ^[0-9]+$ ]] || detail_lines=0
-    combined_height=$(( ${#names[@]} + detail_lines + 6 ))
-
-    if (( term_rows == 0 || combined_height <= term_rows )); then
-      has_inline=1
-    else
-      has_inline=0
-      _redraw_alt_screen
-      tmp_page=$(mktemp "${TMPDIR:-/tmp}/piawg-lan-inspect-page.XXXXXX") || tmp_page=""
-      if [[ -n "$tmp_page" ]]; then
-        _register_cleanup "$tmp_page"
+    case "$mode" in
+      inspect)
+        _lan_run_subcmd_capture "$tmp_out" -lan "$selected"
+        has_result=1
+        is_new_result=1
+        ;;
+      full)
+        _lan_run_subcmd_capture "$tmp_out" -lan -full "$selected"
+        has_result=1
+        is_new_result=1
+        ;;
+      reset)
+        _lan_run_subcmd_capture "$tmp_out" -lan -reset "$selected"
+        has_result=1
+        is_new_result=1
+        ;;
+      allow)
+        local -a cur_t=() t_arr=()
+        if [[ "$selected" == "@all" ]]; then
+          mapfile -t cur_t < <(run_lan_engine global-targets)
+        else
+          mapfile -t cur_t < <(run_lan_engine client-targets "$selected")
+        fi
         {
-          echo "::: Client Details :::"
-          echo ""
-          cat "$tmp_out"
-        } > "$tmp_page"
-        page_rc=0
-        if (( _ALT_SCREEN_ACTIVE == 1 )) && command -v python3 >/dev/null 2>&1; then
-          _page_file_if_tall "$tmp_page" || page_rc=$?
-        fi
-        if (( page_rc != 2 )); then
-          cat "$tmp_page"
-          if (( _ALT_SCREEN_ACTIVE == 1 )); then
+          if [[ "$selected" == "@all" ]]; then
+            echo "::: Allow Global LAN Target(s) (All Clients) :::"
+          else
+            echo "::: Allow LAN Target(s) for ${selected} :::"
+          fi
+          if (( ${#cur_t[@]} == 1 )) && [[ "${cur_t[0]}" == "__FULL__" ]]; then
+            echo "Current access: full LAN (reset client first to allow specific targets)"
+          elif (( ${#cur_t[@]} == 0 )); then
+            echo "Current allowed targets: none"
+          else
+            echo "Current allowed targets:"
+            cur_total="${#cur_t[@]}"
+            cur_w="${#cur_total}"
+            for ti in "${!cur_t[@]}"; do
+              _print_numbered_item "$cur_w" "$((ti + 1))" "${cur_t[$ti]}"
+            done
+          fi
+        } > "$tmp_step2"
+        step2_prompt="Enter target(s) (e.g. 192.168.1.50, 192.168.2.0/24, 192.168.1.50:8096/tcp; Enter to cancel): "
+        _get_term_size term_rows term_cols
+        div_w="$term_cols"
+        (( div_w <= 0 )) && div_w=60
+        printf -v divider '%*s' "$div_w" ''
+        divider="${divider// /─}"
+        local step2_inline=1
+        if (( term_rows > 0 )); then
+          {
+            cat "$tmp_list"
             echo ""
-            _pause=""
-            if ! read -e -r -p "Press Enter to return to client list..." _pause; then
-              echo ""
-              rm -f "$tmp_page" "$tmp_out" 2>/dev/null || true
-              _unregister_cleanup "$tmp_page"
-              _unregister_cleanup "$tmp_out"
-              return 1
-            fi
+            printf '%s\n' "$divider"
+            cat "$tmp_step2"
+            echo ""
+            printf '%s\n' "$step2_prompt"
+          } > "$tmp_check"
+          total_wrapped=$(_count_wrapped_lines "$term_cols" "$tmp_check")
+          if (( total_wrapped > term_rows )); then
+            step2_inline=0
           fi
         fi
-        rm -f "$tmp_page" 2>/dev/null || true
-        _unregister_cleanup "$tmp_page"
-      else
-        echo "::: Client Details :::"
+        _redraw_alt_screen
+        if (( step2_inline == 1 )); then
+          cat "$tmp_list"
+          echo ""
+          echo "$divider"
+          cat "$tmp_step2"
+        else
+          cat "$tmp_step2"
+        fi
         echo ""
-        cat "$tmp_out"
-        if (( _ALT_SCREEN_ACTIVE == 1 )); then
+        raw_line=""
+        if ! read -e -r -p "$step2_prompt" raw_line; then
           echo ""
-          _pause=""
-          if ! read -e -r -p "Press Enter to return to client list..." _pause; then
+          raw_line=""
+        fi
+        raw_line="${raw_line//,/ }"
+        read -ra t_arr <<< "$raw_line"
+        if (( ${#t_arr[@]} == 0 )); then
+          has_result=0
+          is_new_result=0
+        elif [[ "$selected" == "@all" ]]; then
+          _lan_run_subcmd_capture "$tmp_out" -lan -allow -all "${t_arr[@]}"
+          has_result=1
+          is_new_result=1
+        else
+          _lan_run_subcmd_capture "$tmp_out" -lan -allow "$selected" "${t_arr[@]}"
+          has_result=1
+          is_new_result=1
+        fi
+        ;;
+      deny)
+        local -a cur_t=() t_arr=() mapped_t=()
+        if [[ "$selected" == "@all" ]]; then
+          cur_t=("${glob_t[@]}")
+        else
+          mapfile -t cur_t < <(run_lan_engine client-targets "$selected")
+        fi
+        if (( ${#cur_t[@]} == 1 )) && [[ "${cur_t[0]}" == "__FULL__" ]]; then
+          printf '::: Error: %s currently has full LAN access. Run "piawg -lan -reset %s" first to allow only specific IPs or ports.\n' "$selected" "$selected" > "$tmp_out"
+          has_result=1
+          is_new_result=1
+          continue
+        elif (( ${#cur_t[@]} == 0 )); then
+          printf '::: %s has no whitelisted LAN targets (currently WAN-only).\n' "$selected" > "$tmp_out"
+          has_result=1
+          is_new_result=1
+          continue
+        fi
+        {
+          if [[ "$selected" == "@all" ]]; then
+            echo "::: Current global allowed targets (all clients) :::"
+          else
+            echo "::: Current allowed targets for ${selected} :::"
+          fi
+          echo ""
+          cur_total="${#cur_t[@]}"
+          cur_w="${#cur_total}"
+          for ti in "${!cur_t[@]}"; do
+            _print_numbered_item "$cur_w" "$((ti + 1))" "${cur_t[$ti]}"
+          done
+        } > "$tmp_step2"
+        step2_prompt="Enter target number(s) or value(s) to remove (Enter to cancel): "
+        _get_term_size term_rows term_cols
+        div_w="$term_cols"
+        (( div_w <= 0 )) && div_w=60
+        printf -v divider '%*s' "$div_w" ''
+        divider="${divider// /─}"
+        local step2_inline=1
+        if (( term_rows > 0 )); then
+          {
+            cat "$tmp_list"
             echo ""
-            rm -f "$tmp_out" 2>/dev/null || true
-            _unregister_cleanup "$tmp_out"
-            return 1
+            printf '%s\n' "$divider"
+            cat "$tmp_step2"
+            echo ""
+            printf '%s\n' "$step2_prompt"
+          } > "$tmp_check"
+          total_wrapped=$(_count_wrapped_lines "$term_cols" "$tmp_check")
+          if (( total_wrapped > term_rows )); then
+            step2_inline=0
           fi
         fi
-      fi
-    fi
+        _redraw_alt_screen
+        if (( step2_inline == 1 )); then
+          cat "$tmp_list"
+          echo ""
+          echo "$divider"
+          cat "$tmp_step2"
+        else
+          cat "$tmp_step2"
+        fi
+        echo ""
+        raw_line=""
+        if ! read -e -r -p "$step2_prompt" raw_line; then
+          echo ""
+          raw_line=""
+        fi
+        raw_line="${raw_line//,/ }"
+        read -ra t_arr <<< "$raw_line"
+        if (( ${#t_arr[@]} == 0 )); then
+          has_result=0
+          is_new_result=0
+        else
+          for tok in "${t_arr[@]}"; do
+            if [[ "$tok" =~ ^[0-9]+$ ]]; then
+              tidx=$((10#$tok))
+              if (( tidx >= 1 && tidx <= ${#cur_t[@]} )); then
+                mapped_t+=("${cur_t[$((tidx - 1))]}")
+              else
+                mapped_t+=("$tok")
+              fi
+            else
+              mapped_t+=("$tok")
+            fi
+          done
+          if [[ "$selected" == "@all" ]]; then
+            _lan_run_subcmd_capture "$tmp_out" -lan -deny -all "${mapped_t[@]}"
+          else
+            _lan_run_subcmd_capture "$tmp_out" -lan -deny "$selected" "${mapped_t[@]}"
+          fi
+          has_result=1
+          is_new_result=1
+        fi
+        ;;
+    esac
   done
 }
 
 cmd_lan_interactive() {
-  local choice="" chosen_client="" raw_line="" pol_pick="" pick_rc=0
-  local -a t_arr=()
+  local choice="" pol_pick=""
 
   _enter_alt_screen
 
@@ -2779,133 +3020,34 @@ LAN_MENU
         _run_submenu_output run_lan_engine overview || { _leave_alt_screen; return 0; }
         ;;
       2)
-        _lan_inspect_clients_loop || { _leave_alt_screen; return 0; }
+        _lan_clients_action_loop "inspect" \
+          "::: Inspect Client Details :::" \
+          "Select client to inspect (Enter to return): " \
+          "::: Client Details :::" || { _leave_alt_screen; return 0; }
         ;;
       3)
-        pick_rc=0
-        _lan_pick_single_client chosen_client "Select client for full LAN access (Enter to cancel): " 0 "::: Grant Full LAN Access :::" || pick_rc=$?
-        if (( pick_rc == 0 )); then
-          _redraw_alt_screen
-          _run_submenu_output "$0" -lan -full "$chosen_client" || { _leave_alt_screen; return 0; }
-        elif (( pick_rc == 2 )); then
-          _submenu_pause || { _leave_alt_screen; return 0; }
-        fi
+        _lan_clients_action_loop "full" \
+          "::: Grant Full LAN Access :::" \
+          "Select client for full LAN access (Enter to return): " \
+          "::: Grant Full LAN Access :::" || { _leave_alt_screen; return 0; }
         ;;
       4)
-        pick_rc=0
-        _lan_pick_single_client chosen_client "Select client to add allowed LAN target(s) (Enter to cancel): " 1 "::: Allow Specific LAN Target :::" || pick_rc=$?
-        if (( pick_rc == 0 )); then
-          _redraw_alt_screen
-          if [[ "$chosen_client" == "@all" ]]; then
-            echo "::: Allow Global LAN Target(s) (All Clients) :::"
-          else
-            echo "::: Allow LAN Target(s) for ${chosen_client} :::"
-          fi
-          echo ""
-          raw_line=""
-          if ! read -e -r -p "Enter target(s) (e.g. 192.168.1.50, 192.168.2.0/24, 192.168.1.50:8096/tcp; Enter to cancel): " raw_line; then
-            echo ""
-            raw_line=""
-          fi
-          raw_line="${raw_line//,/ }"
-          read -ra t_arr <<< "$raw_line"
-          if (( ${#t_arr[@]} == 0 )); then
-            if (( _ALT_SCREEN_ACTIVE == 0 )); then
-              echo "::: Cancelled."
-            fi
-          elif [[ "$chosen_client" == "@all" ]]; then
-            _redraw_alt_screen
-            _run_submenu_output "$0" -lan -allow -all "${t_arr[@]}" || { _leave_alt_screen; return 0; }
-          else
-            _redraw_alt_screen
-            _run_submenu_output "$0" -lan -allow "$chosen_client" "${t_arr[@]}" || { _leave_alt_screen; return 0; }
-          fi
-        elif (( pick_rc == 2 )); then
-          _submenu_pause || { _leave_alt_screen; return 0; }
-        fi
+        _lan_clients_action_loop "allow" \
+          "::: Allow Specific LAN Target :::" \
+          "Select client to add allowed LAN target(s) (Enter to return): " \
+          "::: Allow Specific LAN Target :::" || { _leave_alt_screen; return 0; }
         ;;
       5)
-        local -a glob_t=()
-        local has_global=0
-        mapfile -t glob_t < <(run_lan_engine global-targets)
-        (( ${#glob_t[@]} > 0 )) && has_global=1
-        pick_rc=0
-        _lan_pick_single_client chosen_client "Select client to remove LAN target(s) (Enter to cancel): " "$has_global" "::: Remove Allowed LAN Target :::" || pick_rc=$?
-        if (( pick_rc == 0 )); then
-          local -a cur_t=()
-          if [[ "$chosen_client" == "@all" ]]; then
-            cur_t=("${glob_t[@]}")
-          else
-            mapfile -t cur_t < <(run_lan_engine client-targets "$chosen_client")
-          fi
-          if (( ${#cur_t[@]} == 1 )) && [[ "${cur_t[0]}" == "__FULL__" ]]; then
-            _redraw_alt_screen
-            err "${chosen_client} currently has full LAN access. Run \"piawg -lan -reset ${chosen_client}\" first to allow only specific IPs or ports."
-            _submenu_pause || { _leave_alt_screen; return 0; }
-          elif (( ${#cur_t[@]} == 0 )); then
-            _redraw_alt_screen
-            echo "::: ${chosen_client} has no whitelisted LAN targets (currently WAN-only)."
-            _submenu_pause || { _leave_alt_screen; return 0; }
-          else
-            _redraw_alt_screen
-            if [[ "$chosen_client" == "@all" ]]; then
-              echo "::: Current global allowed targets (all clients) :::"
-            else
-              echo "::: Current allowed targets for ${chosen_client} :::"
-            fi
-            echo ""
-            local ti cur_total="${#cur_t[@]}" cur_w
-            cur_w="${#cur_total}"
-            for ti in "${!cur_t[@]}"; do
-              _print_numbered_item "$cur_w" "$((ti + 1))" "${cur_t[$ti]}"
-            done
-            echo ""
-            raw_line=""
-            if ! read -e -r -p "Enter target number(s) or value(s) to remove (Enter to cancel): " raw_line; then
-              echo ""
-              raw_line=""
-            fi
-            raw_line="${raw_line//,/ }"
-            read -ra t_arr <<< "$raw_line"
-            if (( ${#t_arr[@]} == 0 )); then
-              if (( _ALT_SCREEN_ACTIVE == 0 )); then
-                echo "::: Cancelled."
-              fi
-            else
-              local -a mapped_t=() tok tidx
-              for tok in "${t_arr[@]}"; do
-                if [[ "$tok" =~ ^[0-9]+$ ]]; then
-                  tidx=$((10#$tok))
-                  if (( tidx >= 1 && tidx <= ${#cur_t[@]} )); then
-                    mapped_t+=("${cur_t[$((tidx - 1))]}")
-                  else
-                    mapped_t+=("$tok")
-                  fi
-                else
-                  mapped_t+=("$tok")
-                fi
-              done
-              _redraw_alt_screen
-              if [[ "$chosen_client" == "@all" ]]; then
-                _run_submenu_output "$0" -lan -deny -all "${mapped_t[@]}" || { _leave_alt_screen; return 0; }
-              else
-                _run_submenu_output "$0" -lan -deny "$chosen_client" "${mapped_t[@]}" || { _leave_alt_screen; return 0; }
-              fi
-            fi
-          fi
-        elif (( pick_rc == 2 )); then
-          _submenu_pause || { _leave_alt_screen; return 0; }
-        fi
+        _lan_clients_action_loop "deny" \
+          "::: Remove Allowed LAN Target :::" \
+          "Select client to remove LAN target(s) (Enter to return): " \
+          "::: Remove Allowed LAN Target :::" || { _leave_alt_screen; return 0; }
         ;;
       6)
-        pick_rc=0
-        _lan_pick_single_client chosen_client "Select client to reset to WAN-only (Enter to cancel): " 0 "::: Reset Client to WAN-Only :::" || pick_rc=$?
-        if (( pick_rc == 0 )); then
-          _redraw_alt_screen
-          _run_submenu_output "$0" -lan -reset "$chosen_client" || { _leave_alt_screen; return 0; }
-        elif (( pick_rc == 2 )); then
-          _submenu_pause || { _leave_alt_screen; return 0; }
-        fi
+        _lan_clients_action_loop "reset" \
+          "::: Reset Client to WAN-Only :::" \
+          "Select client to reset to WAN-only (Enter to return): " \
+          "::: Reset Client to WAN-Only :::" || { _leave_alt_screen; return 0; }
         ;;
       7)
         _redraw_alt_screen
@@ -2914,32 +3056,36 @@ LAN_MENU
         echo "  1) deny  — Zero Trust WAN-only by default (enforces saved rules)"
         echo "  2) allow — Pause LAN isolation globally (preserves saved rules)"
         echo ""
-        pol_pick=""
-        if ! read -e -r -p "Select default policy [1-2, Enter to cancel]: " pol_pick; then
-          echo ""
+        while true; do
           pol_pick=""
-        fi
-        pol_pick="${pol_pick//[[:space:]]/}"
-        case "${pol_pick,,}" in
-          "")
-            if (( _ALT_SCREEN_ACTIVE == 0 )); then
-              echo "::: Cancelled."
-            fi
-            ;;
-          1|deny)
-            _redraw_alt_screen
-            _PIAWG_ALT_SCREEN_INHERITED="$_ALT_SCREEN_ACTIVE" "$0" -lan -default deny || true
-            _submenu_pause || { _leave_alt_screen; return 0; }
-            ;;
-          2|allow)
-            _redraw_alt_screen
-            _run_submenu_output "$0" -lan -default allow || { _leave_alt_screen; return 0; }
-            ;;
-          *)
-            err "Invalid policy selection '${pol_pick}'."
-            _submenu_pause || { _leave_alt_screen; return 0; }
-            ;;
-        esac
+          if ! read -e -r -p "Select default policy (1-2, Enter to cancel): " pol_pick; then
+            echo ""
+            pol_pick=""
+          fi
+          pol_pick="${pol_pick//[[:space:]]/}"
+          case "${pol_pick,,}" in
+            "")
+              if (( _ALT_SCREEN_ACTIVE == 0 )); then
+                echo "::: Cancelled."
+              fi
+              break
+              ;;
+            1|deny)
+              _redraw_alt_screen
+              _PIAWG_ALT_SCREEN_INHERITED="$_ALT_SCREEN_ACTIVE" "$0" -lan -default deny || true
+              _submenu_pause || { _leave_alt_screen; return 0; }
+              break
+              ;;
+            2|allow)
+              _redraw_alt_screen
+              _run_submenu_output "$0" -lan -default allow || { _leave_alt_screen; return 0; }
+              break
+              ;;
+            *)
+              err "Invalid policy selection '${pol_pick}'."
+              ;;
+          esac
+        done
         ;;
     esac
   done
@@ -4854,60 +5000,74 @@ PY
 
   echo "::: Available Backups (${target_dir}) :::"
   echo ""
-  local idx=1 total_bk="${#backup_rows[@]}" bk_w
+  local idx=1 total_bk="${#backup_rows[@]}" bk_w row_label=""
   bk_w="${#total_bk}"
   for row in "${backup_rows[@]}"; do
     IFS=$'\t' read -r bfile btime bsize <<< "$row"
-    printf "  [%*d] %-36s  %-32s  %s\n" "$bk_w" "$idx" "$bfile" "$btime" "$bsize"
+    printf -v row_label '%-36s  %-32s  %s' "$bfile" "$btime" "$bsize"
+    _print_numbered_item "$bk_w" "$idx" "$row_label"
     idx=$((idx + 1))
   done
 
+  local chosen_name="" interactive_pick=0
   if [[ -z "$selection" ]]; then
     if [[ ! -t 0 ]]; then
       err "No backup specified in non-interactive mode. Pass a backup number or filename."
       exit 1
     fi
+    interactive_pick=1
     echo ""
-    if ! read -e -r -p "Select backup number to restore (1-${#backup_files[@]}, Enter to cancel): " selection; then
-      echo ""
-      (( _ALT_SCREEN_ACTIVE == 0 )) && echo "::: Restore cancelled."
-      _mark_menu_cancelled
-      exit 0
-    fi
-    selection="${selection#"${selection%%[![:space:]]*}"}"
-    selection="${selection%"${selection##*[![:space:]]}"}"
-    if [[ -z "$selection" ]]; then
-      (( _ALT_SCREEN_ACTIVE == 0 )) && echo "::: Restore cancelled."
-      _mark_menu_cancelled
-      exit 0
-    fi
   fi
 
-  local chosen_name=""
-  if [[ "$selection" =~ ^[0-9]+$ ]]; then
-    local num=$((10#$selection))
-    if (( num < 1 || num > ${#backup_files[@]} )); then
-      err "Invalid backup number '${selection}'. Choose between 1 and ${#backup_files[@]}."
-      exit 1
-    fi
-    chosen_name="${backup_files[$((num - 1))]}"
-  else
-    if [[ "$selection" == */* || "$selection" == *".."* ]]; then
-      err "Invalid backup filename '${selection}'. Specify a filename inside '${target_dir}' without path separators."
-      exit 1
-    fi
-    local f
-    for f in "${backup_files[@]}"; do
-      if [[ "$f" == "$selection" ]]; then
-        chosen_name="$f"
-        break
+  while true; do
+    if (( interactive_pick == 1 )); then
+      selection=""
+      if ! read -e -r -p "Select backup number to restore (1-${#backup_files[@]}, Enter to cancel): " selection; then
+        echo ""
+        (( _ALT_SCREEN_ACTIVE == 0 )) && echo "::: Restore cancelled."
+        _mark_menu_cancelled
+        exit 0
       fi
-    done
-    if [[ -z "$chosen_name" ]]; then
-      err "Backup '${selection}' not found in '${target_dir}'."
-      exit 1
+      selection="${selection#"${selection%%[![:space:]]*}"}"
+      selection="${selection%"${selection##*[![:space:]]}"}"
+      if [[ -z "$selection" ]]; then
+        (( _ALT_SCREEN_ACTIVE == 0 )) && echo "::: Restore cancelled."
+        _mark_menu_cancelled
+        exit 0
+      fi
     fi
-  fi
+
+    chosen_name=""
+    if [[ "$selection" =~ ^[0-9]+$ ]]; then
+      local num=$((10#$selection))
+      if (( num < 1 || num > ${#backup_files[@]} )); then
+        err "Invalid backup number '${selection}'. Choose between 1 and ${#backup_files[@]}."
+        (( interactive_pick == 1 )) && continue
+        exit 1
+      fi
+      chosen_name="${backup_files[$((num - 1))]}"
+      break
+    else
+      if [[ "$selection" == */* || "$selection" == *".."* ]]; then
+        err "Invalid backup filename '${selection}'. Specify a filename inside '${target_dir}' without path separators."
+        (( interactive_pick == 1 )) && continue
+        exit 1
+      fi
+      local f
+      for f in "${backup_files[@]}"; do
+        if [[ "$f" == "$selection" ]]; then
+          chosen_name="$f"
+          break
+        fi
+      done
+      if [[ -z "$chosen_name" ]]; then
+        err "Backup '${selection}' not found in '${target_dir}'."
+        (( interactive_pick == 1 )) && continue
+        exit 1
+      fi
+      break
+    fi
+  done
 
   local archive_path="${target_dir}/${chosen_name}"
   if [[ -L "$archive_path" || ! -f "$archive_path" ]]; then
@@ -5887,6 +6047,7 @@ PY
     fi
     if [[ ! "$confirm" =~ ^[Yy]([Ee][Ss])?$ ]]; then
       echo "::: Restore cancelled."
+      _mark_menu_cancelled
       exit 0
     fi
   fi
@@ -6944,7 +7105,7 @@ cmd_sync() {
     _print_numbered_item "$num_w" 0 "All eligible clients (${total})"
     for (( idx = 0; idx < total; idx++ )); do
       if [[ "${elig_statuses[idx]}" == "disabled" ]]; then
-        _print_numbered_item "$num_w" "$((idx + 1))" "${elig_names[idx]} (${elig_ips[idx]}, disabled)"
+        _print_numbered_item "$num_w" "$((idx + 1))" "${elig_names[idx]} (${elig_ips[idx]}) [disabled]"
       else
         _print_numbered_item "$num_w" "$((idx + 1))" "${elig_names[idx]} (${elig_ips[idx]})"
       fi
@@ -6952,22 +7113,31 @@ cmd_sync() {
     echo ""
 
     local choice=""
-    read -erp "Select client number (0 for all, Enter to cancel): " choice || choice=""
-    choice="${choice//[[:space:]]/}"
-    if [[ -z "$choice" ]]; then
-      (( _ALT_SCREEN_ACTIVE == 0 )) && echo "::: Cancelled."
-      _mark_menu_cancelled
-      return 0
-    fi
-    if [[ ! "$choice" =~ ^[0-9]+$ ]] || (( 10#$choice > total )); then
-      err "Invalid selection '${choice}'."
-      exit 1
-    fi
-    if (( 10#$choice == 0 )); then
-      sync_all=1
-    else
-      target_client="${elig_names[$((10#$choice - 1))]}"
-    fi
+    while true; do
+      choice=""
+      if ! read -erp "Select client number (0 for all, Enter to cancel): " choice; then
+        [[ -t 0 ]] && echo ""
+        (( _ALT_SCREEN_ACTIVE == 0 )) && echo "::: Cancelled."
+        _mark_menu_cancelled
+        return 0
+      fi
+      choice="${choice//[[:space:]]/}"
+      if [[ -z "$choice" ]]; then
+        (( _ALT_SCREEN_ACTIVE == 0 )) && echo "::: Cancelled."
+        _mark_menu_cancelled
+        return 0
+      fi
+      if [[ ! "$choice" =~ ^[0-9]+$ ]] || (( 10#$choice > total )); then
+        err "Invalid selection '${choice}'."
+        continue
+      fi
+      if (( 10#$choice == 0 )); then
+        sync_all=1
+      else
+        target_client="${elig_names[$((10#$choice - 1))]}"
+      fi
+      break
+    done
   fi
 
   if (( sync_all == 1 && dry_run == 0 && assume_yes == 0 )); then
@@ -7581,47 +7751,47 @@ OBFS_HELP
     if [[ "$current_profile" == "wg" ]]; then
       prompt_range="1-2"
     fi
-    if ! read -e -r -p "Select option [${prompt_range}, Enter to cancel]: " choice; then
-      echo ""
-      (( _ALT_SCREEN_ACTIVE == 0 )) && echo "::: Operation cancelled."
-      _mark_menu_cancelled
-      exit 0
-    fi
-    choice="${choice//[[:space:]]/}"
-    if [[ "$current_profile" == "wg" ]]; then
-      case "$choice" in
-        1|2.0)  mode="2.0" ;;
-        2|3.1)  mode="3.1" ;;
-        rotate)
-          err "Cannot rotate obfuscation parameters in 'wg' (Native WireGuard) mode — there are no obfuscation parameters to rotate. Switch to '2.0' or '3.1' first."
-          exit 1
-          ;;
-        "")
-          (( _ALT_SCREEN_ACTIVE == 0 )) && echo "::: Operation cancelled."
-          _mark_menu_cancelled
-          exit 0
-          ;;
-        *)
-          err "Invalid selection '${choice}'. Choose 1-2 (2.0, 3.1)."
-          exit 1
-          ;;
-      esac
-    else
-      case "$choice" in
-        1|2.0)    mode="2.0" ;;
-        2|3.1)    mode="3.1" ;;
-        3|rotate) mode="rotate" ;;
-        "")
-          (( _ALT_SCREEN_ACTIVE == 0 )) && echo "::: Operation cancelled."
-          _mark_menu_cancelled
-          exit 0
-          ;;
-        *)
-          err "Invalid selection '${choice}'. Choose 1-3 (2.0, 3.1, rotate)."
-          exit 1
-          ;;
-      esac
-    fi
+    while true; do
+      choice=""
+      if ! read -e -r -p "Select option (${prompt_range}, Enter to cancel): " choice; then
+        echo ""
+        (( _ALT_SCREEN_ACTIVE == 0 )) && echo "::: Operation cancelled."
+        _mark_menu_cancelled
+        exit 0
+      fi
+      choice="${choice//[[:space:]]/}"
+      if [[ "$current_profile" == "wg" ]]; then
+        case "$choice" in
+          1|2.0)  mode="2.0"; break ;;
+          2|3.1)  mode="3.1"; break ;;
+          rotate)
+            err "Cannot rotate obfuscation parameters in 'wg' (Native WireGuard) mode — there are no obfuscation parameters to rotate. Switch to '2.0' or '3.1' first."
+            ;;
+          "")
+            (( _ALT_SCREEN_ACTIVE == 0 )) && echo "::: Operation cancelled."
+            _mark_menu_cancelled
+            exit 0
+            ;;
+          *)
+            err "Invalid selection '${choice}'. Choose 1-2 (2.0, 3.1)."
+            ;;
+        esac
+      else
+        case "$choice" in
+          1|2.0)    mode="2.0"; break ;;
+          2|3.1)    mode="3.1"; break ;;
+          3|rotate) mode="rotate"; break ;;
+          "")
+            (( _ALT_SCREEN_ACTIVE == 0 )) && echo "::: Operation cancelled."
+            _mark_menu_cancelled
+            exit 0
+            ;;
+          *)
+            err "Invalid selection '${choice}'. Choose 1-3 (2.0, 3.1, rotate)."
+            ;;
+        esac
+      fi
+    done
   fi
 
   if [[ "$mode" == "rotate" ]]; then
@@ -7653,10 +7823,12 @@ OBFS_HELP
     if ! read -e -r -p "Proceed with backup, config update, and interface rebuild? [y/N]: " confirm; then
       echo ""
       echo "::: Operation cancelled."
+      _mark_menu_cancelled
       exit 0
     fi
     if [[ ! "$confirm" =~ ^[Yy]([Ee][Ss])?$ ]]; then
       echo "::: Operation cancelled."
+      _mark_menu_cancelled
       exit 0
     fi
   elif (( client_count == 0 && assume_yes == 0 )) && [[ -t 0 ]]; then
@@ -7664,10 +7836,12 @@ OBFS_HELP
     if ! read -e -r -p "No existing clients found. Proceed to apply '${target_profile}'? [y/N]: " confirm; then
       echo ""
       echo "::: Operation cancelled."
+      _mark_menu_cancelled
       exit 0
     fi
     if [[ ! "$confirm" =~ ^[Yy]([Ee][Ss])?$ ]]; then
       echo "::: Operation cancelled."
+      _mark_menu_cancelled
       exit 0
     fi
   fi
@@ -7794,7 +7968,7 @@ cmd_off() {
 
     if (( assume_yes == 0 )); then
       confirm=""
-      if ! read -erp "Confirm you want to disable ${dev}? [y/N] " confirm && [[ -z "$confirm" ]]; then
+      if ! read -erp "Confirm you want to disable ${dev}? [y/N]: " confirm && [[ -z "$confirm" ]]; then
         [[ -t 0 ]] && echo ""
       fi
       if [[ ! "$confirm" =~ ^[Yy]$ ]]; then
@@ -7884,7 +8058,7 @@ cmd_on() {
 
     if (( assume_yes == 0 )); then
       confirm=""
-      if ! read -erp "Confirm you want to enable ${dev}? [y/N] " confirm && [[ -z "$confirm" ]]; then
+      if ! read -erp "Confirm you want to enable ${dev}? [y/N]: " confirm && [[ -z "$confirm" ]]; then
         [[ -t 0 ]] && echo ""
       fi
       if [[ ! "$confirm" =~ ^[Yy]$ ]]; then
@@ -7981,7 +8155,7 @@ cmd_remove() {
 
     if (( assume_yes == 0 )); then
       confirm=""
-      if ! read -erp "Do you really want to delete ${dev}? [y/N] " confirm && [[ -z "$confirm" ]]; then
+      if ! read -erp "Do you really want to delete ${dev}? [y/N]: " confirm && [[ -z "$confirm" ]]; then
         [[ -t 0 ]] && echo ""
       fi
       if [[ ! "$confirm" =~ ^[Yy]$ ]]; then
@@ -8019,61 +8193,79 @@ cmd_remove() {
 }
 
 cmd_menu_stat_graphs() {
-  local -n _out_args="$1"
-  local -a clients=() labels=()
-  local status name pub ip tag pick idx total num_w
-  _out_args=()
-
-  if [[ -f "$CONF" ]]; then
-    while IFS=$'\t' read -r status name pub ip; do
-      [[ -z "$name" ]] && continue
-      clients+=("$name")
-      tag=""
-      [[ "$status" == "disabled" ]] && tag=" [disabled]"
-      if [[ -n "$ip" ]]; then
-        labels+=("${name} (${ip})${tag}")
-      else
-        labels+=("${name}${tag}")
-      fi
-    done < <(parse_peers_sorted)
-  fi
-
-  if (( _ALT_SCREEN_ACTIVE == 0 )); then
-    echo ""
-  fi
-  echo "::: Traffic Graphs Target :::"
-  echo ""
-  total="${#clients[@]}"
-  num_w="${#total}"
-  _print_numbered_item "$num_w" 0 "Server total (${IFACE})"
-  for idx in "${!clients[@]}"; do
-    _print_numbered_item "$num_w" "$((idx + 1))" "${labels[$idx]}"
-  done
-  echo ""
+  local status name pub ip tag pick idx total num_w target run_rc _pause
 
   while true; do
-    pick=""
-    if ! read -e -r -p "Select target (0 for ${IFACE}, Enter to cancel): " pick; then
+    local -a clients=() labels=()
+    if [[ -f "$CONF" ]]; then
+      while IFS=$'\t' read -r status name pub ip; do
+        [[ -z "$name" ]] && continue
+        clients+=("$name")
+        tag=""
+        [[ "$status" == "disabled" ]] && tag=" [disabled]"
+        if [[ -n "$ip" ]]; then
+          labels+=("${name} (${ip})${tag}")
+        else
+          labels+=("${name}${tag}")
+        fi
+      done < <(parse_peers_sorted)
+    fi
+
+    _redraw_alt_screen
+    if (( _ALT_SCREEN_ACTIVE == 0 )); then
       echo ""
-      (( _ALT_SCREEN_ACTIVE == 0 )) && echo "::: Cancelled."
-      return 1
     fi
-    pick="${pick//[[:space:]]/}"
-    if [[ -z "$pick" ]]; then
-      (( _ALT_SCREEN_ACTIVE == 0 )) && echo "::: Cancelled."
-      return 1
-    fi
-    if [[ "$pick" =~ ^[0-9]+$ ]]; then
-      idx=$((10#$pick))
-      if (( idx == 0 )); then
-        _out_args=(-stat "$IFACE")
-        return 0
-      elif (( idx >= 1 && idx <= ${#clients[@]} )); then
-        _out_args=(-stat "${clients[$((idx - 1))]}")
+    echo "::: Traffic Graphs Target :::"
+    echo ""
+    total="${#clients[@]}"
+    num_w="${#total}"
+    _print_numbered_item "$num_w" 0 "Server total (${IFACE})"
+    for idx in "${!clients[@]}"; do
+      _print_numbered_item "$num_w" "$((idx + 1))" "${labels[$idx]}"
+    done
+    echo ""
+
+    target=""
+    while true; do
+      pick=""
+      if ! read -e -r -p "Select target (0 for ${IFACE}, Enter to return): " pick; then
+        echo ""
+        return 1
+      fi
+      pick="${pick//[[:space:]]/}"
+      if [[ -z "$pick" ]]; then
         return 0
       fi
+      if [[ "$pick" =~ ^[0-9]+$ ]]; then
+        idx=$((10#$pick))
+        if (( idx == 0 )); then
+          target="$IFACE"
+          break
+        elif (( idx >= 1 && idx <= ${#clients[@]} )); then
+          target="${clients[$((idx - 1))]}"
+          break
+        fi
+      fi
+      err "Invalid selection."
+    done
+
+    _redraw_alt_screen
+    if (( _ALT_SCREEN_ACTIVE == 0 )); then
+      echo ""
     fi
-    err "Invalid selection."
+    run_rc=0
+    trap ':' INT
+    _run_menu_action 1 "" -stat "$target" || run_rc=$?
+    trap 'exit 130' INT
+
+    if (( run_rc != 2 )); then
+      echo ""
+      _pause=""
+      if ! read -e -r -p "Press Enter to return to target list..." _pause; then
+        echo ""
+        return 1
+      fi
+    fi
   done
 }
 
@@ -8470,9 +8662,9 @@ _run_menu_action() {
     if [[ -n "$tmp_out" ]]; then
       _register_cleanup "$tmp_out"
       if [[ -z "${NO_COLOR:-}" ]]; then
-        _PIAWG_ALT_SCREEN_INHERITED="$_ALT_SCREEN_ACTIVE" PIAWG_MENU_CANCEL_FILE="$cancel_file" FORCE_COLOR=1 "$0" "${cmd_args[@]}" >"$tmp_out" 2>&1 || true
+        _PIAWG_ALT_SCREEN_INHERITED="$_ALT_SCREEN_ACTIVE" _PIAWG_MENU_CANCEL_FILE="$cancel_file" FORCE_COLOR=1 "$0" "${cmd_args[@]}" >"$tmp_out" 2>&1 || true
       else
-        _PIAWG_ALT_SCREEN_INHERITED="$_ALT_SCREEN_ACTIVE" PIAWG_MENU_CANCEL_FILE="$cancel_file" "$0" "${cmd_args[@]}" >"$tmp_out" 2>&1 || true
+        _PIAWG_ALT_SCREEN_INHERITED="$_ALT_SCREEN_ACTIVE" _PIAWG_MENU_CANCEL_FILE="$cancel_file" "$0" "${cmd_args[@]}" >"$tmp_out" 2>&1 || true
       fi
       _page_file_if_tall "$tmp_out" || page_rc=$?
       if (( page_rc == 2 )); then
@@ -8487,7 +8679,7 @@ _run_menu_action() {
     fi
   fi
 
-  _PIAWG_ALT_SCREEN_INHERITED="$_ALT_SCREEN_ACTIVE" PIAWG_MENU_CANCEL_FILE="$cancel_file" "$0" "${cmd_args[@]}" || true
+  _PIAWG_ALT_SCREEN_INHERITED="$_ALT_SCREEN_ACTIVE" _PIAWG_MENU_CANCEL_FILE="$cancel_file" "$0" "${cmd_args[@]}" || true
   return 0
 }
 
@@ -8501,9 +8693,9 @@ cmd_menu() {
   trap 'exit 143' TERM
   _enter_alt_screen
 
-  cancel_file=$(mktemp "${TMPDIR:-/tmp}/piawg-menu-cancel.XXXXXX") || cancel_file=""
+  cancel_file=$(mktemp /tmp/piawg-menu-cancel.XXXXXX) || cancel_file=""
   if [[ -n "$cancel_file" ]]; then
-    rm -f "$cancel_file" 2>/dev/null || true
+    : > "$cancel_file" 2>/dev/null || true
     _register_cleanup "$cancel_file"
   fi
 
@@ -8570,12 +8762,12 @@ MENU
         9)  action_args=(-c); pageable=1 ;;
         10) action_args=(-stat); pageable=1 ;;
         11)
-          _redraw_alt_screen
-          if ! cmd_menu_stat_graphs action_args; then
-            (( _ALT_SCREEN_ACTIVE == 0 )) && echo ""
-            continue 2
+          if ! cmd_menu_stat_graphs; then
+            _leave_alt_screen
+            return 0
           fi
-          pageable=1
+          (( _ALT_SCREEN_ACTIVE == 0 )) && echo ""
+          continue 2
           ;;
         12) action_args=(-stat -live); need_pause=0 ;;
         13) action_args=(-d); pageable=1 ;;
@@ -8596,7 +8788,7 @@ MENU
     if (( _ALT_SCREEN_ACTIVE == 0 )); then
       echo ""
     fi
-    [[ -n "$cancel_file" ]] && rm -f "$cancel_file" 2>/dev/null || true
+    [[ -n "$cancel_file" ]] && : > "$cancel_file" 2>/dev/null || true
     run_rc=0
     trap ':' INT
     _run_menu_action "$pageable" "$cancel_file" "${action_args[@]}" || run_rc=$?
@@ -8604,8 +8796,8 @@ MENU
 
     if (( run_rc == 2 )); then
       need_pause=0
-    elif [[ -n "$cancel_file" && -f "$cancel_file" ]]; then
-      rm -f "$cancel_file" 2>/dev/null || true
+    elif [[ -n "$cancel_file" && -s "$cancel_file" ]]; then
+      : > "$cancel_file" 2>/dev/null || true
       need_pause=0
     fi
 

@@ -1499,16 +1499,17 @@ obfs_cancel_out=$(
 )
 echo "$obfs_cancel_out" | grep -q "1) 2.0" && echo "$obfs_cancel_out" | grep -q "2) 3.1" && echo "$obfs_cancel_out" | grep -q "3) rotate" || fail "interactive piawg -obfs menu missing expected 3 options"
 echo "$obfs_cancel_out" | grep -q "6.6.123+" || fail "interactive piawg -obfs menu missing 6.6.123+ UTR note"
-echo "$obfs_cancel_out" | grep -q "Enter to cancel" || fail "interactive piawg -obfs menu missing 'Enter to cancel' prompt"
+echo "$obfs_cancel_out" | grep -q "(1-3, Enter to cancel): " || fail "interactive piawg -obfs menu missing parenthesized 'Enter to cancel' prompt"
 echo "$obfs_cancel_out" | grep -q "Operation cancelled" || fail "interactive piawg -obfs empty Enter did not cancel cleanly"
 ! echo "$obfs_cancel_out" | grep -qE "3\) utr|1\.5" || fail "interactive piawg -obfs menu leaked hidden utr or 1.5 option"
 obfs_q_rc=0
 obfs_q_out=$(
   PIAWG_DIR="$P2_PTY20_DIR" PIAWG_SKIP_SYNC=1 REAL_AWG="$OBFS_BIN/awg" \
-  run_pty 10 "q" "$PIAWG_BIN" -obfs 2>&1
+  run_pty 10 "q|" "$PIAWG_BIN" -obfs 2>&1
 ) || obfs_q_rc=$?
-(( obfs_q_rc != 0 )) || fail "interactive piawg -obfs accepted 'q' as cancel instead of rejecting it"
+(( obfs_q_rc == 0 )) || fail "interactive piawg -obfs 'q' retry + empty Enter did not cancel cleanly (rc=$obfs_q_rc)"
 echo "$obfs_q_out" | grep -q "Invalid selection" || fail "interactive piawg -obfs 'q' did not report Invalid selection"
+echo "$obfs_q_out" | grep -q "Operation cancelled" || fail "interactive piawg -obfs did not re-prompt and cancel after 'q'"
 
 obfs_31_out=$(
   PIAWG_TEST_DOCKER=1 PIAWG_DIR="$P2_PTY20_DIR" PIAWG_SKIP_SYNC=1 REAL_AWG="$OBFS_BIN/awg" \
@@ -3342,7 +3343,7 @@ if wg_rot_err=$(run_wg_piawg -obfs rotate -y 2>&1); then
 fi
 echo "$wg_rot_err" | grep -qi "Cannot rotate.*wg" || fail "wg test: unexpected error for rotate in wg mode: $wg_rot_err"
 
-# Interactive PTY menu in wg mode: hides 3) rotate, rejects '3' as invalid [1-2], rejects 'rotate' with wg-mode error
+# Interactive PTY menu in wg mode: hides 3) rotate, rejects '3' & 'rotate' with error + re-prompt (1-2, Enter to cancel), then cancels cleanly on empty Enter
 python3 - "$PIAWG_BIN" "$WG_DIR" "$WG_BIN" << 'PY' || fail "wg test: interactive PTY menu checks failed"
 import os, pty, select, subprocess, sys, time
 
@@ -3364,7 +3365,7 @@ def run_pty(send_text):
     )
     os.close(s_fd)
     buf = b""
-    sent = False
+    stage = 0
     deadline = time.monotonic() + 8.0
     try:
         while time.monotonic() < deadline:
@@ -3377,9 +3378,12 @@ def run_pty(send_text):
                 if not chunk:
                     break
                 buf += chunk
-                if not sent and b"Select option" in buf:
+                if stage == 0 and b"Select option (1-2, Enter to cancel): " in buf:
                     os.write(m_fd, (send_text + "\n").encode())
-                    sent = True
+                    stage = 1
+                elif stage == 1 and buf.count(b"Select option (1-2, Enter to cancel): ") >= 2:
+                    os.write(m_fd, b"\n")
+                    stage = 2
             if proc.poll() is not None:
                 while True:
                     r2, _, _ = select.select([m_fd], [], [], 0.05)
@@ -3402,23 +3406,25 @@ def run_pty(send_text):
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait(timeout=2)
-            raise AssertionError(f"PTY menu timed out waiting for exit (sent={sent}): {buf.decode('utf-8', errors='replace')}")
-        return rc, buf.decode("utf-8", errors="replace")
+            raise AssertionError(f"PTY menu timed out waiting for exit (stage={stage}): {buf.decode('utf-8', errors='replace')}")
+        return rc, buf.decode("utf-8", errors="replace"), stage
     finally:
         if proc.poll() is None:
             proc.kill()
             proc.wait(timeout=2)
         os.close(m_fd)
 
-rc3, out3 = run_pty("3")
-assert rc3 != 0, f"Expected exit!=0 for '3' in wg menu, got {rc3}"
+rc3, out3, st3 = run_pty("3")
+assert rc3 == 0 and st3 == 2, f"Expected retry + clean cancel for '3' in wg menu, got rc={rc3}, stage={st3}\n{out3}"
 assert "3) rotate" not in out3, f"wg menu should hide '3) rotate': {out3}"
-assert "[1-2" in out3, f"wg menu should prompt [1-2]: {out3}"
-assert "Choose 1-2" in out3, f"Typing '3' in wg menu should fail as invalid 1-2 choice: {out3}"
+assert "(1-2, Enter to cancel): " in out3, f"wg menu should prompt (1-2, Enter to cancel): {out3}"
+assert "Choose 1-2" in out3, f"Typing '3' in wg menu should report invalid 1-2 choice: {out3}"
+assert "Operation cancelled" in out3, f"Empty Enter after '3' did not cancel cleanly: {out3}"
 
-rc_rot, out_rot = run_pty("rotate")
-assert rc_rot != 0, f"Expected exit!=0 for 'rotate' in wg menu, got {rc_rot}"
+rc_rot, out_rot, st_rot = run_pty("rotate")
+assert rc_rot == 0 and st_rot == 2, f"Expected retry + clean cancel for 'rotate' in wg menu, got rc={rc_rot}, stage={st_rot}\n{out_rot}"
 assert "Cannot rotate" in out_rot and "wg" in out_rot, f"Typing 'rotate' in wg menu should print wg-mode error: {out_rot}"
+assert "Operation cancelled" in out_rot, f"Empty Enter after 'rotate' did not cancel cleanly: {out_rot}"
 PY
 
 # verify_awg_reload rejects stale jc / rekey after time in wg mode
@@ -4298,9 +4304,9 @@ for e in enabled_exp:
 assert_order("-sync -ipv6 menu", v6_menu, [
     "  1) zulu_two (10.125.33.2)",
     "  2) mike_three (10.125.33.3)",
-    "  3) dis_four (10.125.33.4, disabled)",
+    "  3) dis_four (10.125.33.4) [disabled]",
     "  4) alpha_ten (10.125.33.10)",
-    "  5) dis_twelve (10.125.33.12, disabled)",
+    "  5) dis_twelve (10.125.33.12) [disabled]",
 ])
 assert_order("-sync -ipv6 -all -dry-run", v6_dry, [
     "to zulu_two (enabled)",
@@ -4464,27 +4470,78 @@ assert rc == 0 and "::: Cancelled." in out, f"-a empty Enter failed: rc={rc}\n{o
 rc, out = run_pty_once(["-a"], b"Enter to cancel", b"\x04")
 assert rc == 0 and "::: Cancelled." in out, f"-a EOF failed: rc={rc}\n{out}"
 
-# -rs: empty Enter and Ctrl+D EOF -> exit 0, ::: Restore cancelled.; 'q' -> exit != 0
+def run_pty_retry_cancel(args, prompt_bytes, bad_bytes):
+    m_fd, s_fd = pty.openpty()
+    proc = subprocess.Popen(
+        [piawg] + args,
+        stdin=s_fd, stdout=s_fd, stderr=s_fd,
+        env=env, close_fds=True, start_new_session=True,
+    )
+    os.close(s_fd)
+    buf = b""
+    stage = 0
+    deadline = time.monotonic() + 8.0
+    try:
+        while time.monotonic() < deadline:
+            r, _, _ = select.select([m_fd], [], [], 0.1)
+            if r:
+                try:
+                    chunk = os.read(m_fd, 4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                buf += chunk
+                if stage == 0 and prompt_bytes in buf:
+                    os.write(m_fd, bad_bytes)
+                    stage = 1
+                elif stage == 1 and buf.count(prompt_bytes) >= 2:
+                    os.write(m_fd, b"\n")
+                    stage = 2
+            if proc.poll() is not None:
+                while True:
+                    r2, _, _ = select.select([m_fd], [], [], 0.05)
+                    if not r2:
+                        break
+                    try:
+                        c2 = os.read(m_fd, 4096)
+                        if not c2:
+                            break
+                        buf += c2
+                    except OSError:
+                        break
+                break
+        rc = proc.wait(timeout=3)
+        return rc, buf.decode("utf-8", errors="replace"), stage
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=2)
+        os.close(m_fd)
+
+# -rs: empty Enter and Ctrl+D EOF -> exit 0, ::: Restore cancelled.; 'q' -> error + re-prompt, then empty Enter cancels
 rc, out = run_pty_once(["-rs"], b"Enter to cancel", b"\n")
 assert rc == 0 and "::: Restore cancelled." in out, f"-rs empty Enter failed: rc={rc}\n{out}"
+assert "  1) " in out and "[1]" not in out, f"-rs did not use _print_numbered_item alignment:\n{out}"
 assert "or q to cancel" not in out, f"-rs prompt still mentions q: {out}"
 rc, out = run_pty_once(["-rs"], b"Enter to cancel", b"\x04")
 assert rc == 0 and "::: Restore cancelled." in out, f"-rs EOF failed: rc={rc}\n{out}"
-rc, out = run_pty_once(["-rs"], b"Enter to cancel", b"q\n")
-assert rc != 0, f"-rs accepted 'q' as cancel: rc={rc}\n{out}"
+rc, out, stage = run_pty_retry_cancel(["-rs"], b"Enter to cancel): ", b"q\n")
+assert rc == 0 and stage == 2 and "not found" in out and "::: Restore cancelled." in out, f"-rs 'q' retry failed: rc={rc}, stage={stage}\n{out}"
 
-# -obfs: empty Enter and Ctrl+D EOF -> exit 0, ::: Operation cancelled.; 'q' -> exit != 0
+# -obfs: empty Enter and Ctrl+D EOF -> exit 0, ::: Operation cancelled.; 'q' -> error + re-prompt, then empty Enter cancels
 rc, out = run_pty_once(["-obfs"], b"Enter to cancel", b"\n")
 assert rc == 0 and "::: Operation cancelled." in out, f"-obfs empty Enter failed: rc={rc}\n{out}"
+assert "(1-3, Enter to cancel): " in out, f"-obfs prompt not parenthesized:\n{out}"
 assert "or q to cancel" not in out, f"-obfs prompt still mentions q: {out}"
 rc, out = run_pty_once(["-obfs"], b"Enter to cancel", b"\x04")
 assert rc == 0 and "::: Operation cancelled." in out, f"-obfs EOF failed: rc={rc}\n{out}"
-rc, out = run_pty_once(["-obfs"], b"Enter to cancel", b"q\n")
-assert rc != 0 and "Invalid selection" in out, f"-obfs accepted 'q': rc={rc}\n{out}"
+rc, out, stage = run_pty_retry_cancel(["-obfs"], b"Enter to cancel): ", b"q\n")
+assert rc == 0 and stage == 2 and "Invalid selection" in out and "::: Operation cancelled." in out, f"-obfs 'q' retry failed: rc={rc}, stage={stage}\n{out}"
 
-# -sync -ipv6: 'q' -> exit != 0
-rc, out = run_pty_once(["-sync", "-ipv6"], b"Enter to cancel", b"q\n")
-assert rc != 0 and "Invalid selection" in out, f"-sync -ipv6 accepted 'q': rc={rc}\n{out}"
+# -sync -ipv6: 'q' -> error + re-prompt, then empty Enter cancels
+rc, out, stage = run_pty_retry_cancel(["-sync", "-ipv6"], b"Enter to cancel): ", b"q\n")
+assert rc == 0 and stage == 2 and "Invalid selection" in out and "::: Cancelled." in out, f"-sync -ipv6 'q' retry failed: rc={rc}, stage={stage}\n{out}"
 PY
 
 ux_snap_after="$(ux_snapshot)"
@@ -5092,7 +5149,7 @@ try:
     # Enter option 11
     buf = b""
     os.write(m_fd, b"11\n")
-    buf = read_until(m_fd, proc, b"Select target (0 for wg0, Enter to cancel): ", buf)
+    buf = read_until(m_fd, proc, b"Select target (0 for wg0, Enter to return): ", buf)
     sel_txt = buf.decode("utf-8", errors="replace")
     assert "::: Traffic Graphs Target :::" in sel_txt, f"Missing target header:\n{sel_txt}"
     assert "0) Server total (wg0)" in sel_txt, f"Missing dynamic wg0 server target:\n{sel_txt}"
@@ -5109,11 +5166,11 @@ try:
     for bad in [b"q\n", b"9\n"]:
         buf = b""
         os.write(m_fd, bad)
-        buf = read_until(m_fd, proc, b"Select target (0 for wg0, Enter to cancel): ", buf)
+        buf = read_until(m_fd, proc, b"Select target (0 for wg0, Enter to return): ", buf)
         t = buf.decode("utf-8", errors="replace")
         assert "::: Error: Invalid selection." in t, f"Missing invalid error for {bad!r}:\n{t}"
 
-    # Empty Enter cancels cleanly back to main menu (no Press Enter pause, no ::: Cancelled. clutter in alt-screen)
+    # Empty Enter returns cleanly to main menu (no Press Enter pause, no ::: Cancelled. clutter in alt-screen)
     buf = b""
     os.write(m_fd, b"\n")
     buf = read_until(m_fd, proc, b"Select action (1-18, or 'exit' to quit): ", buf)
@@ -5121,30 +5178,32 @@ try:
     assert "::: Cancelled." not in t, f"Alt-screen cancel should not print ::: Cancelled.:\n{t}"
     assert "Press Enter to return to menu..." not in t, f"Cancel should return directly without pause:\n{t}"
 
-    # Pick 0 -> aggregated wg0 server graphs
+    # Continuous loop: enter option 11 -> pick 0 (wg0) -> return to target list -> pick 2 (m_three) without re-entering 11 -> bare Enter returns to main menu
     buf = b""
     os.write(m_fd, b"11\n")
-    buf = read_until(m_fd, proc, b"Select target (0 for wg0, Enter to cancel): ", buf)
+    buf = read_until(m_fd, proc, b"Select target (0 for wg0, Enter to return): ", buf)
     buf = b""
     os.write(m_fd, b"0\n")
-    buf = read_until(m_fd, proc, b"Press Enter to return to menu...", buf)
+    buf = read_until(m_fd, proc, b"Press Enter to return to target list...", buf)
     t = buf.decode("utf-8", errors="replace")
     assert "::: Traffic History: wg0 (All Clients)" in t, f"Option 0 did not render wg0 aggregate graphs:\n{t}"
 
     buf = b""
     os.write(m_fd, b"\n")
-    buf = read_until(m_fd, proc, b"Select action (1-18, or 'exit' to quit): ", buf)
+    buf = read_until(m_fd, proc, b"Select target (0 for wg0, Enter to return): ", buf)
 
-    # Pick 2 -> disabled client m_three graphs
-    buf = b""
-    os.write(m_fd, b"11\n")
-    buf = read_until(m_fd, proc, b"Select target (0 for wg0, Enter to cancel): ", buf)
+    # Pick 2 directly in the continuous loop -> disabled client m_three graphs
     buf = b""
     os.write(m_fd, b"2\n")
-    buf = read_until(m_fd, proc, b"Press Enter to return to menu...", buf)
+    buf = read_until(m_fd, proc, b"Press Enter to return to target list...", buf)
     t = buf.decode("utf-8", errors="replace")
     assert "::: Traffic History: m_three" in t, f"Option 2 did not render m_three graphs:\n{t}"
 
+    buf = b""
+    os.write(m_fd, b"\n")
+    buf = read_until(m_fd, proc, b"Select target (0 for wg0, Enter to return): ", buf)
+
+    # Bare Enter returns to main menu
     buf = b""
     os.write(m_fd, b"\n")
     buf = read_until(m_fd, proc, b"Select action (1-18, or 'exit' to quit): ", buf)
@@ -5158,16 +5217,19 @@ finally:
         proc.wait(timeout=2)
     os.close(m_fd)
 
-# Part B: awg0 interface — verify 0 renders awg0 aggregate graphs and 1 renders iphone graphs
+# Part B: awg0 interface — verify 0 renders awg0 aggregate graphs, short-terminal pager returns directly to target list, and bare Enter returns to main menu
+import fcntl, struct, termios
 env_awg0 = os.environ.copy()
 env_awg0.update({
     "NO_COLOR": "1",
+    "TERM": "xterm-256color",
     "PIAWG_DIR": awg0_dir,
     "PIAWG_NO_SUDO": "1",
     "PIAWG_SKIP_SYNC": "1",
     "REAL_AWG": stat_awg,
 })
 m_fd, s_fd = pty.openpty()
+fcntl.ioctl(s_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 10, 100, 0, 0))
 proc = subprocess.Popen(
     [piawg],
     stdin=s_fd, stdout=s_fd, stderr=s_fd,
@@ -5179,14 +5241,20 @@ try:
     buf = read_until(m_fd, proc, b"Select action (1-18, or 'exit' to quit): ", buf)
     buf = b""
     os.write(m_fd, b"11\n")
-    buf = read_until(m_fd, proc, b"Select target (0 for awg0, Enter to cancel): ", buf)
+    buf = read_until(m_fd, proc, b"Select target (0 for awg0, Enter to return): ", buf)
     t = buf.decode("utf-8", errors="replace")
     assert "0) Server total (awg0)" in t, f"Missing awg0 server total:\n{t}"
     buf = b""
     os.write(m_fd, b"0\n")
-    buf = read_until(m_fd, proc, b"Press Enter to return to menu...", buf)
+    buf = read_until(m_fd, proc, b"Up/Down Scroll | Press Enter to return to menu", buf)
     t = buf.decode("utf-8", errors="replace")
-    assert "::: Traffic History: awg0 (All Clients)" in t, f"Option 0 did not render awg0 aggregate graphs:\n{t}"
+    assert "::: Traffic History: awg0 (All Clients)" in t, f"Option 0 did not render awg0 aggregate graphs in pager:\n{t}"
+    # Pressing Enter in pager returns directly to target list without extra pause
+    buf = b""
+    os.write(m_fd, b"\n")
+    buf = read_until(m_fd, proc, b"Select target (0 for awg0, Enter to return): ", buf)
+    assert b"Press Enter to return to target list..." not in buf, f"Menu 11 pager double-paused:\n{buf!r}"
+    # Bare Enter returns to main menu
     buf = b""
     os.write(m_fd, b"\n")
     buf = read_until(m_fd, proc, b"Select action (1-18, or 'exit' to quit): ", buf)
@@ -5300,8 +5368,8 @@ def run_midbatch_sigint(args, first_prompt, second_prompt):
 # 1) -off c1a c1b: confirm c1a, Ctrl+C on c1b -> syncconf must have run for c1a
 run_midbatch_sigint(
     ["-off", "c1a", "c1b"],
-    b"Confirm you want to disable c1a? [y/N] ",
-    b"Confirm you want to disable c1b? [y/N] ",
+    b"Confirm you want to disable c1a? [y/N]: ",
+    b"Confirm you want to disable c1b? [y/N]: ",
 )
 assert os.path.isfile(sync_log), "C1 (-off): syncconf was never invoked before mid-batch SIGINT"
 lines_after_off = [l for l in open(sync_log).read().splitlines() if l.strip()]
@@ -5313,8 +5381,8 @@ assert "### begin c1b ###" in conf_txt and "#[disabled] ### begin c1b ###" not i
 # 2) -r c1a c1b: confirm c1a, Ctrl+C on c1b -> syncconf must have run again for c1a removal
 run_midbatch_sigint(
     ["-r", "c1a", "c1b"],
-    b"Do you really want to delete c1a? [y/N] ",
-    b"Do you really want to delete c1b? [y/N] ",
+    b"Do you really want to delete c1a? [y/N]: ",
+    b"Do you really want to delete c1b? [y/N]: ",
 )
 lines_after_rm = [l for l in open(sync_log).read().splitlines() if l.strip()]
 assert len(lines_after_rm) == 2, f"C1 (-r): expected 2 total syncconf calls, got {lines_after_rm}"
@@ -6354,6 +6422,7 @@ try:
     buf = read_until(m_fd, proc, b"Select client to inspect (Enter to return): ", buf)
     ptxt = buf.decode("utf-8", "replace")
     assert "\x1b[H\x1b[2J" in ptxt and "::: Inspect Client Details :::" in ptxt, f"Picker did not redraw with header:\n{ptxt!r}"
+    assert "LAN: full" in ptxt and "WAN-only" in ptxt and "LAN: 2 allowed" in ptxt, f"Picker missing live LAN status tags:\n{ptxt}"
     buf = b""
     os.write(m_fd, b"3\n")
     buf = read_until(m_fd, proc, b"Select client to inspect (Enter to return): ", buf)
@@ -6369,10 +6438,14 @@ try:
     os.write(m_fd, b"\n")
     buf = read_until(m_fd, proc, b"Select action (1-7, Enter to exit): ", buf)
 
-    # Option 7 -> switch default to allow -> concise feedback + pause + adapted allow summary without full table, then restore to deny
+    # Option 7 -> retry on invalid input, switch default to allow -> concise feedback + pause + adapted allow summary without full table, then restore to deny
     buf = b""
     os.write(m_fd, b"7\n")
-    buf = read_until(m_fd, proc, b"Select default policy [1-2, Enter to cancel]: ", buf)
+    buf = read_until(m_fd, proc, b"Select default policy (1-2, Enter to cancel): ", buf)
+    buf = b""
+    os.write(m_fd, b"q\n")
+    buf = read_until(m_fd, proc, b"Select default policy (1-2, Enter to cancel): ", buf)
+    assert "Invalid policy selection 'q'." in buf.decode("utf-8", "replace"), f"Option 7 did not retry on invalid input:\n{buf!r}"
     buf = b""
     os.write(m_fd, b"2\n")
     buf = read_until(m_fd, proc, b"Press Enter to continue...", buf)
@@ -6387,7 +6460,7 @@ try:
 
     buf = b""
     os.write(m_fd, b"7\n")
-    buf = read_until(m_fd, proc, b"Select default policy [1-2, Enter to cancel]: ", buf)
+    buf = read_until(m_fd, proc, b"Select default policy (1-2, Enter to cancel): ", buf)
     buf = b""
     os.write(m_fd, b"1\n")
     buf = read_until(m_fd, proc, b"Press Enter to continue...", buf)
@@ -6587,42 +6660,47 @@ buf = b""
 try:
     buf = read_until(m_fd, proc, b"Select action (1-7, Enter to exit): ", buf)
 
-    # Option 5 when no global targets exist: '0) All clients (global)' must NOT appear; bare Enter cancels cleanly with redraw and no ::: Cancelled.
+    # Option 5 when no global targets exist: '0) All clients (global)' must NOT appear; bare Enter returns cleanly with redraw and no ::: Cancelled.
     buf = b""
     os.write(m_fd, b"5\n")
-    buf = read_until(m_fd, proc, b"Select client to remove LAN target(s) (Enter to cancel): ", buf)
+    buf = read_until(m_fd, proc, b"Select client to remove LAN target(s) (Enter to return): ", buf)
     t5_empty = buf.decode("utf-8", "replace")
     assert "0) All clients (global)" not in t5_empty, f"Option 5 should hide 0) when no global targets exist:\n{t5_empty}"
     buf = b""
     os.write(m_fd, b"\n")
     buf = read_until(m_fd, proc, b"Select action (1-7, Enter to exit): ", buf)
     t5_cancel = buf.decode("utf-8", "replace")
-    assert "\x1b[H\x1b[2J" in t5_cancel, f"Picker cancel did not redraw -lan menu:\n{t5_cancel!r}"
-    assert "::: Cancelled." not in t5_cancel, f"Alt-screen picker cancel should not print ::: Cancelled.:\n{t5_cancel}"
-    assert "Press Enter to continue..." not in t5_cancel, f"Alt-screen picker cancel should not pause:\n{t5_cancel}"
+    assert "\x1b[H\x1b[2J" in t5_cancel, f"Picker return did not redraw -lan menu:\n{t5_cancel!r}"
+    assert "::: Cancelled." not in t5_cancel, f"Alt-screen picker return should not print ::: Cancelled.:\n{t5_cancel}"
+    assert "Press Enter to continue..." not in t5_cancel, f"Alt-screen picker return should not pause:\n{t5_cancel}"
 
-    # Option 4: '0) All clients (global)' appears -> select 0 -> add 192.168.1.12:443/tcp
+    # Option 4: continuous loop with '0) All clients (global)' -> select 0 -> add 192.168.1.12:443/tcp -> inline result -> bare Enter returns to -lan menu
     buf = b""
     os.write(m_fd, b"4\n")
-    buf = read_until(m_fd, proc, b"Select client to add allowed LAN target(s) (Enter to cancel): ", buf)
+    buf = read_until(m_fd, proc, b"Select client to add allowed LAN target(s) (Enter to return): ", buf)
     t4 = buf.decode("utf-8", "replace")
     assert "0) All clients (global)" in t4, f"Option 4 missing 0) All clients (global):\n{t4}"
     buf = b""
     os.write(m_fd, b"0\n")
     buf = read_until(m_fd, proc, b"Enter to cancel): ", buf)
+    t4_step2 = buf.decode("utf-8", "replace")
+    assert "Current allowed targets: none" in t4_step2, f"Option 4 Step 2 missing existing targets info:\n{t4_step2}"
     buf = b""
     os.write(m_fd, b"192.168.1.12:443/tcp\n")
-    buf = read_until(m_fd, proc, b"Press Enter to continue...", buf)
+    buf = read_until(m_fd, proc, b"Select client to add allowed LAN target(s) (Enter to return): ", buf)
+    t4_inline = buf.decode("utf-8", "replace")
+    assert "Press Enter to continue..." not in t4_inline, f"Option 4 should stay in inline loop without pause:\n{t4_inline}"
+    assert "192.168.1.12:443/tcp" in t4_inline, f"Option 4 inline result missing target:\n{t4_inline}"
     buf = b""
     os.write(m_fd, b"\n")
     buf = read_until(m_fd, proc, b"Select action (1-7, Enter to exit): ", buf)
     t4_done = buf.decode("utf-8", "replace")
     assert "Global Allow: 192.168.1.12:443/tcp" in t4_done, f"Header summary missing Global Allow:\n{t4_done}"
 
-    # Option 5: '0) All clients (global)' now appears -> select 0 -> remove target 1
+    # Option 5: '0) All clients (global)' now appears -> select 0 -> remove target 1 -> inline result & 0) disappears immediately -> bare Enter returns to -lan menu
     buf = b""
     os.write(m_fd, b"5\n")
-    buf = read_until(m_fd, proc, b"Select client to remove LAN target(s) (Enter to cancel): ", buf)
+    buf = read_until(m_fd, proc, b"Select client to remove LAN target(s) (Enter to return): ", buf)
     t5 = buf.decode("utf-8", "replace")
     assert "0) All clients (global)" in t5, f"Option 5 missing 0) All clients (global) when global targets exist:\n{t5}"
     buf = b""
@@ -6631,9 +6709,11 @@ try:
     assert "1) 192.168.1.12:443/tcp" in buf.decode("utf-8", "replace")
     buf = b""
     os.write(m_fd, b"1\n")
-    buf = read_until(m_fd, proc, b"Press Enter to continue...", buf)
+    buf = read_until(m_fd, proc, b"Select client to remove LAN target(s) (Enter to return): ", buf)
     t5_done = buf.decode("utf-8", "replace")
+    assert "Press Enter to continue..." not in t5_done, f"Option 5 should stay in inline loop without pause:\n{t5_done}"
     assert "Removed last global LAN target" in t5_done, f"Global remove confirmation missing:\n{t5_done}"
+    assert "0) All clients (global)" not in t5_done, f"Option 5 did not dynamically hide 0) after removing last global target:\n{t5_done}"
     buf = b""
     os.write(m_fd, b"\n")
     buf = read_until(m_fd, proc, b"Select action (1-7, Enter to exit): ", buf)
@@ -6722,7 +6802,7 @@ try:
     # Open client picker (option 4 -> includes 0) All clients (global) + 12 clients)
     buf = b""
     os.write(m_fd, b"4\n")
-    buf = read_until(m_fd, proc, b"Select client to add allowed LAN target(s) (Enter to cancel): ", buf)
+    buf = read_until(m_fd, proc, b"Select client to add allowed LAN target(s) (Enter to return): ", buf)
     assert b"\x1b[H\x1b[2J" in buf, f"Client picker did not redraw screen:\n{buf!r}"
     pick_lines = strip_ansi(buf.decode("utf-8", "replace")).split("\n")
     idx_hdr = next(i for i, l in enumerate(pick_lines) if l == "::: Allow Specific LAN Target :::")
@@ -6812,6 +6892,287 @@ finally:
     os.close(m_fd)
 PY
 pass "sub-menu alt-screen redraw on cancel/navigation, tall-output pager, unified spacing & 10+ number alignment"
+
+# 44h. Continuous in-place -lan loops (-full, -reset, -allow, -deny), short-terminal fallback & _mark_menu_cancelled on [y/N] decline
+LAN_LOOP_DIR="$TMP_ROOT/lan_loop_test"
+PIAWG_ENTRYPOINT_INIT_ONLY=1 PIAWG_DIR="$LAN_LOOP_DIR" PIAWG_HOST="vpn.example.com" PIAWG_PORT="443" PIAWG_DNS1="1.1.1.1" REAL_AWG="$MOCK_AWG" "$ENTRYPOINT_BIN" >/dev/null
+for cname in alpha beta gamma delta epsilon; do
+  PIAWG_DIR="$LAN_LOOP_DIR" PIAWG_NO_SUDO=1 PIAWG_SKIP_SYNC=1 REAL_AWG="$MOCK_AWG" "$PIAWG_BIN" -a -n "$cname" -y >/dev/null
+done
+
+python3 - "$PIAWG_BIN" "$LAN_LOOP_DIR" "$MOCK_AWG" << 'PY' || fail "44h: continuous -lan loops & short-terminal fallback PTY test failed"
+import fcntl, os, pty, re, select, struct, subprocess, sys, termios, time
+
+piawg, loop_dir, mock_awg = sys.argv[1:4]
+env = os.environ.copy()
+env.update({
+    "NO_COLOR": "1",
+    "TERM": "xterm-256color",
+    "PIAWG_DIR": loop_dir,
+    "PIAWG_NO_SUDO": "1",
+    "PIAWG_SKIP_SYNC": "1",
+    "REAL_AWG": mock_awg,
+})
+env.pop("PIAWG_NO_ALT_SCREEN", None)
+
+def read_until(fd, proc, needle, buf=b"", timeout=6.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if needle in buf:
+            return buf
+        r, _, _ = select.select([fd], [], [], 0.1)
+        if r:
+            try:
+                chunk = os.read(fd, 4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            buf += chunk
+        elif proc.poll() is not None:
+            break
+    raise AssertionError(f"Timed out waiting for {needle!r}; got:\n{buf.decode('utf-8', 'replace')}")
+
+def strip_ansi(s):
+    return re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", s).replace("\r\n", "\n").replace("\r", "")
+
+# Part 1: Continuous in-place -full, -reset, -allow, -deny loops with live LAN status updates & inline __FULL__/0-target feedback
+m_fd, s_fd = pty.openpty()
+fcntl.ioctl(s_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 32, 100, 0, 0))
+proc = subprocess.Popen([piawg, "-lan"], stdin=s_fd, stdout=s_fd, stderr=s_fd, env=env, close_fds=True, start_new_session=True)
+os.close(s_fd)
+buf = b""
+try:
+    buf = read_until(m_fd, proc, b"Select action (1-7, Enter to exit): ", buf)
+
+    # Option 3 (-full): grant alpha & beta in place, verify status updates immediately from WAN-only -> LAN: full
+    buf = b""
+    os.write(m_fd, b"3\n")
+    buf = read_until(m_fd, proc, b"Select client for full LAN access (Enter to return): ", buf)
+    t = strip_ansi(buf.decode("utf-8", "replace"))
+    assert "1) alpha" in t and "WAN-only" in t, f"Option 3 missing WAN-only status:\n{t}"
+    buf = b""
+    os.write(m_fd, b"1\n")
+    buf = read_until(m_fd, proc, b"Select client for full LAN access (Enter to return): ", buf)
+    t = strip_ansi(buf.decode("utf-8", "replace"))
+    assert "Press Enter to continue..." not in t, f"Option 3 paused unexpectedly:\n{t}"
+    assert "─" in t and "alpha" in t and "LAN: full" in t, f"Option 3 did not refresh alpha to LAN: full inline:\n{t}"
+    buf = b""
+    os.write(m_fd, b"2\n")
+    buf = read_until(m_fd, proc, b"Select client for full LAN access (Enter to return): ", buf)
+    t = strip_ansi(buf.decode("utf-8", "replace"))
+    assert t.count("LAN: full") >= 2, f"Option 3 did not refresh beta to LAN: full inline:\n{t}"
+    buf = b""
+    os.write(m_fd, b"\n")
+    buf = read_until(m_fd, proc, b"Select action (1-7, Enter to exit): ", buf)
+    assert "Full: 2 | Limited: 0 | WAN-only: 3" in strip_ansi(buf.decode("utf-8", "replace"))
+
+    # Option 6 (-reset): reset beta in place -> refreshes immediately to WAN-only
+    buf = b""
+    os.write(m_fd, b"6\n")
+    buf = read_until(m_fd, proc, b"Select client to reset to WAN-only (Enter to return): ", buf)
+    buf = b""
+    os.write(m_fd, b"2\n")
+    buf = read_until(m_fd, proc, b"Select client to reset to WAN-only (Enter to return): ", buf)
+    t = strip_ansi(buf.decode("utf-8", "replace"))
+    assert "Press Enter to continue..." not in t, f"Option 6 paused unexpectedly:\n{t}"
+    beta_line = next(l for l in t.splitlines() if "2) beta" in l)
+    assert "WAN-only" in beta_line, f"Option 6 did not refresh beta to WAN-only:\n{t}"
+    buf = b""
+    os.write(m_fd, b"\n")
+    buf = read_until(m_fd, proc, b"Select action (1-7, Enter to exit): ", buf)
+
+    # Option 4 (-allow): add target to beta inline -> refreshes to LAN: 1 allowed -> re-pick beta shows existing target -> Enter cancels Step 2 cleanly
+    buf = b""
+    os.write(m_fd, b"4\n")
+    buf = read_until(m_fd, proc, b"Select client to add allowed LAN target(s) (Enter to return): ", buf)
+    buf = b""
+    os.write(m_fd, b"2\n")
+    buf = read_until(m_fd, proc, b"Enter to cancel): ", buf)
+    t = strip_ansi(buf.decode("utf-8", "replace"))
+    assert "─" in t and "Current allowed targets: none" in t and "2) beta" in t, f"Option 4 Step 2 did not render inline:\n{t}"
+    buf = b""
+    os.write(m_fd, b"192.168.1.50:8096/tcp\n")
+    buf = read_until(m_fd, proc, b"Select client to add allowed LAN target(s) (Enter to return): ", buf)
+    t = strip_ansi(buf.decode("utf-8", "replace"))
+    beta_line = next(l for l in t.splitlines() if "2) beta" in l)
+    assert "LAN: 1 allowed" in beta_line and "Press Enter to continue..." not in t, f"Option 4 did not update beta to LAN: 1 allowed inline:\n{t}"
+    buf = b""
+    os.write(m_fd, b"2\n")
+    buf = read_until(m_fd, proc, b"Enter to cancel): ", buf)
+    t = strip_ansi(buf.decode("utf-8", "replace"))
+    assert "1) 192.168.1.50:8096/tcp" in t, f"Option 4 Step 2 did not list existing target:\n{t}"
+    buf = b""
+    os.write(m_fd, b"\n")
+    buf = read_until(m_fd, proc, b"Select client to add allowed LAN target(s) (Enter to return): ", buf)
+    buf = b""
+    os.write(m_fd, b"\n")
+    buf = read_until(m_fd, proc, b"Select action (1-7, Enter to exit): ", buf)
+
+    # Option 5 (-deny): __FULL__ feedback inline, 0-target feedback inline, then remove beta's target inline -> refreshes to WAN-only
+    buf = b""
+    os.write(m_fd, b"5\n")
+    buf = read_until(m_fd, proc, b"Select client to remove LAN target(s) (Enter to return): ", buf)
+    # 1) alpha has full LAN -> inline error, stays in picker without pause
+    buf = b""
+    os.write(m_fd, b"1\n")
+    buf = read_until(m_fd, proc, b"Select client to remove LAN target(s) (Enter to return): ", buf)
+    t = strip_ansi(buf.decode("utf-8", "replace"))
+    assert "alpha currently has full LAN access" in t and "Press Enter to continue..." not in t, f"Option 5 __FULL__ feedback not inline:\n{t}"
+    # 3) gamma has 0 targets -> inline feedback, stays in picker without pause
+    buf = b""
+    os.write(m_fd, b"3\n")
+    buf = read_until(m_fd, proc, b"Select client to remove LAN target(s) (Enter to return): ", buf)
+    t = strip_ansi(buf.decode("utf-8", "replace"))
+    assert "gamma has no whitelisted LAN targets" in t and "Press Enter to continue..." not in t, f"Option 5 0-target feedback not inline:\n{t}"
+    # 2) beta has 1 target -> inline Step 2 -> remove 1 -> refreshes to WAN-only
+    buf = b""
+    os.write(m_fd, b"2\n")
+    buf = read_until(m_fd, proc, b"Enter target number(s) or value(s) to remove (Enter to cancel): ", buf)
+    t = strip_ansi(buf.decode("utf-8", "replace"))
+    assert "─" in t and "1) 192.168.1.50:8096/tcp" in t and "2) beta" in t, f"Option 5 Step 2 did not render inline:\n{t}"
+    buf = b""
+    os.write(m_fd, b"1\n")
+    buf = read_until(m_fd, proc, b"Select client to remove LAN target(s) (Enter to return): ", buf)
+    t = strip_ansi(buf.decode("utf-8", "replace"))
+    beta_line = next(l for l in t.splitlines() if "2) beta" in l)
+    assert "WAN-only" in beta_line and "Press Enter to continue..." not in t, f"Option 5 did not refresh beta to WAN-only:\n{t}"
+    buf = b""
+    os.write(m_fd, b"\n")
+    buf = read_until(m_fd, proc, b"Select action (1-7, Enter to exit): ", buf)
+    os.write(m_fd, b"\n")
+    assert proc.wait(timeout=5) == 0
+finally:
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait(timeout=2)
+    os.close(m_fd)
+
+# Part 2: Short-terminal standalone fallback in -lan loop (9 rows -> standalone parameterized title + pause; 5 rows -> pager returning to client list)
+m_fd, s_fd = pty.openpty()
+fcntl.ioctl(s_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 9, 80, 0, 0))
+proc = subprocess.Popen([piawg, "-lan"], stdin=s_fd, stdout=s_fd, stderr=s_fd, env=env, close_fds=True, start_new_session=True)
+os.close(s_fd)
+buf = b""
+try:
+    buf = read_until(m_fd, proc, b"Select action (1-7, Enter to exit): ", buf)
+    buf = b""
+    os.write(m_fd, b"3\n")
+    buf = read_until(m_fd, proc, b"Select client for full LAN access (Enter to return): ", buf)
+    buf = b""
+    os.write(m_fd, b"2\n")
+    buf = read_until(m_fd, proc, b"Press Enter to return to client list...", buf)
+    t = strip_ansi(buf.decode("utf-8", "replace"))
+    assert "::: Grant Full LAN Access :::" in t and "::: Client Details :::" not in t, f"Standalone fallback used wrong title:\n{t}"
+    buf = b""
+    os.write(m_fd, b"\n")
+    buf = read_until(m_fd, proc, b"Select client for full LAN access (Enter to return): ", buf)
+    t = strip_ansi(buf.decode("utf-8", "replace"))
+    beta_line = next(l for l in t.splitlines() if "2) beta" in l)
+    assert "LAN: full" in beta_line, f"Short-terminal fallback did not refresh list on return:\n{t}"
+    os.write(m_fd, b"\n")
+    buf = read_until(m_fd, proc, b"Select action (1-7, Enter to exit): ", buf)
+    os.write(m_fd, b"\n")
+    assert proc.wait(timeout=5) == 0
+finally:
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait(timeout=2)
+    os.close(m_fd)
+
+# Ultra-short 5-row PTY: Option 2 (inspect) routes through pager and returns directly to client list
+m_fd, s_fd = pty.openpty()
+fcntl.ioctl(s_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 5, 80, 0, 0))
+proc = subprocess.Popen([piawg, "-lan"], stdin=s_fd, stdout=s_fd, stderr=s_fd, env=env, close_fds=True, start_new_session=True)
+os.close(s_fd)
+buf = b""
+try:
+    buf = read_until(m_fd, proc, b"Select action (1-7, Enter to exit): ", buf)
+    buf = b""
+    os.write(m_fd, b"2\n")
+    buf = read_until(m_fd, proc, b"Select client to inspect (Enter to return): ", buf)
+    buf = b""
+    os.write(m_fd, b"1\n")
+    buf = read_until(m_fd, proc, b"Up/Down Scroll | Press Enter to return to menu", buf)
+    buf = b""
+    os.write(m_fd, b"\n")
+    buf = read_until(m_fd, proc, b"Select client to inspect (Enter to return): ", buf)
+    assert b"Press Enter to return to client list..." not in buf, f"Inspect pager double-paused:\n{buf!r}"
+    os.write(m_fd, b"\n")
+    buf = read_until(m_fd, proc, b"Select action (1-7, Enter to exit): ", buf)
+    os.write(m_fd, b"\n")
+    assert proc.wait(timeout=5) == 0
+finally:
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait(timeout=2)
+    os.close(m_fd)
+
+# Part 3: Main menu -> option 16 (-obfs) -> decline [y/N]: skips redundant Press Enter pause
+m_fd, s_fd = pty.openpty()
+fcntl.ioctl(s_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
+proc = subprocess.Popen([piawg], stdin=s_fd, stdout=s_fd, stderr=s_fd, env=env, close_fds=True, start_new_session=True)
+os.close(s_fd)
+buf = b""
+try:
+    buf = read_until(m_fd, proc, b"Select action (1-18, or 'exit' to quit): ", buf)
+    buf = b""
+    os.write(m_fd, b"16\n")
+    buf = read_until(m_fd, proc, b"Select option (1-3, Enter to cancel): ", buf)
+    buf = b""
+    os.write(m_fd, b"2\n")
+    buf = read_until(m_fd, proc, b"[y/N]: ", buf)
+    buf = b""
+    os.write(m_fd, b"n\n")
+    buf = read_until(m_fd, proc, b"Select action (1-18, or 'exit' to quit): ", buf)
+    assert b"Press Enter to return to menu..." not in buf, f"Declining -obfs [y/N]: should skip menu pause:\n{buf!r}"
+    os.write(m_fd, b"exit\n")
+    assert proc.wait(timeout=5) == 0
+finally:
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait(timeout=2)
+    os.close(m_fd)
+PY
+pass "continuous in-place -lan loops (-full/-reset/-allow/-deny), short-terminal fallback & -obfs [y/N] cancel pause skip"
+
+# 44i. Root-mode _PIAWG_MENU_CANCEL_FILE purge immunity & _mark_menu_cancelled hardening
+! grep -qE '(^|[^_])PIAWG_MENU_CANCEL_FILE' "$PIAWG_BIN" || fail "44i: unprefixed PIAWG_MENU_CANCEL_FILE still present in bin/piawg"
+bash -c '
+  set -euo pipefail
+  _PIAWG_MENU_CANCEL_FILE="/tmp/piawg-menu-cancel.probe"
+  _PIAWG_ALT_SCREEN_INHERITED="1"
+  PIAWG_SHOULD_PURGE="1"
+  for _v in "${!PIAWG_@}"; do
+    unset "$_v"
+  done
+  [[ "${_PIAWG_MENU_CANCEL_FILE:-}" == "/tmp/piawg-menu-cancel.probe" ]] || exit 11
+  [[ "${_PIAWG_ALT_SCREEN_INHERITED:-}" == "1" ]] || exit 12
+  [[ -z "${PIAWG_SHOULD_PURGE:-}" ]] || exit 13
+' || fail "44i: _PIAWG_MENU_CANCEL_FILE did not survive EUID=0 PIAWG_* purge simulation"
+
+# Verify _mark_menu_cancelled rejects symlinks, non-existent files, and traversal paths while writing to a valid owned sentinel
+CANCEL_OK=$(mktemp /tmp/piawg-menu-cancel.XXXXXX)
+CANCEL_TARGET=$(mktemp /tmp/piawg-cancel-target.XXXXXX)
+CANCEL_SYM="/tmp/piawg-menu-cancel.sym.$$"
+ln -sf "$CANCEL_TARGET" "$CANCEL_SYM"
+trap 'rm -f "$CANCEL_OK" "$CANCEL_TARGET" "$CANCEL_SYM"' RETURN 2>/dev/null || true
+bash -c '
+  set -euo pipefail
+  eval "$(awk "/^_mark_menu_cancelled\(\) \{/,/^\}/" "$1")"
+  _PIAWG_MENU_CANCEL_FILE="$2" _mark_menu_cancelled
+  [[ -s "$2" ]] || exit 21
+  _PIAWG_MENU_CANCEL_FILE="$3" _mark_menu_cancelled
+  [[ ! -s "$4" ]] || exit 22
+  _PIAWG_MENU_CANCEL_FILE="/tmp/piawg-menu-cancel.nonexistent.$$" _mark_menu_cancelled
+  [[ ! -e "/tmp/piawg-menu-cancel.nonexistent.$$" ]] || exit 23
+  _PIAWG_MENU_CANCEL_FILE="/tmp/piawg-menu-cancel.../evil" _mark_menu_cancelled
+' _ "$PIAWG_BIN" "$CANCEL_OK" "$CANCEL_SYM" "$CANCEL_TARGET" || {
+  rm -f "$CANCEL_OK" "$CANCEL_TARGET" "$CANCEL_SYM"
+  fail "44i: _mark_menu_cancelled hardening checks failed"
+}
+rm -f "$CANCEL_OK" "$CANCEL_TARGET" "$CANCEL_SYM"
+pass "root-mode _PIAWG_MENU_CANCEL_FILE purge immunity & _mark_menu_cancelled hardening"
 
 echo ""
 echo "ALL DOCKER TESTS PASSED!"
