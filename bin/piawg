@@ -3030,6 +3030,7 @@ _lan_clients_action_loop() {
           else
             echo "::: Allow LAN Target(s) for ${selected} :::"
           fi
+          echo ""
           if (( ${#cur_t[@]} == 1 )) && [[ "${cur_t[0]}" == "__FULL__" ]]; then
             echo "Current access: full LAN (reset client first to allow specific targets)"
           elif (( ${#cur_t[@]} == 0 )); then
@@ -3203,6 +3204,7 @@ cmd_lan_interactive() {
       echo ""
     fi
     echo "::: LAN Access Management :::"
+    echo ""
     run_lan_engine summary
     echo ""
     cat << 'LAN_MENU'
@@ -3714,6 +3716,7 @@ cmd_debug() {
   done
   require_conf
   echo "::: PiAWG (AmneziaWG) Diagnostics :::"
+  echo ""
   local has_error=0
 
   if [[ -f "$PIAWG_SETUP_VARS" ]]; then
@@ -4005,6 +4008,7 @@ cmd_debug() {
 
   echo ""
   echo "::: Active Obfuscation Parameters (${IFACE}.conf) :::"
+  echo ""
   echo "  Active Profile: ${active_profile_label}"
   awk '
     /^[ \t]*\[Interface\][ \t]*(#.*)?$/ { in_iface=1; next }
@@ -4121,6 +4125,7 @@ CONN_HELP
   fi
 
   echo "::: Connected Clients List :::"
+  echo ""
   {
     printf "\e[4mName\e[0m\t\e[4mRemote\e[0m \e[4mIP\e[0m\t\e[4mVirtual\e[0m \e[4mIP\e[0m\t\e[4mBytes\e[0m \e[4mReceived\e[0m\t\e[4mBytes\e[0m \e[4mSent\e[0m\t\e[4mLast\e[0m \e[4mSeen\e[0m\n"
     printf '%s\n' "$dump_out" | tail -n +2 | while IFS=$'\t' read -r pub psk endpoint allowed hs rx tx keepalive; do
@@ -4146,6 +4151,7 @@ CONN_HELP
   } | sed 's/\t/    \t/g' | column -t -s $'\t'
 
   echo "::: Disabled clients :::"
+  echo ""
   local dname
   while IFS= read -r dname; do
     [[ -n "$dname" ]] || continue
@@ -4280,7 +4286,6 @@ prompt_select_clients() {
     return 1
   fi
 
-  echo ""
   local i total="${#candidates[@]}" num_w
   num_w="${#total}"
   for i in "${!candidates[@]}"; do
@@ -4754,6 +4759,7 @@ cmd_qr() {
       exit 1
     fi
     echo "::: Available client profiles :::"
+    echo ""
     local rc=0
     prompt_select_clients targets "all" "Enter index/name of the client(s) to show (Enter to cancel): " || rc=$?
     if (( rc == 1 )); then
@@ -4776,6 +4782,7 @@ cmd_qr() {
       exit 1
     fi
     echo "::: Showing QR code for $(format_client_label "$dev") :::"
+    echo ""
     print_qr "$conf_file" "$encoding"
   done
 }
@@ -4808,6 +4815,7 @@ cmd_show() {
       exit 1
     fi
     echo "::: Available client profiles :::"
+    echo ""
     local rc=0
     prompt_select_clients targets "all" "Enter index/name of the client(s) to show (Enter to cancel): " || rc=$?
     if (( rc == 1 )); then
@@ -4843,6 +4851,7 @@ cmd_show() {
       {
         for (( idx = 0; idx < ${#show_devs[@]}; idx++ )); do
           echo "::: Config for $(format_client_label "${show_devs[idx]}") (${show_confs[idx]}) :::"
+          echo ""
           cat "${show_confs[idx]}"
         done
       } > "$tmp_show"
@@ -4861,6 +4870,7 @@ cmd_show() {
   local idx
   for (( idx = 0; idx < ${#show_devs[@]}; idx++ )); do
     echo "::: Config for $(format_client_label "${show_devs[idx]}") (${show_confs[idx]}) :::"
+    echo ""
     cat "${show_confs[idx]}"
   done
 }
@@ -6537,6 +6547,7 @@ PY
     echo "    Current Network Type : ${cur_net_mode}"
     echo ""
     echo "::: Backup Network & Port Settings (${safe_chosen}) :::"
+    echo ""
     echo "    Network Type        : ${bk_net_mode}"
     echo "    PIAWG_HOST          : ${bk_host:-(empty)}"
     echo "    PIAWG_PORT          : ${bk_port}"
@@ -8230,6 +8241,7 @@ prompt_first_obfs_setup() {
   cur_prof="$(detect_obfs_profile "$CONF")"
   echo ""
   echo "::: First-Time Obfuscation Profile Setup :::"
+  echo ""
   echo "::: Current server profile: ${cur_prof} ($(format_profile_label "$cur_prof"))"
   echo ""
   echo "  1) 2.0 — AmneziaWG 2.0 (default; official apps & UniFi Travel Router firmware 6.6.123+)"
@@ -8320,6 +8332,7 @@ OBFS_HELP
       exit 1
     fi
     echo "::: AmneziaWG Obfuscation Profile Manager :::"
+    echo ""
     echo "::: Current Profile: ${current_profile} ($(format_profile_label "$current_profile"))"
     echo ""
     echo "  1) 2.0     — AmneziaWG 2.0 (default; official apps & UniFi Travel Router firmware 6.6.123+, H1-H4 ranges + S1-S4)"
@@ -8453,6 +8466,7 @@ cmd_list() {
     exit 0
   fi
   echo "::: Clients Summary :::"
+  echo ""
   declare -A _LAN_COMPACT=()
   local _lc_name _lc_val
   while IFS=$'\t' read -r _lc_name _lc_val; do
@@ -8473,6 +8487,7 @@ cmd_list() {
   } | sed 's/\t/    \t/g' | column -t -s $'\t'
 
   echo "::: Disabled clients :::"
+  echo ""
   local dname
   while IFS= read -r dname; do
     [[ -n "$dname" ]] || continue
@@ -8518,6 +8533,7 @@ cmd_off() {
       exit 1
     fi
     echo "::: Enabled clients :::"
+    echo ""
     local rc=0
     prompt_select_clients targets "enabled" "Please enter the index/name of the client(s) to disable (Enter to cancel): " || rc=$?
     if (( rc == 1 )); then
@@ -8629,6 +8645,7 @@ cmd_on() {
       exit 1
     fi
     echo "::: Disabled clients :::"
+    echo ""
     local rc=0
     prompt_select_clients targets "disabled" "Please enter the index/name of the client(s) to enable (Enter to cancel): " || rc=$?
     if (( rc == 1 )); then
@@ -8750,6 +8767,7 @@ cmd_remove() {
       exit 1
     fi
     echo "::: Available clients :::"
+    echo ""
     local rc=0
     prompt_select_clients targets "all" "Please enter the index/name of the client(s) to remove (Enter to cancel): " || rc=$?
     if (( rc == 1 )); then
