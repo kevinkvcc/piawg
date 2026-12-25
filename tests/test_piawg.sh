@@ -62,7 +62,7 @@ PIAWG_ENTRYPOINT_INIT_ONLY=1 PIAWG_DIR="$EMPTY_HOST_DIR" REAL_AWG="$MOCK_AWG" "$
 if PIAWG_DIR="$EMPTY_HOST_DIR" PIAWG_CONF="$EMPTY_HOST_DIR/awg0.conf" "$PIAWG_BIN" -a shouldfail -y &>/dev/null; then
   fail "add should fail when PIAWG_HOST is empty"
 fi
-pass "add requires PIAWG_HOST (no hardcoded personal endpoint)"
+pass "[CLI/Add] Require PIAWG_HOST with no hardcoded personal endpoint"
 
 # 3. Docker entrypoint auto-init, input normalization, .env restart sync & idempotency
 PIAWG_ENTRYPOINT_INIT_ONLY=1 \
@@ -107,7 +107,7 @@ grep -q "^ListenPort = 51821$" "$TEST_DIR/awg0.conf" || fail "docker entrypoint 
 grep -q "^MTU = 1320$" "$TEST_DIR/awg0.conf" || fail "docker entrypoint did not sync updated PIAWG_MTU to awg0.conf"
 grep -q 'PIAWG_HOST="new-ddns.example.com"' "$TEST_DIR/setupVars.conf" || fail "docker entrypoint did not sync updated PIAWG_HOST"
 grep -q 'PIAWG_DNS1="9.9.9.9"' "$TEST_DIR/setupVars.conf" || fail "docker entrypoint did not sync updated PIAWG_DNS1"
-pass "docker entrypoint auto-init, input normalization, .env live sync & idempotency"
+pass "[Entrypoint] Auto-init, input normalization, .env live sync, and idempotency"
 
 export PIAWG_DIR="$TEST_DIR"
 
@@ -116,7 +116,7 @@ empty_l=$("$PIAWG_BIN" -l)
 empty_c=$("$PIAWG_BIN" -c)
 echo "$empty_l" | grep -q "There are no clients to list" || fail "0-client -l message mismatch"
 echo "$empty_c" | grep -q "There are no clients to list" || fail "0-client -c message mismatch"
-pass "0-client -l and -c match PiVPN message"
+pass "[CLI/List] Empty-client -l and -c match PiVPN message"
 
 # 5. Add with default PSK, -no-psk, and IPv6 endpoint bracketing
 sed -i "s|^PIAWG_EXPORT_DIR=.*|PIAWG_EXPORT_DIR=\"$EXPORT_DIR\"|" "$TEST_DIR/setupVars.conf"
@@ -139,7 +139,7 @@ sed -i 's|^PIAWG_HOST=.*|PIAWG_HOST="2001:db8::1"|' "$TEST_DIR/setupVars.conf"
 "$PIAWG_BIN" -a v6client -y >/dev/null
 grep -q 'Endpoint = \[2001:db8::1\]:51821' "$TEST_DIR/configs/v6client.conf" || fail "IPv6 endpoint not bracketed"
 sed -i 's|^PIAWG_HOST=.*|PIAWG_HOST="new-ddns.example.com"|' "$TEST_DIR/setupVars.conf"
-pass "add creates PSK / -no-psk / export copy / IPv6 bracketed endpoint"
+pass "[CLI/Add] Create PSK, -no-psk, export copy, and bracketed IPv6 endpoint"
 
 # 6. List (-l) and Show (-s) with name, direct index, and multi-client
 list_out=$("$PIAWG_BIN" -l)
@@ -150,7 +150,7 @@ show_idx=$("$PIAWG_BIN" -s 1)
 echo "$show_idx" | grep -q "Address = 10.9.0.2/32" || fail "piawg -s 1 failed"
 show_multi=$("$PIAWG_BIN" -s alice bob)
 echo "$show_multi" | grep -q "Address = 10.9.0.2/32" && echo "$show_multi" | grep -q "Address = 10.9.0.3/32" || fail "piawg -s alice bob failed"
-pass "list (-l) and show (-s) support name, direct index, and multi-client"
+pass "[CLI/List] Support name, direct index, and multi-client in -l and -s"
 
 # 7. Sync server Endpoint, MTU & obfuscation params (-sync): preserves backslashes in I1 and original mtime
 touch -d "2025-01-02 03:04:05" "$TEST_DIR/configs/alice.conf"
@@ -164,7 +164,7 @@ grep -q "MTU = 1340" "$TEST_DIR/configs/alice.conf" || fail "-sync did not updat
 grep -Fq 'I1 = <b 0x01><t \n\t>' "$TEST_DIR/configs/alice.conf" || fail "-sync mangled backslashes in I1"
 [[ "$(stat -c '%Y' "$TEST_DIR/configs/alice.conf")" == "$orig_mtime" ]] || fail "-sync overwrote alice.conf mtime"
 grep -q "MTU = 1340" "$EXPORT_DIR/alice.conf" || fail "-sync did not update exported alice.conf"
-pass "-sync updates MTU & obfs params (preserving backslashes, mtime, keys, PSK)"
+pass "[CLI/Sync] Update MTU and obfuscation params while preserving backslashes, mtime, keys, and PSK"
 
 # 8. Off / On toggle (multi-client, -v disabled list, multi-index snapshot, empty disabled prompt)
 "$PIAWG_BIN" -off alice bob -y >/dev/null
@@ -177,7 +177,7 @@ grep -q '^### begin alice ###$' "$TEST_DIR/awg0.conf" || fail "alice not re-enab
 grep -q '^### begin bob ###$' "$TEST_DIR/awg0.conf" || fail "bob not re-enabled via multi-index"
 no_dis_out=$("$PIAWG_BIN" -on)
 echo "$no_dis_out" | grep -q "No disabled clients found" || fail "piawg -on with 0 disabled clients gave wrong message"
-pass "off/on supports multi-client, -v, multi-index snapshot, and empty-list prompt"
+pass "[CLI/Toggle] Support multi-client, -v, multi-index snapshot, and empty-list prompt in -off/-on"
 
 # 9. Remove cleans configs/, keys/, PSK, export dir, and reuses freed IP
 if printf '\n' | "$PIAWG_BIN" -r alice &>/dev/null; then
@@ -188,7 +188,7 @@ fi
 [[ ! -f "$TEST_DIR/configs/alice.conf" && ! -f "$TEST_DIR/keys/alice_psk" && ! -f "$EXPORT_DIR/alice.conf" ]] || fail "alice files not fully removed"
 "$PIAWG_BIN" -a charlie -y >/dev/null
 grep -q "Address = 10.9.0.2/32" "$TEST_DIR/configs/charlie.conf" || fail "did not reuse freed gap IP 10.9.0.2"
-pass "remove cleans configs/keys/PSK/export and reuses freed IP"
+pass "[CLI/Remove] Clean configs, keys, PSK, and export copy, and reuse freed IP"
 
 # 10. Connected clients (-c / -c -b / -c -h) & edge-case validation
 conn_bytes=$("$PIAWG_BIN" -c -b)
@@ -214,7 +214,7 @@ missing_n_out=$("$PIAWG_BIN" -a -n 2>&1 || true)
 echo "$missing_n_out" | grep -q "Missing value" || fail "piawg -a -n did not report missing value"
 if "$PIAWG_BIN" -a --unknown-flag &>/dev/null; then fail "piawg -a accepted unknown flag"; fi
 "$PIAWG_BIN" -qr -h | grep -q "\-a256" || fail "piawg -qr -h missing -a256"
-pass "connected clients (-c) and edge-case argument validation"
+pass "[CLI/Connected] Render connected clients (-c) and validate edge-case arguments"
 
 # 11. Docker persistent backup (-bk), CLI path rejection, non-recursive archiving & symlink protection
 if "$PIAWG_BIN" -bk /etc &>/dev/null; then fail "piawg -bk should reject arbitrary CLI path"; fi
@@ -237,7 +237,7 @@ if "$PIAWG_BIN" -bk &>/dev/null; then
   fail "piawg -bk should refuse symlinked backup directory"
 fi
 sed -i "s|^PIAWG_BACKUP_DIR=.*|PIAWG_BACKUP_DIR=\"$TEST_DIR/backups\"|" "$TEST_DIR/setupVars.conf"
-pass "docker persistent backups (non-recursive) and symlink protection"
+pass "[Backup] Create non-recursive persistent backups with symlink protection"
 
 # 12. Offline interface resilience, flock concurrency lock & iptables-legacy fallback
 offline_out=$(PIAWG_SKIP_SYNC=0 PIAWG_IFACE="awg99" PIAWG_CONF="$TEST_DIR/awg0.conf" "$PIAWG_BIN" -a offlinetest -y)
@@ -277,7 +277,7 @@ printf '#!/bin/bash\nexit 0\n' > "$MOCK_BIN_DIR/iptables-nft"
 chmod +x "$MOCK_BIN_DIR/iptables" "$MOCK_BIN_DIR/iptables-nft"
 PATH="$MOCK_BIN_DIR:$PATH" PIAWG_ENTRYPOINT_INIT_ONLY=1 PIAWG_TEST_IPTABLES_FALLBACK=1 PIAWG_DIR="$TEST_DIR" REAL_AWG="$MOCK_AWG" "$ENTRYPOINT_BIN" >/dev/null
 [[ ! -f "$TMP_ROOT/ua.log" ]] || fail "entrypoint unexpectedly switched to iptables-legacy on pure nf_tables"
-pass "offline interface handling, flock lock, and automatic iptables-legacy fallback (no-nft & br0 coexistence)"
+pass "[Firewall] Handle offline interface, flock lock, and automatic iptables-legacy fallback"
 
 # 13. Security hardening: setupVars.conf shell-injection immunity & PIAWG_IFACE validation
 INJ_DIR="$TMP_ROOT/sec_inject"
@@ -300,7 +300,7 @@ for bad_iface in "../evil" "-flag" "bad/iface" "too_long_interface_name_99"; do
     fail "piawg accepted invalid PIAWG_IFACE: $bad_iface"
   fi
 done
-pass "security hardening: setupVars.conf non-executing parser & PIAWG_IFACE validation"
+pass "[Security] Parse setupVars.conf without execution and validate PIAWG_IFACE"
 
 # 14. Boolean PIAWG_USE_PSK=true/false, conntrack + dynamic egress NIC sync, subnet warning & qrencode error check
 BOOL_DIR="$TMP_ROOT/bool_test"
@@ -354,7 +354,7 @@ PIAWG_HOST="vpn.example.com" \
 REAL_AWG="$MOCK_AWG" \
   "$ENTRYPOINT_BIN" >/dev/null
 grep -q -- "-o ppp0 -j MASQUERADE" "$PPPOE_DIR/awg0.conf" || fail "entrypoint failed to parse 'dev ppp0' from via-less default route"
-pass "boolean PIAWG_USE_PSK, dynamic/PPPoE egress NIC sync, conntrack rules & qrencode error check"
+pass "[Entrypoint] Handle boolean PIAWG_USE_PSK, dynamic/PPPoE egress NIC sync, conntrack rules, and qrencode errors"
 
 # 15. Parsing hardening: tabs/inline comments, octet <= 255, awg0.conf Address precedence, missing MTU insert, reordered -o egress
 PARSE_DIR="$TMP_ROOT/parse_hardening"
@@ -391,7 +391,7 @@ PIAWG_DIR="$PARSE_DIR" "$PIAWG_BIN" -a parseclient -y >/dev/null
 grep -q "^Endpoint = vpn.example.com:51822$" "$PARSE_DIR/configs/parseclient.conf" || fail "piawg -a failed to strip tab/comment from ListenPort"
 grep -q "^Address = 10.50.0.2/32$" "$PARSE_DIR/configs/parseclient.conf" || fail "piawg -a did not follow awg0.conf Address subnet 10.50.0"
 grep -q "^MTU = 1360$" "$PARSE_DIR/configs/parseclient.conf" || fail "piawg -a did not pick up inserted MTU 1360"
-pass "parsing hardening: tabs/comments, subnet <=255, awg0.conf Address precedence, missing MTU insert & reordered -o"
+pass "[Parsing] Harden tabs/comments, subnet octets <=255, Address precedence, missing MTU insert, and reordered -o"
 
 # 16. Optional PIAWG_ENDPOINT_PORT override (whitespace/leading-zero safe, piawg -d display, entrypoint Endpoint change notice & piawg -sync)
 EP_DIR="$TMP_ROOT/ep_port_test"
@@ -456,7 +456,7 @@ grep -q "^Endpoint = vpn.example.com:443$" "$EP_DIR/configs/defaultportclient.co
 if PIAWG_ENTRYPOINT_INIT_ONLY=1 PIAWG_DIR="$TMP_ROOT/badep" PIAWG_ENDPOINT_PORT="99999" REAL_AWG="$MOCK_AWG" "$ENTRYPOINT_BIN" &>/dev/null; then
   fail "entrypoint accepted invalid PIAWG_ENDPOINT_PORT=99999"
 fi
-pass "optional PIAWG_ENDPOINT_PORT (whitespace/leading-zero safe, piawg -d display, Endpoint change notice & -sync)"
+pass "[Endpoint] Support optional PIAWG_ENDPOINT_PORT across -d display, change notice, and -sync"
 
 # 17. Startup log filter removes expected userspace-fallback boilerplate while preserving real errors & exit codes
 MOCK_AWG_QUICK="$TMP_ROOT/mock_awg_quick"
@@ -490,7 +490,7 @@ fail_rc=0
 fail_out=$(MOCK_FAIL=1 PIAWG_ENTRYPOINT_INIT_ONLY=1 PIAWG_TEST_UP_FILTER=1 PIAWG_DIR="$EP_DIR" REAL_AWG="$MOCK_AWG" AWG_QUICK="$MOCK_AWG_QUICK" "$ENTRYPOINT_BIN" 2>&1) || fail_rc=$?
 (( fail_rc == 2 )) || fail "startup filter did not preserve awg-quick exit code 2 (got $fail_rc)"
 echo "$fail_out" | grep -q "REAL_ERROR: invalid PostUp rule" || fail "startup filter hid real error line"
-pass "startup log filter strips kmod fallback noise while preserving real errors and exit codes"
+pass "[Entrypoint] Strip kmod fallback noise from startup logs while preserving real errors and exit codes"
 
 # 18. piawg -rs (restore): timezone listing, security validation, permission lockdown & interface/network-mode change detection
 RS_DIR="$TMP_ROOT/restore_test"
@@ -628,7 +628,7 @@ run_rs_piawg -rs "native-with-junk.tgz" -y >/dev/null
 [[ ! -f "$RS_DIR/.DS_Store" && ! -f "$RS_DIR/configs/.DS_Store" ]] || fail ".DS_Store was extracted during restore"
 grep -q "^PIAWG_BACKUP_DIR=\"${RS_DIR}/backups\"$" "$RS_DIR/setupVars.conf" || fail "Docker restore did not sanitize foreign PIAWG_BACKUP_DIR"
 grep -q '^PIAWG_EXPORT_USER=""$' "$RS_DIR/setupVars.conf" || fail "Docker restore did not clear nonexistent PIAWG_EXPORT_USER"
-pass "piawg -rs (timezone listing, archive security validation, permission lockdown & interface/network-mode restart guidance)"
+pass "[Restore] List timezones, validate archive security, lock permissions, and emit restart guidance"
 
 # 19. Automatic ipvlan container veth conntrack scrubber (ctscrub0/ctscrub1) & host shim-br0 immunity
 IPV_DIR="$TMP_ROOT/ipvlan_test"
@@ -913,7 +913,7 @@ dbg_macv=$(PATH="$IPV_BIN:$PATH" IPV_STATE_DIR="$IPV_STATE" IPV_LOG="$IPV_LOG" M
 echo "$dbg_macv" | grep -q "macvlan conntrack scrubber & LAN bypass routing active" || fail "piawg -d did not report active macvlan scrubber & LAN bypass"
 ! echo "$dbg_macv" | grep -q "unbound variable" || fail "piawg -d hit unbound variable on macvlan"
 rm -f "$IPV_STATE/ctscrub0"
-pass "automatic ipvlan/macvlan veth conntrack scrubber, live PIAWG_LAN_BYPASS peer sync, teardown & host shim-br0 immunity"
+pass "[Network] Run ipvlan/macvlan veth conntrack scrubber, live PIAWG_LAN_BYPASS peer sync, and shim-br0 immunity"
 
 # 20. Audit regressions: newline injection block, site-to-site AllowedIPs filter, entrypoint symlink guard & VLAN NIC sync
 # 20a. Reject multi-line values in PIAWG_DNS1 / PIAWG_DNS2 / PIAWG_ALLOWED_IPS (entrypoint & CLI)
@@ -972,7 +972,7 @@ sed -i 's/^PostUp =/  PostUp =/; s/^PostDown =/  PostDown =/' "$VLAN_DIR/awg0.co
 PIAWG_ENTRYPOINT_INIT_ONLY=1 PIAWG_DIR="$VLAN_DIR" PIAWG_EGRESS_DEV="eth0.20" REAL_AWG="$MOCK_AWG" "$ENTRYPOINT_BIN" >/dev/null
 grep -q -- "-o eth0.20 -j MASQUERADE" "$VLAN_DIR/awg0.conf" || fail "indented VLAN egress NIC did not update from br0.10 to eth0.20"
 ! grep -q -- "br0.10" "$VLAN_DIR/awg0.conf" || fail "stale VLAN egress NIC br0.10 remained in awg0.conf"
-pass "security & edge-case audit regressions (newline injection, site-to-site AllowedIPs filter, entrypoint symlinks & VLAN NIC sync)"
+pass "[Security] Block newline injection, filter site-to-site AllowedIPs, guard entrypoint symlinks, and sync VLAN NICs"
 
 # 21. piawg -obfs (Phase 1): 0-client tolerance, non-TTY guardrail, full 2.0/3.1/1.5/utr/rotate matrix, STUN I1, live reload verify & -d profile detection
 OBFS_BIN="$TMP_ROOT/mock_obfs_bin"
@@ -1382,7 +1382,7 @@ rm -f "$LEG_DIR/.obfs_initialized"
 PIAWG_TEST_DOCKER=1 PIAWG_DIR="$LEG_DIR" PIAWG_SKIP_SYNC=1 REAL_AWG="$OBFS_BIN/awg" "$PIAWG_BIN" -rs 1 -y >/dev/null
 [[ -f "$LEG_DIR/.obfs_initialized" ]] || fail "piawg -rs did not restore .obfs_initialized from backup"
 
-pass "piawg -obfs Phase 1 (0-client tolerance, non-TTY guard, 2.0/3.1/1.5/utr/rotate matrix, STUN I1, live reload verify, -d profiles & .obfs_initialized backup/restore)"
+pass "[Obfuscation] Support 2.0/3.1/1.5/utr/rotate matrix, STUN I1, live reload verify, -d profiles, and .obfs_initialized backup/restore"
 
 # 22. Phase 2: piawg -a first-time onboarding (TTY PTY), interactive piawg -obfs menu (1.5 hidden), non-TTY fallback & .obfs_initialized persistence
 P2_NONTTY_DIR="$TMP_ROOT/p2_nontty"
@@ -1542,7 +1542,7 @@ PIAWG_TEST_DOCKER=1 PIAWG_DIR="$P2_PTY20_DIR" PIAWG_SKIP_SYNC=1 REAL_AWG="$OBFS_
 [[ "$(grep -cE '^H[1-4] = [0-9]+$' "$P2_PTY20_DIR/awg0.conf")" == "4" ]] || fail "CLI piawg -obfs utr did not switch server to utr"
 [[ "$(grep -cE '^H[1-4] = [0-9]+$' "$P2_PTY20_DIR/configs/pty_second.conf")" == "4" ]] || fail "CLI piawg -obfs utr did not sync utr to client"
 
-pass "piawg Phase 2 (PTY first-time onboarding, interactive -obfs menu hiding utr & 1.5, CLI-only utr, non-TTY fallback & .obfs_initialized persistence)"
+pass "[Obfuscation/PTY] Run first-time onboarding, interactive -obfs menu, CLI-only utr, non-TTY fallback, and .obfs_initialized persistence"
 
 # 23. rebuild_awg_iface awg-quick output filter: hides userspace-fallback boilerplate while preserving real errors & exit codes
 FILTER_OBFS_QUICK="$TMP_ROOT/mock_obfs_quick_filter"
@@ -1635,9 +1635,9 @@ if ! kill -0 "$bg_pid" 2>/dev/null; then
   fail "background daemon spawned by awg-quick up died after PTY closed (SIGHUP/setsid failure)"
 fi
 kill "$bg_pid" 2>/dev/null || true
-pass "rebuild_awg_iface isolates PTY/SIGHUP (setsid), filters userspace boilerplate & preserves real errors"
+pass "[Reload] Isolate PTY/SIGHUP via setsid, filter userspace boilerplate, and preserve real errors"
 
-# 25. Jmin/Jmax bounds verification across repeated runs (50 iterations) for all profiles + entrypoint.sh
+# 24. Obfuscation: Jmin/Jmax bounds verification across repeated runs (50 iterations) for all profiles + entrypoint.sh
 python3 - "$PIAWG_BIN" "$ENTRYPOINT_BIN" "$OBFS_BIN/awg" << 'PY'
 import re, subprocess, sys
 
@@ -1689,9 +1689,9 @@ assert len(blocks) == 50, f"entrypoint: expected 50 blocks, got {len(blocks)}"
 for idx, blk in enumerate(blocks):
     check_j_bounds(blk, f"entrypoint#{idx+1}")
 PY
-pass "Jmin/Jmax bounds verified across 50 iterations for all profiles (2.0, 3.1, utr, 1.5) and entrypoint.sh"
+pass "[Obfuscation] Keep Jmin/Jmax within bounds across 50 iterations for all profiles and entrypoint"
 
-# 26. cmd_restore cross-profile warning & need_restart=1 preservation (no rebuild_awg_iface)
+# 25. Restore: cross-profile warning & need_restart=1 preservation (no rebuild_awg_iface)
 RS_PROF_DIR="$TMP_ROOT/restore_prof_warn"
 PIAWG_ENTRYPOINT_INIT_ONLY=1 PIAWG_DIR="$RS_PROF_DIR" PIAWG_HOST="vpn.example.com" PIAWG_PORT="443" REAL_AWG="$OBFS_BIN/awg" "$ENTRYPOINT_BIN" >/dev/null
 cp "$RS_PROF_DIR/awg0.conf" "$OBFS_LIVE_CONF"
@@ -1732,9 +1732,9 @@ rs_same_out=$(
   "$PIAWG_BIN" -rs "$bk_20_name" -y 2>&1
 )
 ! echo "$rs_same_out" | grep -q "Obfuscation profile will change" || fail "cmd_restore printed spurious cross-profile warning on same-profile restore"
-pass "cmd_restore prints cross-profile warning (3.1 -> 2.0), piawg -obfs note & preserves need_restart=1 flow"
+pass "[Restore] Emit cross-profile warning (3.1 -> 2.0), piawg -obfs note, and preserve need_restart=1 flow"
 
-# 27. cmd_debug in Docker mode (PIAWG_TEST_DOCKER=1) requires amneziawg-go and rejects host kernel module fallback
+# 26. Diagnostics: Docker mode requires amneziawg-go and rejects host kernel module fallback
 DBG_KMOD_BIN="$TMP_ROOT/dbg_kmod_bin"
 mkdir -p "$DBG_KMOD_BIN"
 cp "$OBFS_BIN/awg" "$OBFS_BIN/ip" "$OBFS_BIN/iptables" "$OBFS_BIN/ss" "$OBFS_BIN/sysctl" "$OBFS_BIN/systemctl" "$DBG_KMOD_BIN/"
@@ -1765,9 +1765,9 @@ dbg_host_out=$(
 )
 echo "$dbg_host_out" | grep -q "amneziawg kernel module is loaded" || fail "cmd_debug on native host did not accept amneziawg kernel module (got: $dbg_host_out)"
 echo "$dbg_host_out" | grep -q "All core checks passed!" || fail "cmd_debug on native host failed with kernel module loaded (got: $dbg_host_out)"
-pass "cmd_debug requires amneziawg-go in Docker mode (no host kmod fallback) and accepts kmod on native host"
+pass "[Diagnostics] Require amneziawg-go in Docker mode and accept kernel module on native host"
 
-# 28. IPv6 leak prevention (ULA + ip6tables FORWARD REJECT, auto-probe, -ipv4 only, unified dual-stack across profiles, backup/restore & graceful fallback)
+# 27. IPv6: leak prevention (ULA + ip6tables FORWARD REJECT, auto-probe, -ipv4 only, dual-stack, backup/restore & fallbacks)
 V6_DIR="$TMP_ROOT/ipv6_block_test"
 V6_PROC="$TMP_ROOT/mock_proc_v6"
 V6_BIN="$TMP_ROOT/mock_v6_bin"
@@ -1875,9 +1875,9 @@ fb_off_out=$(
 )
 echo "$fb_off_out" | grep -q "PIAWG_IPV6_BLOCK=0" || fail "PIAWG_IPV6_BLOCK=0 did not log disabled"
 grep -q "^Address = 10.8.1.1/24$" "$TMP_ROOT/v6_fb_off/awg0.conf" || fail "PIAWG_IPV6_BLOCK=0 added ULA"
-pass "IPv6 leak prevention (auto-probe, ULA + ip6tables REJECT, -ipv4 only, unified dual-stack, backup/restore & graceful fallbacks)"
+pass "[IPv6] Enforce leak prevention with auto-probe, ULA + ip6tables REJECT, -ipv4, dual-stack, and graceful fallbacks"
 
-# 29. 'IPv4 only' label across client commands (-a, -l, -c, -s, -qr & disabled list)
+# 28. IPv6: 'IPv4 only' label across client commands (-a, -l, -c, -s, -qr & disabled list)
 V4TAG_DIR="$TMP_ROOT/v4_label_test"
 V4TAG_PROC="$TMP_ROOT/v4_label_proc"
 V4TAG_BIN="$TMP_ROOT/v4_label_bin"
@@ -1939,9 +1939,9 @@ list_dis_out=$(PIAWG_DIR="$V4TAG_DIR" "$PIAWG_BIN" -l)
 echo "$list_dis_out" | grep -q "^routerv4 (IPv4 only)$" || fail "-l disabled section missing 'routerv4 (IPv4 only)'"
 conn_dis_out=$(PIAWG_DIR="$V4TAG_DIR" REAL_AWG="$V4TAG_AWG" "$PIAWG_BIN" -c)
 echo "$conn_dis_out" | grep -q "^routerv4 (IPv4 only)$" || fail "-c disabled section missing 'routerv4 (IPv4 only)'"
-pass "'IPv4 only' label shown consistently across -a, -l, -c, -s, -qr & disabled lists (omitted for dual-stack)"
+pass "[IPv6] Show 'IPv4 only' label consistently across -a, -l, -c, -s, -qr, and disabled lists"
 
-# 29. Traffic statistics & live monitor (-stat)
+# 29. Stats: traffic statistics & live monitor (-stat)
 STAT_DIR="$TMP_ROOT/stat_test"
 PIAWG_ENTRYPOINT_INIT_ONLY=1 PIAWG_DIR="$STAT_DIR" PIAWG_HOST="stat.example.com" REAL_AWG="$MOCK_AWG" "$ENTRYPOINT_BIN" >/dev/null
 PIAWG_DIR="$STAT_DIR" "$PIAWG_BIN" -a iphone -y >/dev/null
@@ -2424,7 +2424,7 @@ conn = sqlite3.connect(sys.argv[1])
 row = conn.execute("SELECT all_time_down_bytes, all_time_up_bytes FROM peer_state WHERE pubkey = ?", (sys.argv[2],)).fetchone()
 assert row == (35000000, 3500000), f"Restored DB mismatch: {row}"
 PY
-pass "piawg -stat (SQLite WAL collector, tx->Down/rx->Up mapping, reboot-safe deltas, 56-col graphs, NO_COLOR, -live & backup/restore)"
+pass "[Stats] Collect SQLite WAL traffic, map tx/rx directions, render 56-col graphs, and support -live and backup/restore"
 
 # 30. Dynamic non-default server interface in -stat & blocking interface names on client creation
 STAT_WG1_DIR="$TMP_ROOT/stat_wg1_test"
@@ -2483,7 +2483,7 @@ for bad_name in wg1 WG1 Wg1 eth0 ETH0 wg0 WG0 pia0 PIA0; do
 done
 after_awg0_conf=$(cat "$STAT_DIR/awg0.conf")
 [[ "$before_awg0_conf" == "$after_awg0_conf" ]] || fail "rejected client creation modified server config"
-pass "dynamic interface in -stat (awg0 & wg1, no 'all' alias) & client creation blocks interface names"
+pass "[Stats] Support dynamic interface names in -stat and reject interface names during client creation"
 
 # 31. Live traffic monitor 1-second default refresh interval & elapsed-time rate accuracy
 LIVE_STEP_FILE="$TMP_ROOT/live_step_count"
@@ -2538,9 +2538,9 @@ dn_mbps, up_mbps = float(m.group(1)), float(m.group(2))
 assert 6.5 <= dn_mbps <= 9.5, f"Expected ~8.0 Mbps Down over 1s, got {dn_mbps} Mbps ({iphone_rows[1]!r})"
 assert 1.5 <= up_mbps <= 2.5, f"Expected ~2.0 Mbps Up over 1s, got {up_mbps} Mbps ({iphone_rows[1]!r})"
 PY
-pass "piawg -stat -live defaults to 1-second refresh interval with accurate elapsed-time rate math"
+pass "[Stats] Default -stat -live to 1-second refresh with accurate elapsed-time rate math"
 
-# 32. Batch 1 Audit Regressions (H1, H3, H4, H5, M1, M4, L1, L2, L3, L4)
+# 32. Security/Audit: Batch 1 hardening regressions (config parsing, permissions, validation & stats)
 
 # 32a. H1: IPv6 fallback strips [Peer] ULA AllowedIPs (enabled & disabled) to prevent awg-quick crash-loop / un-NATed leak, warns on dual-stack clients, and restores ULA on re-enable without touching -ipv4 peers
 B1_V6_DIR="$TMP_ROOT/b1_v6_fallback"
@@ -2754,9 +2754,9 @@ bash -c '
 grep -q "__pycache__" "$ROOT_DIR/.gitignore" && grep -q '\*\.py\[cod\]' "$ROOT_DIR/.gitignore" || fail "L4: .gitignore missing __pycache__ / *.py[cod]"
 grep -q "__pycache__" "$ROOT_DIR/.dockerignore" && grep -q '\*\.py\[cod\]' "$ROOT_DIR/.dockerignore" || fail "L4: .dockerignore missing __pycache__ / *.py[cod]"
 [[ ! -d "$ROOT_DIR/bin/__pycache__" ]] || fail "L4: bin/__pycache__ was created during test suite execution"
-pass "Batch 1 audit fixes (H1, H3, H4, H5, M1, M4, L1, L2, L3, L4)"
+pass "[Security/Audit] Verify Batch 1 hardening regressions (config parsing, permissions, validation, and stats)"
 
-# 33. Batch 2 audit regression tests (H2, M2, M3, M5, M6)
+# 33. Stats/Audit: Batch 2 regressions (bucket flushes, counter resets, SIGPIPE/SIGHUP & termios restore)
 
 # 33a. H2: Safe WAL traffic.db restore with active daemon, wiped-client non-resurrection, counter re-baselining & pre-v1.7 cleanup
 B2_H2_DIR="$TMP_ROOT/b2_h2_restore"
@@ -3214,7 +3214,7 @@ fi
 rm -f "$SYM_RL_LOCK" "$SYM_RL_TARGET"
 
 [[ ! -d "$ROOT_DIR/bin/__pycache__" ]] || fail "L4/Batch2: bin/__pycache__ was created during test suite execution"
-pass "Batch 2 audit fixes (H2, M2, M3, M5, M6)"
+pass "[Stats/Audit] Verify Batch 2 regressions (bucket flushes, counter resets, SIGPIPE/SIGHUP, and termios restore)"
 
 # ------------------------------------------------------------------------------
 # 34. v1.8.0: Native WireGuard (wg) profile, transitions, verify_awg_reload & PTY menu
@@ -3474,7 +3474,7 @@ run_wg_piawg -obfs wg -y >/dev/null || fail "wg test: 2.0 -> wg transition faile
 
 # Completions include wg
 grep -q '2.0 3.1 utr 1.5 wg rotate' "$ROOT_DIR/completions/piawg" || fail "wg test: completions/piawg missing wg"
-pass "v1.8.0 native WireGuard (wg) profile, transitions, reload verify, PTY menu & completions"
+pass "[Obfuscation/WG] Support native WireGuard (wg) profile, transitions, reload verify, PTY menu, and completions"
 
 # ------------------------------------------------------------------------------
 # 35. v1.8.0: Pre-restore _run_backup & failure propagation (non-blocking)
@@ -3538,7 +3538,7 @@ prb_count_post_force=$(ls -1 "$PRB_DIR/backups"/*.tgz | wc -l)
 (( prb_count_post_force == prb_count_pre_fail )) || fail "failed _run_backup under -force left behind a truncated archive"
 [[ -z "$(ls -A "$PRB_TMPDIR")" ]] || fail "failed _run_backup (-force) left temp files in TMPDIR: $(ls -la "$PRB_TMPDIR")"
 [[ -z "$(find "$PRB_DIR/backups" -maxdepth 1 -name '.piawg-bk.*')" ]] || fail "failed _run_backup (-force) left hidden .piawg-bk.* temp files"
-pass "v1.8.0 pre-restore _run_backup, atomic cleanup, default abort & -force override"
+pass "[Restore] Run pre-restore safety backup with atomic cleanup, default abort, and -force override"
 
 # ------------------------------------------------------------------------------
 # 36. v1.8.0: PiVPN WireGuard import, 2-pass sanitization, hooks, epochs & security
@@ -3863,7 +3863,7 @@ pivpn_ret_2=$(grep -c -- '-j RETURN' "$PIVPN_DIR/awg0.conf")
 (( pivpn_pu_2 == pivpn_pu_1 && pivpn_pd_2 == pivpn_pd_1 && pivpn_ret_2 == pivpn_ret_1 )) || \
   fail "PiVPN converter -> entrypoint.sh idempotency failed (PostUp $pivpn_pu_1->$pivpn_pu_2, PostDown $pivpn_pd_1->$pivpn_pd_2, RETURN $pivpn_ret_1->$pivpn_ret_2)"
 
-pass "v1.8.0 PiVPN WireGuard import, 2-pass sanitization, epochs, hooks, env_diffs, idempotency & security"
+pass "[Import/PiVPN] Sanitize WireGuard imports in 2 passes with epochs, hook stripping, env_diffs, and security guards"
 
 # ------------------------------------------------------------------------------
 # 37. v1.8.0: entrypoint.sh subnet precedence, INFO/WARNING split, NAT/TCPMSS repair & peer-marker guards
@@ -3944,7 +3944,7 @@ ep18_postdown_after=$(grep -cE '^PostDown[[:space:]]*=' "$EP18_DIR/awg0.conf")
   fail "ep18 idempotency failed: PostUp $ep18_postup_before->$ep18_postup_after, PostDown $ep18_postdown_before->$ep18_postdown_after"
 [[ "$(grep -c 'MASQUERADE' "$EP18_DIR/awg0.conf")" == "2" ]] || fail "ep18 idempotency: MASQUERADE count drifted"
 [[ "$(grep -c -- '--clamp-mss-to-pmtu' "$EP18_DIR/awg0.conf")" == "2" ]] || fail "ep18 idempotency: TCPMSS count drifted"
-pass "v1.8.0 entrypoint.sh subnet precedence, INFO/WARNING split, NAT/TCPMSS repair & peer-marker guards"
+pass "[Entrypoint] Enforce subnet precedence, INFO/WARNING split, NAT/TCPMSS repair, and peer-marker guards"
 
 # ------------------------------------------------------------------------------
 # 38. v1.8.0: piawg -d inactive IPv6 leak prevention warning & dual-mode forwarding hint
@@ -4002,7 +4002,7 @@ dbg_fwd_hint=$(
 echo "$dbg_fwd_hint" | grep -q -- "--sysctl net.ipv6.conf.all.forwarding=1" || fail "forwarding hint missing --sysctl guidance (got: $dbg_fwd_hint)"
 echo "$dbg_fwd_hint" | grep -q "network_mode: host" || fail "forwarding hint missing network_mode: host guidance (got: $dbg_fwd_hint)"
 echo "$dbg_fwd_hint" | grep -q "/etc/sysctl.d/" || fail "forwarding hint missing host OS /etc/sysctl.d/ guidance (got: $dbg_fwd_hint)"
-pass "v1.8.0 piawg -d inactive IPv6 warning (PIAWG_IPV6_BLOCK=1/unset vs 0) & dual-mode forwarding hint"
+pass "[Diagnostics] Warn on inactive IPv6 leak prevention and show dual-mode forwarding hint"
 
 # ------------------------------------------------------------------------------
 # 39. piawg -sync -ipv6 backfill, split-tunnel protection, disabled peers & -d [INFO] hint
@@ -4148,7 +4148,7 @@ dbg_after=$(PIAWG_DIR="$SYNC_V6_DIR" "$PIAWG_BIN" -d 2>&1 || true)
 ! echo "$dbg_after" | grep -q "full-tunnel client(s) are IPv4-only" || \
   fail "piawg -d still printed IPv4-only [INFO] hint after all eligible clients were upgraded (got: $dbg_after)"
 
-pass "piawg -sync -ipv6 (single, literal 'all', -all -y, disabled peer + -on, split-tunnel skip, -dry-run, inactive ULA & -d [INFO])"
+pass "[CLI/Sync] Backfill IPv6 via -sync -ipv6 across single/all/disabled/split-tunnel peers and -dry-run"
 
 # 40. Standardized ascending IPv4 sorting across all client lists, selectors, -sync -ipv6 & -stat views
 SORT_DIR="$TMP_ROOT/sort_ipv4_dir"
@@ -4415,9 +4415,9 @@ positions = [l_enabled.find(n) for n in ["zulu_two", "mike_three", "alpha_ten", 
 assert all(p != -1 for p in positions) and positions == sorted(positions), f"-l no-IPv4 fallback order wrong:\n{l_enabled}"
 PY
 
-pass "ascending numeric IPv4 sorting standardized across -c, -l, -qr, -s, -r, -off/-on (-v & menus), -sync -ipv6 & -stat (-live) + no-IPv4 fallback"
+pass "[CLI/Sort] Sort clients by ascending numeric IPv4 across all commands, menus, and -stat views"
 
-# 36. Universal empty-Enter/EOF cancel, [y/N] safety alignment, q rejection & interactive piawg main menu (v1.8.0)
+# 41. UI/Menu: universal empty-Enter/EOF cancel, [y/N] safety alignment, q rejection & interactive main menu
 UX_DIR="$TMP_ROOT/ux_v180"
 PIAWG_ENTRYPOINT_INIT_ONLY=1 PIAWG_DIR="$UX_DIR" PIAWG_HOST="vpn.example.com" PIAWG_PORT="51820" PIAWG_IPV6_BLOCK=1 REAL_AWG="$MOCK_AWG" "$ENTRYPOINT_BIN" >/dev/null
 sed -i 's|^Address = 10\.8\.1\.1/24$|Address = 10.8.1.1/24, fd42:1234:5678::1/64|' "$UX_DIR/awg0.conf"
@@ -5088,7 +5088,7 @@ PY
 # Verify non-TTY bare piawg never emits alt-screen sequences
 ! printf '%s' "$bare_nontty_out" | grep -q $'\x1b\[?1049' || fail "non-TTY bare piawg unexpectedly emitted alt-screen sequence"
 
-pass "universal empty-Enter/EOF cancel, [y/N] safety prompts, q rejection & interactive piawg main menu (alt-screen + exit-to-quit)"
+pass "[UI/Menu] Standardize empty-Enter/EOF cancel, [y/N] prompts, q rejection, and interactive main menu"
 
 # 36f. `piawg -stat -live` in a real PTY ignores non-Enter keys (q/x), exits immediately on Enter, Ctrl+C (SIGINT), and SIGHUP with cursor & ECHOCTL restored
 python3 - "$PIAWG_BIN" "$STAT_DIR" "$STAT_AWG" << 'PY' || fail "piawg -stat -live PTY Enter/signal exit test failed"
@@ -5184,7 +5184,7 @@ run_live_case("enter", lambda m_fd, proc: os.write(m_fd, b"\r"))
 run_live_case("sigint", lambda m_fd, proc: os.write(m_fd, b"\x03"))
 run_live_case("sighup", lambda m_fd, proc: os.killpg(proc.pid, signal.SIGHUP))
 PY
-pass "piawg -stat -live PTY Enter, Ctrl+C (SIGINT), and SIGHUP instant exit with cursor & ECHOCTL restore"
+pass "[Stats/PTY] Exit -stat -live cleanly on Enter, SIGINT, and SIGHUP with cursor and ECHOCTL restore"
 
 # 36g. Menu option 10) Traffic graphs with dynamic interface (awg0 & custom wg0), ascending IPv4 order incl. disabled peers, server/client graphs, q rejection, and empty-Enter cancel
 MENU_WG0_DIR="$TMP_ROOT/menu_wg0_dir"
@@ -5386,9 +5386,9 @@ finally:
         proc.wait(timeout=2)
     os.close(m_fd)
 PY
-pass "menu option 10 Traffic graphs dynamic interface (wg0 & awg0), IPv4 ordering, disabled peers, q rejection & Enter cancel"
+pass "[UI/Menu] Render option 10 traffic graphs with dynamic interface, IPv4 ordering, disabled peers, and cancel handling"
 
-# 42. Regression tests for code-review findings (C1, M1-M6 + guards)
+# 42. Signal/Import/Sync: regression tests for mid-batch SIGINT, target guards, PiVPN import & live render cleanup
 
 # 42a. C1: Interrupting multi-client -off and -r mid-batch still syncs the first peer via awg syncconf
 C1_DIR="$TMP_ROOT/c1_midbatch"
@@ -5510,7 +5510,7 @@ conf_txt2 = open(os.path.join(c1_dir, "awg0.conf")).read()
 assert "c1a" not in conf_txt2, "C1 (-r): c1a still in awg0.conf"
 assert "### begin c1b ###" in conf_txt2, "C1 (-r): c1b unexpectedly removed"
 PY
-pass "C1: mid-batch SIGINT on -off and -r still invokes awg syncconf for already-mutated peer"
+pass "[CLI/Signal] Sync already-mutated peers via awg syncconf on mid-batch SIGINT during -off and -r"
 
 # 42b. M1 + -sync -ipv6 -y guard: client conf update failure leaves server conf untouched
 M1_DIR="$TMP_ROOT/m1_ipv6_fault"
@@ -5542,7 +5542,7 @@ m1_out=$(PIAWG_DIR="$M1_DIR" PIAWG_EXPORT_DIR="$M1_DIR/symlink_export" "$PIAWG_B
 echo "$m1_out" | grep -q "Failed to update" || fail "M1: expected client conf update failure message: $m1_out"
 diff -u "$M1_DIR/awg0.conf.before" "$M1_DIR/awg0.conf" || fail "M1: server awg0.conf was mutated despite client conf update failure"
 diff -u "$M1_DIR/faultcli.conf.before" "$M1_DIR/configs/faultcli.conf" || fail "M1: client conf was left partially mutated on failure"
-pass "M1 & guard: -sync -ipv6 -y target guard + client failure leaves server & client configs untouched"
+pass "[CLI/Sync] Enforce -sync -ipv6 -y target guard and keep server/client configs untouched on failure"
 
 # 42c. M3 & M4: PiVPN import with missing wg0.conf PrivateKey (fallback to keys/server_priv) & legacy #DISABLED# peers
 M34_DIR="$TMP_ROOT/m34_pivpn"
@@ -5624,7 +5624,7 @@ echo "$m34_list" | grep -q "old_dis2" || fail "M4: old_dis2 not visible in piawg
 m34_off=$(PIAWG_DIR="$M34_DIR" "$PIAWG_BIN" -off -v 2>&1)
 echo "$m34_off" | grep -q "old_dis1" || fail "M4: old_dis1 not listed as disabled: $m34_off"
 echo "$m34_off" | grep -q "old_dis2" || fail "M4: old_dis2 not listed as disabled: $m34_off"
-pass "M3 & M4: PiVPN import server_priv injection, empty-key rejection & legacy #DISABLED# peers"
+pass "[Import/PiVPN] Guard server_priv injection, reject empty keys, and preserve legacy #DISABLED# peers"
 
 # 42d. M5 & M6: render_live() restores signal handlers and safely closes wakeup pipe without FD errors
 python3 - "$ROOT_DIR/bin/piawg-stat" "$C1_DIR" "$MOCK_AWG" << 'PY' || fail "M5/M6 render_live teardown test failed"
@@ -5655,7 +5655,7 @@ finally:
     signal.signal(signal.SIGINT, orig_int)
     signal.signal(signal.SIGTERM, orig_term)
 PY
-pass "M5 & M6: render_live() restores signal handlers & tears down wakeup pipe/termios cleanly"
+pass "[Stats/Signal] Restore signal handlers and tear down wakeup pipe/termios cleanly in render_live()"
 
 # 43. Scoped firewall rules: canonical CIDR, ordering, coexistence/PostDown safety, idempotency, legacy upgrade & piawg -d
 SCOPE_DIR="$TMP_ROOT/scoped_fw"
@@ -6007,7 +6007,7 @@ grep -q -- "-o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu" 
 PIAWG_DIR="$SCOPE_DIR" PIAWG_BACKUP_DIR="$SCOPE_DIR/backups" "$PIAWG_BIN" -bk >/dev/null
 scope_bk=$(ls -1 "$SCOPE_DIR/backups"/*.tgz | head -n1)
 PIAWG_DIR="$SCOPE_DIR" PIAWG_BACKUP_DIR="$SCOPE_DIR/backups" "$PIAWG_BIN" -rs "$(basename "$scope_bk")" -y >/dev/null
-pass "scoped firewall rules: canonical CIDR, ordering, coexistence PostDown safety, idempotency, legacy upgrade, piawg -d & backup/restore"
+pass "[Firewall] Enforce scoped FORWARD/NAT/TCPMSS rules, ordering, coexistence PostDown safety, idempotency, and legacy upgrade"
 
 # 44. v2.0.0 Zero Trust LAN Isolation (init/upgrade/restore matrix, CLI, target normalization, mutual exclusion, atomic iptables/ip6tables, DOCKER-USER, -d drift, PTY & completions)
 
@@ -6057,7 +6057,7 @@ upg_dbg=$(
   PIAWG_DIR="$LAN_UPG_DIR" REAL_AWG="$OBFS_BIN/awg" "$PIAWG_BIN" -d 2>&1
 )
 echo "$upg_dbg" | grep -q "LAN isolation paused (default=allow)" || fail "v2.0: piawg -d missing default=allow transition warning: $upg_dbg"
-pass "v2.0.0 init & upgrade matrix (fresh default=deny vs v1.x upgrade default=allow + startup & -d notices)"
+pass "[LAN/Init] Separate fresh default=deny from v1.x upgrade default=allow with startup and -d notices"
 
 # 44b. Stateful IPv4 + IPv6 simulator (with DOCKER-USER), client creation (-full, PTY, pure IPv4 rejection), target validation & mutual exclusion
 LAN_BIN="$TMP_ROOT/lan_v2_bin"
@@ -6197,7 +6197,7 @@ echo "$full_clr_out" | grep -Fxq "friend1 now has full LAN access (previous spec
   fail "v2.0: -full over specific rules emitted wrong message: $full_clr_out"
 run_lan_v2 -lan -reset friend1 >/dev/null
 ! grep -q "^friend1 " "$LAN_FRESH_DIR/lan-access.conf" || fail "v2.0: -reset did not clear friend1 rules"
-pass "v2.0.0 client creation (-full, PTY, IPv4 name guard), target normalization, protocol merge/split & mutual exclusion"
+pass "[LAN/CLI] Handle -full creation, IPv4 name guard, target normalization, protocol merge/split, and mutual exclusion"
 
 # 44c. Terminal Output Formats (piawg -lan overview, piawg -lan <client> 5-field detail, piawg -l 4th column, disabled & default=allow states)
 ov_deny=$(run_lan_v2 -lan | cat)
@@ -6262,7 +6262,7 @@ echo "$l_allow" | grep -q "LAN: open" || fail "v2.0: piawg -l did not show LAN: 
 
 # Switch back to default=deny (no lockout prompt because my-phone is enabled & full)
 run_lan_v2 -lan -default deny </dev/null >/dev/null
-pass "v2.0.0 fixed-column outputs (-lan overview, -lan <client> 5-field detail, -l compact status & default=allow saved state)"
+pass "[LAN/CLI] Format fixed-column outputs for -lan overview, 5-field detail, -l compact status, and default=allow state"
 
 # 44d. Atomic firewall verification (iptables-restore --noflush, ip6tables, DOCKER-USER, -off/-on, -sync DNS, lockout warning & piawg -d drift)
 ! grep -q "noflush=0" "$LAN_RLOG" || fail "v2.0: iptables-restore ran WITHOUT --noflush!"
@@ -6449,7 +6449,7 @@ grep -q '"-d 198.18.55.0/24 -j REJECT --reject-with icmp-admin-prohibited"' "$CU
   fail "v2.0: custom non-RFC1918 VPN subnet 198.18.55.0/24 not dynamically blocked in Rule 4"
 grep -q '"-s 198.18.55.2/32 -d 198.18.55.3/32 -p tcp -m tcp --dport 22 -j RETURN"' "$CUST_STATE" || \
   fail "v2.0: peer-to-peer allow rule in custom VPN subnet missing"
-pass "v2.0.0 atomic iptables/ip6tables reload, DOCKER-USER, -sync DNS, -off/-on, lockout guard, -d drift & custom subnet"
+pass "[LAN/Firewall] Apply atomic iptables/ip6tables reload, DOCKER-USER hooks, -sync DNS, -off/-on, lockout guard, and -d drift"
 
 # 44e. Backup/Restore Matrix (v2.0+ vs v1.x vs PiVPN vs tampered lan-access.conf), Interactive -lan PTY Menu & Bash Completions
 run_lan_v2 -bk >/dev/null
@@ -6682,7 +6682,7 @@ bash -c '
   COMP_WORDS=(piawg -lan -deny -); COMP_CWORD=3; _piawg
   printf "%s\n" "${COMPREPLY[@]}" | grep -qx -- "-all"
 ' _ "$ROOT_DIR/completions/piawg" || fail "v2.0: bash completion check for -lan / -a -full failed"
-pass "v2.0.0 restore matrix (v2.0 vs v1.x vs PiVPN vs tampered), interactive -lan PTY menu & bash completions"
+pass "[LAN/Restore] Handle v2.0/v1.x/PiVPN/tampered restore matrix, interactive -lan PTY menu, and bash completions"
 
 # 44f. Global LAN allow rules (-all / @all, structural separation from bare all/global client names, firewall, piawg -d, restore, interactive PTY)
 # Error handling for -all
@@ -6898,7 +6898,7 @@ finally:
         proc.wait(timeout=2)
     os.close(m_fd)
 PY
-pass "v2.0.0 global LAN allow/deny (-all / @all, bare all/global client separation, firewall, piawg -d, restore & interactive PTY)"
+pass "[LAN/Global] Support global -all/@all rules, bare client name separation, firewall sync, -d, restore, and PTY menu"
 
 # 44g. Sub-menu alt-screen redraw on cancel/navigation, tall-output pager, unified spacing & 10+ number alignment
 ALIGN_DIR="$TMP_ROOT/lan_align_test"
@@ -7061,7 +7061,7 @@ finally:
         proc.wait(timeout=2)
     os.close(m_fd)
 PY
-pass "sub-menu alt-screen redraw on cancel/navigation, tall-output pager, unified spacing & 10+ number alignment"
+pass "[UI/Menu] Redraw sub-menus in alt-screen with tall-output pager, unified spacing, and 10+ index alignment"
 
 # 44h. Continuous in-place -lan loops (-full, -reset, -allow, -deny), short-terminal fallback & _mark_menu_cancelled on [y/N] decline
 LAN_LOOP_DIR="$TMP_ROOT/lan_loop_test"
@@ -7304,7 +7304,7 @@ finally:
         proc.wait(timeout=2)
     os.close(m_fd)
 PY
-pass "continuous in-place -lan loops (-full/-reset/-allow/-deny), short-terminal fallback & -obfs [y/N] cancel pause skip"
+pass "[UI/LAN] Run continuous in-place -lan loops, short-terminal fallback, and -obfs [y/N] cancel pause skip"
 
 # 44i. Root-mode _PIAWG_MENU_CANCEL_FILE purge immunity & _mark_menu_cancelled hardening
 ! grep -qE '(^|[^_])PIAWG_MENU_CANCEL_FILE' "$PIAWG_BIN" || fail "44i: unprefixed PIAWG_MENU_CANCEL_FILE still present in bin/piawg"
@@ -7342,10 +7342,10 @@ bash -c '
   fail "44i: _mark_menu_cancelled hardening checks failed"
 }
 rm -f "$CANCEL_OK" "$CANCEL_TARGET" "$CANCEL_SYM"
-pass "root-mode _PIAWG_MENU_CANCEL_FILE purge immunity & _mark_menu_cancelled hardening"
+pass "[UI/Security] Protect _PIAWG_MENU_CANCEL_FILE in root mode and harden _mark_menu_cancelled"
 
 # ==============================================================================
-# 45. v2.0.0 Security, Firewall & Network-Mode Audit Regressions (C-1..M-3)
+# 45. LAN/Security/Firewall: isolation, import validation, custom iface, IPv6 idempotency, rp_filter & multi-NIC egress
 # ==============================================================================
 
 # 45a. [C-1] & [H-2]: PIAWG_LAN_IN_<iface>, multicast/reserved ranges, DNAT companion rules, legacy INPUT hook pruning, drift & teardown
@@ -7476,7 +7476,7 @@ for p in sys.argv[1:3]:
         for r in f.get(h, []):
             assert "PIAWG_LAN" not in r, f"Hook remained in {h}: {r}"
 PY
-pass "[C-1], [H-2] & [M-2]: PIAWG_LAN_IN_<iface>, multicast blocks, DNAT --ctorigdst rules, DOCKER-USER ordering & teardown"
+pass "[LAN/Firewall] Enforce PIAWG_LAN_IN_<iface>, multicast blocks, DNAT --ctorigdst rules, DOCKER-USER ordering, and teardown"
 
 # 45b. [C-2]: Strict restore hook/section validator & -force separation
 C2_DIR="$TMP_ROOT/audit_c2"
@@ -7535,7 +7535,7 @@ fi
 # Verify -force STILL legitimately overrides network-mode mismatch on clean backup
 PIAWG_TEST_DOCKER=1 PIAWG_TEST_NET_MODE="bridge" PIAWG_DIR="$C2_DIR" "$PIAWG_BIN" -rs "$(basename "$c2_clean_bk")" -y -force >/dev/null || \
   fail "C-2: -force failed to override clean network-mode mismatch"
-pass "[C-2]: strict [Interface]/[Peer] validator, all-line hook/SaveConfig scan & -force RCE separation"
+pass "[Security/Import] Enforce strict [Interface]/[Peer] validator, hook/SaveConfig scan, and -force RCE separation"
 
 # 45c. [H-1]: Custom PIAWG_IFACE=wg0 persistence across legacy setupVars.conf sync, restore, compose & docs
 H1_DIR="$TMP_ROOT/audit_h1"
@@ -7592,7 +7592,7 @@ grep -qx 'PIAWG_IFACE="wg0"' "$H1_DIR/setupVars.conf" || fail "H-1: cmd_restore 
 grep -q 'PIAWG_IFACE=\${PIAWG_IFACE:-awg0}' "$ROOT_DIR/docker-compose.yml" || fail "H-1: docker-compose.yml missing PIAWG_IFACE"
 grep -q '^PIAWG_IFACE=awg0$' "$ROOT_DIR/docker/.env.example" || fail "H-1: docker/.env.example missing PIAWG_IFACE"
 grep -q 'PIAWG_IFACE=\${PIAWG_IFACE:-awg0}' "$ROOT_DIR/README.md" || fail "H-1: README.md compose snippet missing PIAWG_IFACE"
-pass "[H-1]: custom PIAWG_IFACE=wg0 persisted in entrypoint, cmd_restore, compose, .env.example & README"
+pass "[Config/Iface] Persist custom PIAWG_IFACE=wg0 across entrypoint, restore, compose, .env.example, and README"
 
 # 45d. [H-3]: Idempotent ip6tables PostUp/PostDown, legacy awg0.conf upgrade & multi-duplicate PostDown drain
 H3_DIR="$TMP_ROOT/audit_h3"
@@ -7633,7 +7633,7 @@ PATH="$H3_BIN:$PATH" bash -c "${v6_up_cmd//%i/awg0}"
 python3 -c 'import json, sys; assert len(json.load(open(sys.argv[1]))["filter"]["FORWARD"]) == 2' "$H3_ST6" || fail "H-3: PostUp added duplicate ip6tables rule"
 PATH="$H3_BIN:$PATH" bash -c "${v6_down_cmd//%i/awg0}"
 python3 -c 'import json, sys; assert json.load(open(sys.argv[1]))["filter"]["FORWARD"] == []' "$H3_ST6" || fail "H-3: PostDown did not drain all duplicate ip6tables rules"
-pass "[H-3]: idempotent ip6tables PostUp/PostDown, legacy config upgrade & SIGKILL duplicate drain"
+pass "[IPv6/Firewall] Ensure idempotent ip6tables PostUp/PostDown, legacy config upgrade, and SIGKILL duplicate drain"
 
 # 45e. [H-4]: macvlan/ipvlan rp_filter diagnostics in piawg -d & container --sysctl docs
 touch "$IPV_STATE/ctscrub0"
@@ -7657,7 +7657,7 @@ echo "$rp_warn_dbg" | grep -q "Strict rp_filter=1 detected (all=0, ctscrub1=0, e
 rm -f "$IPV_STATE/ctscrub0"
 grep -q -- "--sysctl net.ipv4.conf.all.rp_filter=0 --sysctl net.ipv4.conf.default.rp_filter=0" "$ROOT_DIR/README.md" || \
   fail "H-4: README.md missing container rp_filter --sysctl guidance"
-pass "[H-4]: macvlan/ipvlan rp_filter=1 FAIL/WARN diagnostics in piawg -d & container --sysctl docs"
+pass "[Diagnostics/Network] Detect macvlan/ipvlan rp_filter=1 FAIL/WARN in piawg -d and verify --sysctl docs"
 
 # 45f. [M-1]: Atomic lan-access.conf rollback on firewall failure & strict IPv6 ULA error propagation
 M1_DIR="$TMP_ROOT/audit_m1"
@@ -7717,7 +7717,7 @@ cp "$OBFS_BIN/awg-quick" "$M1_BIN/awg-quick"
 if MOCK_FAIL_V6_RESTORE=1 PATH="$M1_BIN:$PATH" OBFS_LIVE_CONF="$OBFS_LIVE_CONF" PIAWG_TEST_DOCKER=1 PIAWG_NO_SUDO=1 PIAWG_SKIP_SYNC=0 PIAWG_TEST_LAN_FIREWALL=1 PIAWG_DIR="$M1_DIR" REAL_AWG="$OBFS_BIN/awg" AWG_QUICK="$M1_BIN/awg-quick" "$PIAWG_BIN" -obfs 3.1 -y &>/dev/null; then
   fail "M-1: rebuild_awg_iface (-obfs) swallowed apply_lan_firewall failure!"
 fi
-pass "[M-1]: atomic lan-access.conf rollback & strict IPv6 ULA error propagation in -lan, -rs & -obfs"
+pass "[LAN/Atomic] Roll back lan-access.conf atomically and propagate IPv6 ULA errors in -lan, -rs, and -obfs"
 
 # 45g. [M-3]: Multi-NIC PIAWG_EGRESS_DEV=br0,br1, host '! -o %i' vs bridge/macvlan '-o <dev>', and pre-overwrite restore PostDown teardown
 M3_HOST_DIR="$TMP_ROOT/audit_m3_host"
@@ -7785,10 +7785,10 @@ st = json.load(open(sys.argv[1]))
 for r in st["nat"].get("POSTROUTING", []):
     assert "10.8.1.0/24" not in r, f"Orphaned 10.8.1.0/24 NAT rule remained: {r}"
 PY
-pass "[M-3]: multi-NIC PIAWG_EGRESS_DEV, host '! -o %i' MASQUERADE & pre-overwrite restore PostDown teardown"
+pass "[Firewall/Egress] Support multi-NIC PIAWG_EGRESS_DEV, host '! -o %i' MASQUERADE, and pre-overwrite restore PostDown"
 
 # ==============================================================================
-# v2.0.0 Audit Polish Tests (M-4, M-5, M-6, L-1, L-2, L-3)
+# 46. LAN/CLI/Hardening: PIAWG_LAN_BYPASS private nets (M-4), non-TTY exits, lock ordering, pager & permissions
 # ==============================================================================
 
 # [M-4] Merge PIAWG_LAN_BYPASS non-RFC1918 CIDRs into get_private_v4_nets()
@@ -7816,7 +7816,7 @@ lan_chain = st["filter"].get("PIAWG_LAN_awg0", [])
 assert any("-d 198.51.100.0/24" in r and "-j REJECT" in r for r in lan_chain), f"Missing REJECT for 198.51.100.0/24: {lan_chain}"
 assert any("-d 198.51.100.50/32" in r and "--dport 443" in r and "-j RETURN" in r for r in lan_chain), f"Missing RETURN for 198.51.100.50:443: {lan_chain}"
 PY
-pass "[M-4]: PIAWG_LAN_BYPASS merged into private v4 nets (WAN-only blocked, -lan -allow accepted)"
+pass "[LAN/M-4] Merge PIAWG_LAN_BYPASS into private IPv4 nets (block WAN-only, allow -lan -allow)"
 
 # [M-5] Non-TTY exit 1 when -y or target args omitted, and unified ^[Yy]([Ee][Ss])?$ confirmation
 M5_DIR="$TMP_ROOT/audit_m5"
@@ -7877,7 +7877,7 @@ assert rc == 0 and "Backfilled IPv6" in out or "Updated" in out or "m5a" in out,
 rc, out = run_confirm(["-r", "m5a"], b"yes\r")
 assert rc == 0 and "Successfully deleted m5a" in out, f"-r 'yes' failed: rc={rc}\n{out}"
 PY
-pass "[M-5]: non-TTY exit code 1 for missing -y/targets & unified ^[Yy]([Ee][Ss])?$ parsing"
+pass "[CLI/TTY] Exit 1 in non-TTY mode for missing -y/targets and unify yes/no confirmation parsing"
 
 # [M-6] Lock ordering (prompt before acquire_lock + re-validate under lock) & symlink guard on .piawg.lock
 M6_DIR="$TMP_ROOT/audit_m6"
@@ -7961,7 +7961,7 @@ rc = proc.wait(timeout=5)
 text = buf.decode("utf-8", errors="replace")
 assert rc == 0 and "already disabled" in text, f"Under-lock re-validation failed: rc={rc}\n{text}"
 PY
-pass "[M-6]: prompt before acquire_lock, under-lock re-validation & .piawg.lock symlink guard"
+pass "[CLI/Lock] Prompt before acquire_lock, re-validate under lock, and guard .piawg.lock symlinks"
 
 # [L-1] Paged cmd_show (-s) in alt-screen on 24-row terminal with 0600 temp file unlinked on exit
 L1_DIR="$TMP_ROOT/audit_l1"
@@ -8014,7 +8014,7 @@ assert rc == 0 and "Up/Down Scroll" in text, f"L-1 pager did not activate: rc={r
 leaked = glob.glob(os.path.join(l1_tmp, "piawg-show.*"))
 assert not leaked, f"L-1 leaked temp files: {leaked}"
 PY
-pass "[L-1]: cmd_show (-s) pages tall configs in alt-screen and unlinks 0600 temp file"
+pass "[UI/Show] Page tall configs in alt-screen during -s and unlink 0600 temp file"
 
 # [L-2] Root scratch dir (/run) ignoring TMPDIR & piawg-stat os.umask(0o077) for WAL/SHM 0600
 grep -q 'export TMPDIR="/run"' "$PIAWG_BIN" || fail "L-2: bin/piawg does not set TMPDIR=/run under EUID==0"
@@ -8034,7 +8034,7 @@ for suffix in "-wal" "-shm"; do
     [[ "$(stat -c '%a' "$L2_DIR/traffic.db${suffix}")" == "600" ]] || fail "L-2: traffic.db${suffix} mode is not 600 (got $(stat -c '%a' "$L2_DIR/traffic.db${suffix}"))"
   fi
 done
-pass "[L-2]: root /run scratch dir hardening & piawg-stat 0600 SQLite/WAL/SHM permissions"
+pass "[Security/Perms] Harden root /run scratch dir and enforce 0600 SQLite/WAL/SHM permissions in piawg-stat"
 
 # [L-3] Dockerfile pinned Go minor tag + upstream refs, docker-compose security_opt & verify_awg_reload IPv6 filter
 grep -qE '^FROM --platform=\$BUILDPLATFORM golang:[0-9]+\.[0-9]+-bookworm AS go-builder$' "$ROOT_DIR/Dockerfile" || \
@@ -8049,7 +8049,7 @@ grep -q 'no-new-privileges:true' "$ROOT_DIR/docker-compose.yml" || \
   fail "L-3: docker-compose.yml missing no-new-privileges:true"
 grep -q 'PIAWG_LIVE_V6_FILTER="\$reload_v6_filter"' "$PIAWG_BIN" || \
   fail "L-3: verify_awg_reload() missing PIAWG_LIVE_V6_FILTER"
-pass "[L-3]: Dockerfile Go minor pin, compose no-new-privileges & verify_awg_reload IPv6 verify"
+pass "[Hardening] Verify Dockerfile Go minor pin, compose no-new-privileges, and IPv6 reload verification"
 
 # [M-4 alignment] Consistent PIAWG_LAN_BYPASS CIDR validation across entrypoint.sh and bin/piawg
 M4A_DIR="$TMP_ROOT/audit_m4_align"
@@ -8075,9 +8075,9 @@ echo "$m4a_err" | grep -q "Skipping invalid CIDR '203.0.113.0 /24'" || fail "M-4
 if PIAWG_DIR="$M4A_DIR" PIAWG_NO_SUDO=1 PIAWG_SKIP_SYNC=1 "$PIAWG_BIN" -lan -allow m4acli 203.0.113.5 &>/dev/null; then
   fail "M-4 align: bin/piawg accepted target from malformed inner-whitespace CIDR 203.0.113.0 /24"
 fi
-pass "[M-4 alignment]: malformed PIAWG_LAN_BYPASS CIDRs rejected with warnings in both entrypoint.sh and bin/piawg"
+pass "[LAN/M-4] Reject malformed PIAWG_LAN_BYPASS CIDRs with warnings in both entrypoint.sh and bin/piawg"
 
-# 46. Multi-instance host-mode concurrency hardening (-w 5 lock wait, pre--w upgrade, unique probe chains)
+# 47. Firewall/Concurrency: multi-instance host-mode hardening (-w 5 lock wait, pre--w upgrade, unique probe chains)
 CONC_DIR="$TMP_ROOT/host_conc_upgrade"
 CONC_BIN="$TMP_ROOT/host_conc_bin"
 CONC_V6_LOG="$TMP_ROOT/host_conc_v6.log"
@@ -8163,7 +8163,7 @@ echo "$conc_dbg_out" | grep -q "NAT Masquerade/SNAT rule detected (scoped: 10.8.
 echo "$conc_dbg_out" | grep -q "Scoped FORWARD & bidirectional TCPMSS rules active (awg0)" || \
   fail "conc: piawg -d did not recognize upgraded -w 5 FORWARD/TCPMSS rules: $conc_dbg_out"
 
-pass "multi-instance host-mode concurrency hardening (-w 5 lock wait, pre--w upgrade, unique <=28-char probe chains & piawg -d)"
+pass "[Firewall/Concurrency] Harden multi-instance host mode (-w 5 lock wait, pre--w upgrade, unique <=28-char probe chains, and -d)"
 
 echo ""
 echo "ALL DOCKER TESTS PASSED!"
