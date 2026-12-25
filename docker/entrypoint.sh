@@ -257,7 +257,7 @@ cleanup_ipvlan_lan_bypass() {
   rm -f "$state_file" 2>/dev/null || true
   if [[ -n "$egress_dev" && -n "$srv_cidr" ]]; then
     for (( _i=0; _i<10; _i++ )); do
-      iptables -t mangle -D PREROUTING -i "$egress_dev" -d "$srv_cidr" -j MARK --set-xmark 0x51a/0xfff 2>/dev/null || break
+      iptables -w 5 -t mangle -D PREROUTING -i "$egress_dev" -d "$srv_cidr" -j MARK --set-xmark 0x51a/0xfff 2>/dev/null || break
     done
   fi
   for (( _i=0; _i<10; _i++ )); do
@@ -300,10 +300,10 @@ sync_ipvlan_lan_bypass() {
   ip -4 rule add pref 80 to "$srv_cidr" lookup 201
 
   for (( _i=0; _i<10; _i++ )); do
-    iptables -t mangle -D PREROUTING -i "$egress_dev" -d "$srv_cidr" -j MARK --set-xmark 0x51a/0xfff 2>/dev/null || break
+    iptables -w 5 -t mangle -D PREROUTING -i "$egress_dev" -d "$srv_cidr" -j MARK --set-xmark 0x51a/0xfff 2>/dev/null || break
   done
-  iptables -t mangle -I PREROUTING 2 -i "$egress_dev" -d "$srv_cidr" -j MARK --set-xmark 0x51a/0xfff 2>/dev/null || \
-    iptables -t mangle -A PREROUTING -i "$egress_dev" -d "$srv_cidr" -j MARK --set-xmark 0x51a/0xfff
+  iptables -w 5 -t mangle -I PREROUTING 2 -i "$egress_dev" -d "$srv_cidr" -j MARK --set-xmark 0x51a/0xfff 2>/dev/null || \
+    iptables -w 5 -t mangle -A PREROUTING -i "$egress_dev" -d "$srv_cidr" -j MARK --set-xmark 0x51a/0xfff
 
   # macvlan already demultiplexes by its dedicated container MAC; only ipvlan requires
   # registering active peer /32s on egress_dev to populate the kernel ipvlan L2 IP hash table.
@@ -371,14 +371,14 @@ teardown_ipvlan_ct_scrubber() {
   CTSCRUB_SRV_CIDR=""
   if [[ -n "$CTSCRUB_DEV" && -n "$CTSCRUB_IP" ]]; then
     for (( _i=0; _i<10; _i++ )); do
-      iptables -t mangle -D PREROUTING -i "$CTSCRUB_DEV" -d "$CTSCRUB_IP" -j PIAWG_CTSCRUB 2>/dev/null || break
+      iptables -w 5 -t mangle -D PREROUTING -i "$CTSCRUB_DEV" -d "$CTSCRUB_IP" -j PIAWG_CTSCRUB 2>/dev/null || break
     done
   fi
-  iptables -t mangle -F PIAWG_CTSCRUB 2>/dev/null || true
-  iptables -t mangle -X PIAWG_CTSCRUB 2>/dev/null || true
+  iptables -w 5 -t mangle -F PIAWG_CTSCRUB 2>/dev/null || true
+  iptables -w 5 -t mangle -X PIAWG_CTSCRUB 2>/dev/null || true
   if [[ -n "$CTSCRUB_DEV" ]]; then
     for (( _i=0; _i<10; _i++ )); do
-      iptables -t filter -D FORWARD -i "$CTSCRUB_DEV" -o ctscrub0 -j ACCEPT 2>/dev/null || break
+      iptables -w 5 -t filter -D FORWARD -i "$CTSCRUB_DEV" -o ctscrub0 -j ACCEPT 2>/dev/null || break
     done
   fi
   for (( _i=0; _i<10; _i++ )); do
@@ -462,16 +462,16 @@ setup_ipvlan_ct_scrubber() {
     done
     ip -4 rule add pref 50 fwmark 0x51a/0xfff iif "$egress_dev" lookup 200
 
-    iptables -t mangle -N PIAWG_CTSCRUB 2>/dev/null || iptables -t mangle -F PIAWG_CTSCRUB
-    iptables -t mangle -A PIAWG_CTSCRUB -p udp --dport "$listen_port" -j RETURN
-    iptables -t mangle -A PIAWG_CTSCRUB -j MARK --set-xmark 0x51a/0xfff
+    iptables -w 5 -t mangle -N PIAWG_CTSCRUB 2>/dev/null || iptables -w 5 -t mangle -F PIAWG_CTSCRUB
+    iptables -w 5 -t mangle -A PIAWG_CTSCRUB -p udp --dport "$listen_port" -j RETURN
+    iptables -w 5 -t mangle -A PIAWG_CTSCRUB -j MARK --set-xmark 0x51a/0xfff
     for (( _i=0; _i<10; _i++ )); do
-      iptables -t mangle -D PREROUTING -i "$egress_dev" -d "$egress_ip" -j PIAWG_CTSCRUB 2>/dev/null || break
+      iptables -w 5 -t mangle -D PREROUTING -i "$egress_dev" -d "$egress_ip" -j PIAWG_CTSCRUB 2>/dev/null || break
     done
-    iptables -t mangle -I PREROUTING 1 -i "$egress_dev" -d "$egress_ip" -j PIAWG_CTSCRUB
+    iptables -w 5 -t mangle -I PREROUTING 1 -i "$egress_dev" -d "$egress_ip" -j PIAWG_CTSCRUB
 
-    iptables -t filter -C FORWARD -i "$egress_dev" -o ctscrub0 -j ACCEPT 2>/dev/null || \
-      iptables -t filter -I FORWARD 1 -i "$egress_dev" -o ctscrub0 -j ACCEPT
+    iptables -w 5 -t filter -C FORWARD -i "$egress_dev" -o ctscrub0 -j ACCEPT 2>/dev/null || \
+      iptables -w 5 -t filter -I FORWARD 1 -i "$egress_dev" -o ctscrub0 -j ACCEPT
   ); then
     teardown_ipvlan_ct_scrubber
     log "WARNING: Failed to enable ipvlan conntrack scrubber on ${egress_dev}; VPN clients may connect without internet access."
@@ -566,10 +566,10 @@ build_nat_rules() {
   vpn_cidr="$(canonical_ipv4_cidr "$sub")"
   [[ -n "$net_mode" ]] || net_mode="$(detect_net_mode)"
 
-  up="iptables -C FORWARD -o %i -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || iptables -A FORWARD -o %i -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT"
-  up="${up}; iptables -C FORWARD -i %i -j ACCEPT 2>/dev/null || iptables -A FORWARD -i %i -j ACCEPT"
-  down="while iptables -D FORWARD -o %i -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null; do :; done"
-  down="${down}; while iptables -D FORWARD -i %i -j ACCEPT 2>/dev/null; do :; done"
+  up="iptables -w 5 -C FORWARD -o %i -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || iptables -w 5 -A FORWARD -o %i -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT"
+  up="${up}; iptables -w 5 -C FORWARD -i %i -j ACCEPT 2>/dev/null || iptables -w 5 -A FORWARD -i %i -j ACCEPT"
+  down="while iptables -w 5 -D FORWARD -o %i -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null; do :; done"
+  down="${down}; while iptables -w 5 -D FORWARD -i %i -j ACCEPT 2>/dev/null; do :; done"
 
   if [[ -n "$bypass_list" ]]; then
     local -a cidrs=()
@@ -587,8 +587,8 @@ build_nat_rules() {
       else
         norm_cidr="${cidr}/32"
       fi
-      up="${up}; iptables -t nat -C POSTROUTING -s ${vpn_cidr} -d ${norm_cidr} -j RETURN 2>/dev/null || iptables -t nat -I POSTROUTING -s ${vpn_cidr} -d ${norm_cidr} -j RETURN"
-      down="${down}; while iptables -t nat -D POSTROUTING -s ${vpn_cidr} -d ${norm_cidr} -j RETURN 2>/dev/null; do :; done"
+      up="${up}; iptables -w 5 -t nat -C POSTROUTING -s ${vpn_cidr} -d ${norm_cidr} -j RETURN 2>/dev/null || iptables -w 5 -t nat -I POSTROUTING -s ${vpn_cidr} -d ${norm_cidr} -j RETURN"
+      down="${down}; while iptables -w 5 -t nat -D POSTROUTING -s ${vpn_cidr} -d ${norm_cidr} -j RETURN 2>/dev/null; do :; done"
     done
   fi
 
@@ -612,30 +612,30 @@ build_nat_rules() {
 
   if (( ${#override_devs[@]} > 0 )); then
     for _tok in "${override_devs[@]}"; do
-      up="${up}; iptables -t nat -C POSTROUTING -s ${vpn_cidr} -o ${_tok} -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -s ${vpn_cidr} -o ${_tok} -j MASQUERADE"
-      down="${down}; while iptables -t nat -D POSTROUTING -s ${vpn_cidr} -o ${_tok} -j MASQUERADE 2>/dev/null; do :; done"
+      up="${up}; iptables -w 5 -t nat -C POSTROUTING -s ${vpn_cidr} -o ${_tok} -j MASQUERADE 2>/dev/null || iptables -w 5 -t nat -A POSTROUTING -s ${vpn_cidr} -o ${_tok} -j MASQUERADE"
+      down="${down}; while iptables -w 5 -t nat -D POSTROUTING -s ${vpn_cidr} -o ${_tok} -j MASQUERADE 2>/dev/null; do :; done"
     done
     NAT_EGRESS_DESC="$_seen_devs"
   elif [[ "$net_mode" == "host" ]]; then
-    up="${up}; iptables -t nat -C POSTROUTING -s ${vpn_cidr} ! -o %i -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -s ${vpn_cidr} ! -o %i -j MASQUERADE"
-    down="${down}; while iptables -t nat -D POSTROUTING -s ${vpn_cidr} ! -o %i -j MASQUERADE 2>/dev/null; do :; done"
+    up="${up}; iptables -w 5 -t nat -C POSTROUTING -s ${vpn_cidr} ! -o %i -j MASQUERADE 2>/dev/null || iptables -w 5 -t nat -A POSTROUTING -s ${vpn_cidr} ! -o %i -j MASQUERADE"
+    down="${down}; while iptables -w 5 -t nat -D POSTROUTING -s ${vpn_cidr} ! -o %i -j MASQUERADE 2>/dev/null; do :; done"
     NAT_EGRESS_DESC="!${IFACE}"
   else
-    up="${up}; iptables -t nat -C POSTROUTING -s ${vpn_cidr} -o ${egress_dev} -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -s ${vpn_cidr} -o ${egress_dev} -j MASQUERADE"
-    down="${down}; while iptables -t nat -D POSTROUTING -s ${vpn_cidr} -o ${egress_dev} -j MASQUERADE 2>/dev/null; do :; done"
+    up="${up}; iptables -w 5 -t nat -C POSTROUTING -s ${vpn_cidr} -o ${egress_dev} -j MASQUERADE 2>/dev/null || iptables -w 5 -t nat -A POSTROUTING -s ${vpn_cidr} -o ${egress_dev} -j MASQUERADE"
+    down="${down}; while iptables -w 5 -t nat -D POSTROUTING -s ${vpn_cidr} -o ${egress_dev} -j MASQUERADE 2>/dev/null; do :; done"
     NAT_EGRESS_DESC="$egress_dev"
   fi
   POST_UP_RULE="$up"
   POST_DOWN_RULE="$down"
 }
 
-TCPMSS_POST_UP_RULE="iptables -C FORWARD -o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || iptables -I FORWARD 1 -o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu; iptables -C FORWARD -i %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || iptables -I FORWARD 1 -i %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu"
-TCPMSS_POST_DOWN_RULE="while iptables -D FORWARD -i %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do :; done; while iptables -D FORWARD -o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do :; done"
+TCPMSS_POST_UP_RULE="iptables -w 5 -C FORWARD -o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || iptables -w 5 -I FORWARD 1 -o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu; iptables -w 5 -C FORWARD -i %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || iptables -w 5 -I FORWARD 1 -i %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu"
+TCPMSS_POST_DOWN_RULE="while iptables -w 5 -D FORWARD -i %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do :; done; while iptables -w 5 -D FORWARD -o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do :; done"
 
 IPV6_BLOCK_ACTIVE=0
 IPV6_ULA_PREFIX=""
-IPV6_POST_UP_RULE="ip6tables -C FORWARD -i %i -j REJECT --reject-with icmp6-adm-prohibited 2>/dev/null || ip6tables -I FORWARD 1 -i %i -j REJECT --reject-with icmp6-adm-prohibited"
-IPV6_POST_DOWN_RULE="while ip6tables -D FORWARD -i %i -j REJECT --reject-with icmp6-adm-prohibited 2>/dev/null; do :; done"
+IPV6_POST_UP_RULE="ip6tables -w 5 -C FORWARD -i %i -j REJECT --reject-with icmp6-adm-prohibited 2>/dev/null || ip6tables -w 5 -I FORWARD 1 -i %i -j REJECT --reject-with icmp6-adm-prohibited"
+IPV6_POST_DOWN_RULE="while ip6tables -w 5 -D FORWARD -i %i -j REJECT --reject-with icmp6-adm-prohibited 2>/dev/null; do :; done"
 
 derive_ula_prefix() {
   local sub="$1" o1 o2 o3
@@ -676,17 +676,19 @@ probe_ipv6_block() {
     need_fwd_hint=1
   fi
 
-  if ! command -v ip6tables &>/dev/null || ! ip6tables -L FORWARD >/dev/null 2>&1; then
+  if ! command -v ip6tables &>/dev/null || ! ip6tables -w 5 -L FORWARD >/dev/null 2>&1; then
     other_failures+=("ip6tables unavailable")
   else
-    local probe_chain="PIAWG_V6P_$$"
+    local _pid_tag="$$"
+    _pid_tag="${_pid_tag: -7}"
+    local probe_chain="PWG6_${IFACE:0:15}_${_pid_tag}"
     local reject_ok=0
-    if ip6tables -N "$probe_chain" >/dev/null 2>&1; then
-      if ip6tables -A "$probe_chain" -j REJECT --reject-with icmp6-adm-prohibited >/dev/null 2>&1; then
+    if ip6tables -w 5 -N "$probe_chain" >/dev/null 2>&1; then
+      if ip6tables -w 5 -A "$probe_chain" -j REJECT --reject-with icmp6-adm-prohibited >/dev/null 2>&1; then
         reject_ok=1
       fi
-      ip6tables -F "$probe_chain" >/dev/null 2>&1 || true
-      ip6tables -X "$probe_chain" >/dev/null 2>&1 || true
+      ip6tables -w 5 -F "$probe_chain" >/dev/null 2>&1 || true
+      ip6tables -w 5 -X "$probe_chain" >/dev/null 2>&1 || true
     fi
     if (( reject_ok == 0 )); then
       other_failures+=("ip6tables REJECT unsupported")
@@ -1348,9 +1350,9 @@ sync_existing_server_conf() {
         local -a _del_args=()
         read -ra _del_args <<< "${_nat_line#-A POSTROUTING }"
         if (( ${#_del_args[@]} > 0 )); then
-          iptables -t nat -D POSTROUTING "${_del_args[@]}" 2>/dev/null || true
+          iptables -w 5 -t nat -D POSTROUTING "${_del_args[@]}" 2>/dev/null || true
         fi
-      done < <(iptables -t nat -S POSTROUTING 2>/dev/null | awk -v cidr="$cur_vpn_cidr" '
+      done < <(iptables -w 5 -t nat -S POSTROUTING 2>/dev/null | awk -v cidr="$cur_vpn_cidr" '
         /^-A POSTROUTING / && / -j (MASQUERADE|RETURN)([ \t]|$)/ {
           m = split($0, t, /[ \t]+/)
           for (i = 1; i < m; i++) if (t[i] == "-s" && t[i+1] == cidr) { print; break }
@@ -1503,7 +1505,7 @@ _count_iptables_rules() {
   local bin="$1" tbl out count=0 n
   command -v "$bin" &>/dev/null || { printf '0\n'; return 0; }
   for tbl in filter nat; do
-    out=$("$bin" -t "$tbl" -S 2>/dev/null) || continue
+    out=$("$bin" -w 5 -t "$tbl" -S 2>/dev/null) || continue
     n=$(printf '%s\n' "$out" | awk '!/^-P / && NF { c++ } END { print c+0 }')
     count=$((count + n))
   done
@@ -1522,10 +1524,10 @@ _detect_iptables_family() {
   fi
 
   if [[ -z "$proc_tables" ]]; then
-    if (( has_nft == 1 )) && "$nft_bin" -t filter -L -n >/dev/null 2>&1; then
+    if (( has_nft == 1 )) && "$nft_bin" -w 5 -t filter -L -n >/dev/null 2>&1; then
       printf 'nft\n'
       return 0
-    elif (( has_leg == 1 )) && "$leg_bin" -t filter -L -n >/dev/null 2>&1; then
+    elif (( has_leg == 1 )) && "$leg_bin" -w 5 -t filter -L -n >/dev/null 2>&1; then
       printf 'legacy\n'
       return 0
     fi
@@ -1534,10 +1536,10 @@ _detect_iptables_family() {
   fi
 
   local nft_du=0 leg_du=0
-  if (( has_nft == 1 )) && "$nft_bin" -t filter -nL DOCKER-USER >/dev/null 2>&1; then
+  if (( has_nft == 1 )) && "$nft_bin" -w 5 -t filter -nL DOCKER-USER >/dev/null 2>&1; then
     nft_du=1
   fi
-  if (( has_leg == 1 )) && "$leg_bin" -t filter -nL DOCKER-USER >/dev/null 2>&1; then
+  if (( has_leg == 1 )) && "$leg_bin" -w 5 -t filter -nL DOCKER-USER >/dev/null 2>&1; then
     leg_du=1
   fi
   if (( nft_du == 1 && leg_du == 0 )); then
@@ -1559,10 +1561,10 @@ _detect_iptables_family() {
     return 0
   fi
 
-  if (( has_nft == 1 )) && "$nft_bin" -t filter -L -n >/dev/null 2>&1; then
+  if (( has_nft == 1 )) && "$nft_bin" -w 5 -t filter -L -n >/dev/null 2>&1; then
     printf 'nft\n'
     return 0
-  elif (( has_leg == 1 )) && "$leg_bin" -t filter -L -n >/dev/null 2>&1; then
+  elif (( has_leg == 1 )) && "$leg_bin" -w 5 -t filter -L -n >/dev/null 2>&1; then
     printf 'legacy\n'
     return 0
   fi

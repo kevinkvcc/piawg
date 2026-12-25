@@ -788,9 +788,9 @@ REAL_AWG="$MOCK_AWG" \
 [[ -f "$IPV_STATE/ctscrub0" ]] || fail "ipvlan scrubber did not create ctscrub0 veth pair"
 grep -q "link set ctscrub0 mtu 9000 up" "$IPV_LOG" || fail "ipvlan scrubber did not inherit eth0 MTU 9000"
 grep -q "neigh replace 169.254.254.2 lladdr 22:17:d6:38:d5:97 nud permanent dev ctscrub0" "$IPV_LOG" || fail "ipvlan scrubber did not install static neighbor MAC"
-grep -q "iptables -t mangle -A PIAWG_CTSCRUB -p udp --dport 52222 -j RETURN" "$IPV_LOG" || fail "ipvlan scrubber did not bypass ListenPort 52222"
-grep -q "iptables -t mangle -I PREROUTING 1 -i eth0 -d 192.168.1.199 -j PIAWG_CTSCRUB" "$IPV_LOG" || fail "ipvlan scrubber did not hook PREROUTING for 192.168.1.199"
-grep -q "iptables -t mangle -I PREROUTING 2 -i eth0 -d 10.8.1.0/24 -j MARK --set-xmark 0x51a/0xfff" "$IPV_LOG" || fail "ipvlan LAN bypass did not mark inbound 10.8.1.0/24"
+grep -q "iptables -w 5 -t mangle -A PIAWG_CTSCRUB -p udp --dport 52222 -j RETURN" "$IPV_LOG" || fail "ipvlan scrubber did not bypass ListenPort 52222"
+grep -q "iptables -w 5 -t mangle -I PREROUTING 1 -i eth0 -d 192.168.1.199 -j PIAWG_CTSCRUB" "$IPV_LOG" || fail "ipvlan scrubber did not hook PREROUTING for 192.168.1.199"
+grep -q "iptables -w 5 -t mangle -I PREROUTING 2 -i eth0 -d 10.8.1.0/24 -j MARK --set-xmark 0x51a/0xfff" "$IPV_LOG" || fail "ipvlan LAN bypass did not mark inbound 10.8.1.0/24"
 grep -q '^100:' "$IPV_STATE/rules" && ! grep -q '^0:' "$IPV_STATE/rules" || fail "ipvlan scrubber did not relocate local rule 0 -> 100"
 grep -q '^50:' "$IPV_STATE/rules" || fail "ipvlan scrubber did not install rule pref 50 lookup 200"
 grep -q '^70:' "$IPV_STATE/rules" && grep -q '^80:' "$IPV_STATE/rules" || fail "ipvlan LAN bypass did not install rules pref 70 & 80"
@@ -906,7 +906,7 @@ PATH="$IPV_BIN:$PATH" IPV_STATE_DIR="$IPV_STATE" IPV_LOG="$IPV_LOG" MOCK_MODE="m
   PIAWG_DIR="$MACV_DIR" REAL_AWG="$MOCK_AWG" "$PIAWG_BIN" -obfs 3.1 -y >/dev/null
 grep -q "ip -4 route replace 10.8.1.0/24 dev awg0 table 201" "$IPV_LOG" || fail "macvlan piawg -obfs did not restore table 201 route"
 grep -q '^70:' "$IPV_STATE/rules" && grep -q '^80:' "$IPV_STATE/rules" || fail "macvlan piawg -obfs did not restore ip rules pref 70 & 80"
-grep -q "iptables -t filter -I FORWARD 1 -i eth0 -o ctscrub0 -j ACCEPT" "$IPV_LOG" || fail "macvlan piawg -obfs did not re-pin ctscrub0 FORWARD 1"
+grep -q "iptables -w 5 -t filter -I FORWARD 1 -i eth0 -o ctscrub0 -j ACCEPT" "$IPV_LOG" || fail "macvlan piawg -obfs did not re-pin ctscrub0 FORWARD 1"
 ! grep -q "noprefixroute" "$IPV_LOG" || fail "macvlan piawg -obfs unexpectedly added peer /32 onto eth0"
 [[ ! -f "$MACV_IPS" ]] || fail "macvlan piawg -obfs unexpectedly created ipvlan state file"
 dbg_macv=$(PATH="$IPV_BIN:$PATH" IPV_STATE_DIR="$IPV_STATE" IPV_LOG="$IPV_LOG" MOCK_MODE="macvlan_ct" PIAWG_DIR="$MACV_DIR" REAL_AWG="$MOCK_AWG" "$PIAWG_BIN" -d 2>&1 || true)
@@ -1800,8 +1800,8 @@ v6_init_out=$(
 )
 echo "$v6_init_out" | grep -q "IPv6 leak prevention active (ULA: fd00:10:8:1::/64" || fail "entrypoint did not activate IPv6 leak prevention (got: $v6_init_out)"
 grep -q "^Address = 10.8.1.1/24, fd00:10:8:1::1/64$" "$V6_DIR/awg0.conf" || fail "awg0.conf missing server ULA address"
-grep -q "^PostUp = ip6tables -C FORWARD -i %i -j REJECT --reject-with icmp6-adm-prohibited 2>/dev/null || ip6tables -I FORWARD 1 -i %i -j REJECT --reject-with icmp6-adm-prohibited$" "$V6_DIR/awg0.conf" || fail "awg0.conf missing idempotent ip6tables FORWARD REJECT PostUp"
-grep -q "^PostDown = while ip6tables -D FORWARD -i %i -j REJECT --reject-with icmp6-adm-prohibited 2>/dev/null; do :; done$" "$V6_DIR/awg0.conf" || fail "awg0.conf missing idempotent ip6tables FORWARD REJECT PostDown"
+grep -q "^PostUp = ip6tables -w 5 -C FORWARD -i %i -j REJECT --reject-with icmp6-adm-prohibited 2>/dev/null || ip6tables -w 5 -I FORWARD 1 -i %i -j REJECT --reject-with icmp6-adm-prohibited$" "$V6_DIR/awg0.conf" || fail "awg0.conf missing idempotent ip6tables FORWARD REJECT PostUp"
+grep -q "^PostDown = while ip6tables -w 5 -D FORWARD -i %i -j REJECT --reject-with icmp6-adm-prohibited 2>/dev/null; do :; done$" "$V6_DIR/awg0.conf" || fail "awg0.conf missing idempotent ip6tables FORWARD REJECT PostDown"
 grep -q '^PIAWG_IPV6_BLOCK="1"$' "$V6_DIR/setupVars.conf" || fail "setupVars.conf missing PIAWG_IPV6_BLOCK=1"
 
 # Default peer gets ULA /128 + ::/0
@@ -3257,6 +3257,10 @@ exit 0
 EOF
 cat << 'EOF' > "$WG_BIN/iptables"
 #!/bin/bash
+if [[ "$1" == "-w" ]]; then
+  shift
+  [[ "$1" =~ ^[0-9]+$ ]] && shift
+fi
 if [[ "$1" == "-t" && "$2" == "nat" && "$3" == "-S" ]]; then
   echo "-A POSTROUTING -s 10.8.1.0/24 -o eth0 -j MASQUERADE"
   exit 0
@@ -3794,8 +3798,8 @@ full_out=$(PATH="$WG_BIN:$PATH" PIAWG_DIR="$PIVPN_DIR" REAL_AWG="$WG_BIN/awg" PI
 ! grep -q 'echo custom' "$PIVPN_DIR/awg0.conf" || fail "PiVPN import did not strip custom PostUp hook"
 ! grep -q 'echo pwned' "$PIVPN_DIR/awg0.conf" || fail "PiVPN import did not strip PostUp placed after peer marker"
 grep -q 'MASQUERADE' "$PIVPN_DIR/awg0.conf" || fail "PiVPN import missing clean NAT rule"
-grep -q 'iptables -t nat -I POSTROUTING -s 10.6.0.0/24 -d 192.168.1.0/24 -j RETURN' "$PIVPN_DIR/awg0.conf" || fail "PiVPN import missing preserved PIAWG_LAN_BYPASS PostUp -j RETURN rule"
-grep -q 'iptables -t nat -D POSTROUTING -s 10.6.0.0/24 -d 192.168.1.0/24 -j RETURN' "$PIVPN_DIR/awg0.conf" || fail "PiVPN import missing preserved PIAWG_LAN_BYPASS PostDown -j RETURN rule"
+grep -q 'iptables -w 5 -t nat -I POSTROUTING -s 10.6.0.0/24 -d 192.168.1.0/24 -j RETURN' "$PIVPN_DIR/awg0.conf" || fail "PiVPN import missing preserved PIAWG_LAN_BYPASS PostUp -j RETURN rule"
+grep -q 'iptables -w 5 -t nat -D POSTROUTING -s 10.6.0.0/24 -d 192.168.1.0/24 -j RETURN' "$PIVPN_DIR/awg0.conf" || fail "PiVPN import missing preserved PIAWG_LAN_BYPASS PostDown -j RETURN rule"
 grep -q -- '--clamp-mss-to-pmtu' "$PIVPN_DIR/awg0.conf" || fail "PiVPN import missing TCPMSS rule"
 echo "$full_out" | grep -q "PIAWG_LAN_BYPASS" || fail "PiVPN import missing neutral PIAWG_LAN_BYPASS notice"
 echo "$full_out" | grep -q "do NOT need to rescan QR codes" || fail "PiVPN import missing rename summary notice"
@@ -5672,9 +5676,14 @@ else:
 
 args = sys.argv[1:]
 table = "filter"
-if len(args) >= 2 and args[0] == "-t":
-    table = args[1]
-    args = args[2:]
+while args:
+    if args[0] in ("-w", "--wait"):
+        args = args[2:] if len(args) >= 2 and args[1].isdigit() else args[1:]
+    elif args[0] == "-t" and len(args) >= 2:
+        table = args[1]
+        args = args[2:]
+    else:
+        break
 
 if not args:
     sys.exit(1)
@@ -7604,9 +7613,9 @@ chmod 600 "$H3_DIR/awg0.conf"
 
 PATH="$V6_BIN:$PATH" PIAWG_PROC_IPV6_DIR="$V6_PROC" PIAWG_ENTRYPOINT_INIT_ONLY=1 \
   PIAWG_DIR="$H3_DIR" PIAWG_HOST="vpn.example.com" PIAWG_IPV6_BLOCK="1" REAL_AWG="$MOCK_AWG" "$ENTRYPOINT_BIN" >/dev/null
-grep -q "^PostUp = ip6tables -C FORWARD -i %i -j REJECT --reject-with icmp6-adm-prohibited 2>/dev/null || ip6tables -I FORWARD 1 -i %i -j REJECT --reject-with icmp6-adm-prohibited$" "$H3_DIR/awg0.conf" || \
+grep -q "^PostUp = ip6tables -w 5 -C FORWARD -i %i -j REJECT --reject-with icmp6-adm-prohibited 2>/dev/null || ip6tables -w 5 -I FORWARD 1 -i %i -j REJECT --reject-with icmp6-adm-prohibited$" "$H3_DIR/awg0.conf" || \
   fail "H-3: sync_ipv6_block_conf did not upgrade legacy ip6tables PostUp"
-grep -q "^PostDown = while ip6tables -D FORWARD -i %i -j REJECT --reject-with icmp6-adm-prohibited 2>/dev/null; do :; done$" "$H3_DIR/awg0.conf" || \
+grep -q "^PostDown = while ip6tables -w 5 -D FORWARD -i %i -j REJECT --reject-with icmp6-adm-prohibited 2>/dev/null; do :; done$" "$H3_DIR/awg0.conf" || \
   fail "H-3: sync_ipv6_block_conf did not upgrade legacy ip6tables PostDown"
 
 # Simulate SIGKILL + repeated PostUp + pre-existing duplicate ip6tables rules -> PostUp adds 0 duplicates, PostDown drains all to 0
@@ -8067,6 +8076,94 @@ if PIAWG_DIR="$M4A_DIR" PIAWG_NO_SUDO=1 PIAWG_SKIP_SYNC=1 "$PIAWG_BIN" -lan -all
   fail "M-4 align: bin/piawg accepted target from malformed inner-whitespace CIDR 203.0.113.0 /24"
 fi
 pass "[M-4 alignment]: malformed PIAWG_LAN_BYPASS CIDRs rejected with warnings in both entrypoint.sh and bin/piawg"
+
+# 46. Multi-instance host-mode concurrency hardening (-w 5 lock wait, pre--w upgrade, unique probe chains)
+CONC_DIR="$TMP_ROOT/host_conc_upgrade"
+CONC_BIN="$TMP_ROOT/host_conc_bin"
+CONC_V6_LOG="$TMP_ROOT/host_conc_v6.log"
+mkdir -p "$CONC_DIR/keys" "$CONC_DIR/configs" "$CONC_BIN"
+echo "sPRIVATEKEY0000000000000000000000000000000=" > "$CONC_DIR/keys/server_priv"
+echo "sPUBLICKEY00000000000000000000000000000000=" > "$CONC_DIR/keys/server_pub"
+
+# Pre--w 5 awg0.conf (NAT + TCPMSS + IPv6 REJECT)
+cat > "$CONC_DIR/awg0.conf" << 'EOF'
+[Interface]
+Address = 10.8.1.1/24, fd00:10:8:1::1/64
+ListenPort = 443
+MTU = 1280
+PrivateKey = sPRIVATEKEY0000000000000000000000000000000=
+PostUp = iptables -C FORWARD -o %i -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || iptables -A FORWARD -o %i -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT; iptables -C FORWARD -i %i -j ACCEPT 2>/dev/null || iptables -A FORWARD -i %i -j ACCEPT; iptables -t nat -C POSTROUTING -s 10.8.1.0/24 ! -o %i -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -s 10.8.1.0/24 ! -o %i -j MASQUERADE
+PostDown = while iptables -D FORWARD -o %i -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null; do :; done; while iptables -D FORWARD -i %i -j ACCEPT 2>/dev/null; do :; done; while iptables -t nat -D POSTROUTING -s 10.8.1.0/24 ! -o %i -j MASQUERADE 2>/dev/null; do :; done
+PostUp = iptables -C FORWARD -o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || iptables -I FORWARD 1 -o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu; iptables -C FORWARD -i %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || iptables -I FORWARD 1 -i %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+PostDown = while iptables -D FORWARD -i %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do :; done; while iptables -D FORWARD -o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do :; done
+PostUp = ip6tables -C FORWARD -i %i -j REJECT --reject-with icmp6-adm-prohibited 2>/dev/null || ip6tables -I FORWARD 1 -i %i -j REJECT --reject-with icmp6-adm-prohibited
+PostDown = while ip6tables -D FORWARD -i %i -j REJECT --reject-with icmp6-adm-prohibited 2>/dev/null; do :; done
+EOF
+chmod 600 "$CONC_DIR/awg0.conf"
+
+cat > "$CONC_BIN/ip6tables" << EOF
+#!/bin/bash
+echo "ip6tables \$*" >> "$CONC_V6_LOG"
+exit 0
+EOF
+chmod +x "$CONC_BIN/ip6tables"
+
+# Upgrade existing pre--w 5 config in host mode
+PATH="$CONC_BIN:$PATH" PIAWG_PROC_IPV6_DIR="$V6_PROC" PIAWG_ENTRYPOINT_INIT_ONLY=1 \
+  PIAWG_TEST_NET_MODE="host" PIAWG_DIR="$CONC_DIR" PIAWG_HOST="vpn.example.com" \
+  PIAWG_IPV6_BLOCK="1" REAL_AWG="$MOCK_AWG" "$ENTRYPOINT_BIN" >/dev/null
+
+# Verify every PostUp/PostDown iptables/ip6tables command now uses -w 5 and zero duplicates exist
+[[ $(grep -c '^PostUp = .*MASQUERADE' "$CONC_DIR/awg0.conf") -eq 1 ]] || fail "conc: duplicate NAT PostUp after pre--w upgrade"
+[[ $(grep -c '^PostDown = .*MASQUERADE' "$CONC_DIR/awg0.conf") -eq 1 ]] || fail "conc: duplicate NAT PostDown after pre--w upgrade"
+[[ $(grep -c '^PostUp = .*--clamp-mss-to-pmtu' "$CONC_DIR/awg0.conf") -eq 1 ]] || fail "conc: duplicate TCPMSS PostUp after pre--w upgrade"
+[[ $(grep -c '^PostDown = .*--clamp-mss-to-pmtu' "$CONC_DIR/awg0.conf") -eq 1 ]] || fail "conc: duplicate TCPMSS PostDown after pre--w upgrade"
+[[ $(grep -c '^PostUp = .*icmp6-adm-prohibited' "$CONC_DIR/awg0.conf") -eq 1 ]] || fail "conc: duplicate IPv6 PostUp after pre--w upgrade"
+[[ $(grep -c '^PostDown = .*icmp6-adm-prohibited' "$CONC_DIR/awg0.conf") -eq 1 ]] || fail "conc: duplicate IPv6 PostDown after pre--w upgrade"
+if grep -E '^Post(Up|Down) = ' "$CONC_DIR/awg0.conf" | grep -qE 'ip6?tables[[:space:]]+-[^w]'; then
+  fail "conc: upgraded PostUp/PostDown still has iptables/ip6tables call without -w 5"
+fi
+grep -q '^PostUp = iptables -w 5 -C FORWARD -o %i .*iptables -w 5 -t nat -A POSTROUTING -s 10.8.1.0/24 ! -o %i -j MASQUERADE$' "$CONC_DIR/awg0.conf" || \
+  fail "conc: upgraded NAT PostUp missing -w 5"
+grep -q '^PostUp = iptables -w 5 -C FORWARD -o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu' "$CONC_DIR/awg0.conf" || \
+  fail "conc: upgraded TCPMSS PostUp missing -w 5"
+grep -q '^PostUp = ip6tables -w 5 -C FORWARD -i %i -j REJECT --reject-with icmp6-adm-prohibited' "$CONC_DIR/awg0.conf" || \
+  fail "conc: upgraded IPv6 PostUp missing -w 5"
+
+# Verify probe_chain uses -w 5, incorporates $IFACE and $$, and stays within 28-char iptables limit even for 15-char $IFACE
+probe_ch_awg0=$(awk '$2=="-w" && $3=="5" && $4=="-N"{print $5; exit}' "$CONC_V6_LOG")
+[[ "$probe_ch_awg0" =~ ^PWG6_awg0_[0-9]+$ ]] || fail "conc: unexpected probe_chain for awg0 (got: '$probe_ch_awg0')"
+(( ${#probe_ch_awg0} <= 28 )) || fail "conc: probe_chain '$probe_ch_awg0' exceeds 28-char iptables limit"
+grep -q "ip6tables -w 5 -F ${probe_ch_awg0}$" "$CONC_V6_LOG" || fail "conc: probe_chain not flushed with -w 5"
+grep -q "ip6tables -w 5 -X ${probe_ch_awg0}$" "$CONC_V6_LOG" || fail "conc: probe_chain not deleted with -w 5"
+
+# Run second instance with max-length 15-char PIAWG_IFACE and verify distinct, <=28-char probe_chain
+CONC_DIR2="$TMP_ROOT/host_conc_iface15"
+CONC_V6_LOG2="$TMP_ROOT/host_conc_v6_2.log"
+cat > "$CONC_BIN/ip6tables" << EOF
+#!/bin/bash
+echo "ip6tables \$*" >> "$CONC_V6_LOG2"
+exit 0
+EOF
+chmod +x "$CONC_BIN/ip6tables"
+PATH="$CONC_BIN:$PATH" PIAWG_PROC_IPV6_DIR="$V6_PROC" PIAWG_ENTRYPOINT_INIT_ONLY=1 \
+  PIAWG_TEST_NET_MODE="host" PIAWG_IFACE="awg_12345678901" PIAWG_DIR="$CONC_DIR2" \
+  PIAWG_HOST="vpn.example.com" PIAWG_IPV6_BLOCK="1" REAL_AWG="$MOCK_AWG" "$ENTRYPOINT_BIN" >/dev/null
+probe_ch_15=$(awk '$2=="-w" && $3=="5" && $4=="-N"{print $5; exit}' "$CONC_V6_LOG2")
+[[ "$probe_ch_15" =~ ^PWG6_awg_12345678901_[0-9]+$ ]] || fail "conc: unexpected probe_chain for 15-char iface (got: '$probe_ch_15')"
+(( ${#probe_ch_15} <= 28 )) || fail "conc: 15-char iface probe_chain '$probe_ch_15' exceeds 28-char iptables limit (len=${#probe_ch_15})"
+[[ "$probe_ch_awg0" != "$probe_ch_15" ]] || fail "conc: probe_chain collided across instances"
+
+# Verify piawg -d cleanly evaluates upgraded -w 5 PostUp/PostDown rules
+conc_dbg_out=$(
+  PATH="$OBFS_BIN:$PATH" PIAWG_DIR="$CONC_DIR" PIAWG_NO_SUDO=1 "$PIAWG_BIN" -d 2>&1 || true
+)
+echo "$conc_dbg_out" | grep -q "NAT Masquerade/SNAT rule detected (scoped: 10.8.1.0/24)" || \
+  fail "conc: piawg -d did not recognize upgraded -w 5 NAT rule: $conc_dbg_out"
+echo "$conc_dbg_out" | grep -q "Scoped FORWARD & bidirectional TCPMSS rules active (awg0)" || \
+  fail "conc: piawg -d did not recognize upgraded -w 5 FORWARD/TCPMSS rules: $conc_dbg_out"
+
+pass "multi-instance host-mode concurrency hardening (-w 5 lock wait, pre--w upgrade, unique <=28-char probe chains & piawg -d)"
 
 echo ""
 echo "ALL DOCKER TESTS PASSED!"

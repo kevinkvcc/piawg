@@ -682,9 +682,9 @@ sync_ipvlan_lan_bypass_peers() {
   l2_drv="${BASH_REMATCH[1]}"
 
   for (( _i=0; _i<10; _i++ )); do
-    iptables -t filter -D FORWARD -i "$egress_dev" -o ctscrub0 -j ACCEPT 2>/dev/null || break
+    iptables -w 5 -t filter -D FORWARD -i "$egress_dev" -o ctscrub0 -j ACCEPT 2>/dev/null || break
   done
-  iptables -t filter -I FORWARD 1 -i "$egress_dev" -o ctscrub0 -j ACCEPT 2>/dev/null || true
+  iptables -w 5 -t filter -I FORWARD 1 -i "$egress_dev" -o ctscrub0 -j ACCEPT 2>/dev/null || true
 
   srv_addr=$(awk '
     /^\[Interface\][ \t]*(#.*)?$/ { in_i=1; next }
@@ -732,9 +732,9 @@ sync_ipvlan_lan_bypass_peers() {
   if ! ip -4 rule show 2>/dev/null | awk '$1=="80:" && /lookup 201/{f=1} END{exit !f}'; then
     ip -4 rule add pref 80 to "$srv_cidr" lookup 201 2>/dev/null || true
   fi
-  iptables -t mangle -C PREROUTING -i "$egress_dev" -d "$srv_cidr" -j MARK --set-xmark 0x51a/0xfff 2>/dev/null || \
-    iptables -t mangle -I PREROUTING 2 -i "$egress_dev" -d "$srv_cidr" -j MARK --set-xmark 0x51a/0xfff 2>/dev/null || \
-    iptables -t mangle -A PREROUTING -i "$egress_dev" -d "$srv_cidr" -j MARK --set-xmark 0x51a/0xfff 2>/dev/null || true
+  iptables -w 5 -t mangle -C PREROUTING -i "$egress_dev" -d "$srv_cidr" -j MARK --set-xmark 0x51a/0xfff 2>/dev/null || \
+    iptables -w 5 -t mangle -I PREROUTING 2 -i "$egress_dev" -d "$srv_cidr" -j MARK --set-xmark 0x51a/0xfff 2>/dev/null || \
+    iptables -w 5 -t mangle -A PREROUTING -i "$egress_dev" -d "$srv_cidr" -j MARK --set-xmark 0x51a/0xfff 2>/dev/null || true
 
   [[ "$l2_drv" == "ipvlan" ]] || return 0
 
@@ -2539,7 +2539,7 @@ _resolve_ipt_pair() {
 _ensure_lan_jump_hook() {
   local ipt_bin="$1" hook_chain="$2" target_chain="$3"
   local dump status
-  dump=$("$ipt_bin" -t filter -S "$hook_chain" 2>/dev/null) || return 0
+  dump=$("$ipt_bin" -w 5 -t filter -S "$hook_chain" 2>/dev/null) || return 0
 
   status=$(IFACE_ENV="$IFACE" TARG_ENV="$target_chain" HOOK_ENV="$hook_chain" awk '
     BEGIN {
@@ -2576,14 +2576,14 @@ _ensure_lan_jump_hook() {
   if [[ "$status" == OK:* ]]; then
     local dup_list="${status#OK:}" dnum
     for dnum in $dup_list; do
-      "$ipt_bin" -t filter -D "$hook_chain" "$dnum" 2>/dev/null || true
+      "$ipt_bin" -w 5 -t filter -D "$hook_chain" "$dnum" 2>/dev/null || true
     done
     return 0
   fi
 
   # Insert at position 1 FIRST (zero fail-open window), then prune any lower duplicate hooks in reverse index order
-  "$ipt_bin" -t filter -I "$hook_chain" 1 -i "$IFACE" -j "$target_chain" || return 1
-  dump=$("$ipt_bin" -t filter -S "$hook_chain" 2>/dev/null) || return 0
+  "$ipt_bin" -w 5 -t filter -I "$hook_chain" 1 -i "$IFACE" -j "$target_chain" || return 1
+  dump=$("$ipt_bin" -w 5 -t filter -S "$hook_chain" 2>/dev/null) || return 0
   local lower_dups dnum
   lower_dups=$(IFACE_ENV="$IFACE" TARG_ENV="$target_chain" HOOK_ENV="$hook_chain" awk '
     BEGIN {
@@ -2604,7 +2604,7 @@ _ensure_lan_jump_hook() {
     END { print dups }
   ' <<< "$dump")
   for dnum in $lower_dups; do
-    "$ipt_bin" -t filter -D "$hook_chain" "$dnum" 2>/dev/null || true
+    "$ipt_bin" -w 5 -t filter -D "$hook_chain" "$dnum" 2>/dev/null || true
   done
 }
 
@@ -2628,16 +2628,16 @@ apply_lan_firewall() {
     return 1
   fi
 
-  if ! printf '%s\n' "$payload_v4" | "$_IPT_RESTORE_CMD" --noflush; then
+  if ! printf '%s\n' "$payload_v4" | "$_IPT_RESTORE_CMD" -w 5 --noflush; then
     err "iptables-restore failed; cannot enforce IPv4 LAN isolation."
     return 1
   fi
   _ensure_lan_jump_hook "$_IPT_CMD" "INPUT" "$in_chain_name" || return 1
   for (( _i=0; _i<10; _i++ )); do
-    "$_IPT_CMD" -t filter -D INPUT -i "$IFACE" -j "$chain_name" 2>/dev/null || break
+    "$_IPT_CMD" -w 5 -t filter -D INPUT -i "$IFACE" -j "$chain_name" 2>/dev/null || break
   done
   _ensure_lan_jump_hook "$_IPT_CMD" "FORWARD" "$chain_name" || return 1
-  if "$_IPT_CMD" -t filter -L DOCKER-USER >/dev/null 2>&1; then
+  if "$_IPT_CMD" -w 5 -t filter -L DOCKER-USER >/dev/null 2>&1; then
     _ensure_lan_jump_hook "$_IPT_CMD" "DOCKER-USER" "$chain_name" || return 1
   fi
 
@@ -2654,28 +2654,28 @@ apply_lan_firewall() {
     fi
     local payload_v6
     payload_v6="$(run_lan_engine emit-restore v6)" || return 1
-    if ! printf '%s\n' "$payload_v6" | "$_IP6T_RESTORE_CMD" --noflush; then
+    if ! printf '%s\n' "$payload_v6" | "$_IP6T_RESTORE_CMD" -w 5 --noflush; then
       err "ip6tables-restore failed while IPv6 ULA is active on ${CONF}."
       return 1
     fi
     _ensure_lan_jump_hook "$_IP6T_CMD" "INPUT" "$in_chain_name" || return 1
     for (( _i=0; _i<10; _i++ )); do
-      "$_IP6T_CMD" -t filter -D INPUT -i "$IFACE" -j "$chain_name" 2>/dev/null || break
+      "$_IP6T_CMD" -w 5 -t filter -D INPUT -i "$IFACE" -j "$chain_name" 2>/dev/null || break
     done
     _ensure_lan_jump_hook "$_IP6T_CMD" "FORWARD" "$chain_name" || return 1
-    if "$_IP6T_CMD" -t filter -L DOCKER-USER >/dev/null 2>&1; then
+    if "$_IP6T_CMD" -w 5 -t filter -L DOCKER-USER >/dev/null 2>&1; then
       _ensure_lan_jump_hook "$_IP6T_CMD" "DOCKER-USER" "$chain_name" || return 1
     fi
-  elif [[ -n "$_IP6T_CMD" && -n "$_IP6T_RESTORE_CMD" ]] && "$_IP6T_CMD" -t filter -S FORWARD >/dev/null 2>&1; then
+  elif [[ -n "$_IP6T_CMD" && -n "$_IP6T_RESTORE_CMD" ]] && "$_IP6T_CMD" -w 5 -t filter -S FORWARD >/dev/null 2>&1; then
     local payload_v6
     if payload_v6="$(run_lan_engine emit-restore v6 2>/dev/null)"; then
-      if printf '%s\n' "$payload_v6" | "$_IP6T_RESTORE_CMD" --noflush >/dev/null 2>&1; then
+      if printf '%s\n' "$payload_v6" | "$_IP6T_RESTORE_CMD" -w 5 --noflush >/dev/null 2>&1; then
         _ensure_lan_jump_hook "$_IP6T_CMD" "INPUT" "$in_chain_name" || true
         for (( _i=0; _i<10; _i++ )); do
-          "$_IP6T_CMD" -t filter -D INPUT -i "$IFACE" -j "$chain_name" 2>/dev/null || break
+          "$_IP6T_CMD" -w 5 -t filter -D INPUT -i "$IFACE" -j "$chain_name" 2>/dev/null || break
         done
         _ensure_lan_jump_hook "$_IP6T_CMD" "FORWARD" "$chain_name" || true
-        if "$_IP6T_CMD" -t filter -L DOCKER-USER >/dev/null 2>&1; then
+        if "$_IP6T_CMD" -w 5 -t filter -L DOCKER-USER >/dev/null 2>&1; then
           _ensure_lan_jump_hook "$_IP6T_CMD" "DOCKER-USER" "$chain_name" || true
         fi
       fi
@@ -2696,11 +2696,11 @@ teardown_lan_firewall() {
     for ch in "$chain_name" "$in_chain_name"; do
       for hch in INPUT FORWARD DOCKER-USER; do
         for (( _i=0; _i<10; _i++ )); do
-          "$_IPT_CMD" -t filter -D "$hch" -i "$IFACE" -j "$ch" 2>/dev/null || break
+          "$_IPT_CMD" -w 5 -t filter -D "$hch" -i "$IFACE" -j "$ch" 2>/dev/null || break
         done
       done
-      "$_IPT_CMD" -t filter -F "$ch" 2>/dev/null || true
-      "$_IPT_CMD" -t filter -X "$ch" 2>/dev/null || true
+      "$_IPT_CMD" -w 5 -t filter -F "$ch" 2>/dev/null || true
+      "$_IPT_CMD" -w 5 -t filter -X "$ch" 2>/dev/null || true
     done
   fi
   _resolve_ipt_pair 6
@@ -2708,11 +2708,11 @@ teardown_lan_firewall() {
     for ch in "$chain_name" "$in_chain_name"; do
       for hch in INPUT FORWARD DOCKER-USER; do
         for (( _i=0; _i<10; _i++ )); do
-          "$_IP6T_CMD" -t filter -D "$hch" -i "$IFACE" -j "$ch" 2>/dev/null || break
+          "$_IP6T_CMD" -w 5 -t filter -D "$hch" -i "$IFACE" -j "$ch" 2>/dev/null || break
         done
       done
-      "$_IP6T_CMD" -t filter -F "$ch" 2>/dev/null || true
-      "$_IP6T_CMD" -t filter -X "$ch" 2>/dev/null || true
+      "$_IP6T_CMD" -w 5 -t filter -F "$ch" 2>/dev/null || true
+      "$_IP6T_CMD" -w 5 -t filter -X "$ch" 2>/dev/null || true
     done
   fi
 }
@@ -3814,8 +3814,8 @@ cmd_debug() {
   local dbg_vpn_cidr nat_status="" nat_rules="" fwd_rules=""
   dbg_vpn_cidr="$(get_server_ipv4_cidr)"
   if command -v iptables &>/dev/null; then
-    nat_rules=$(iptables -t nat -S 2>/dev/null || true)
-    fwd_rules=$(iptables -t filter -S FORWARD 2>/dev/null || iptables -S FORWARD 2>/dev/null || true)
+    nat_rules=$(iptables -w 5 -t nat -S 2>/dev/null || true)
+    fwd_rules=$(iptables -w 5 -t filter -S FORWARD 2>/dev/null || iptables -w 5 -S FORWARD 2>/dev/null || true)
   fi
 
   nat_status="$(_evaluate_live_nat_rules "$CONF" "$dbg_vpn_cidr" "$IFACE" "$nat_rules")"
@@ -3883,13 +3883,13 @@ cmd_debug() {
 
   local dbg_v4_filter="" dbg_v6_filter="" dbg_v6_active=0 dbg_lan_res=""
   if command -v iptables &>/dev/null; then
-    dbg_v4_filter=$(iptables -t filter -S 2>/dev/null || true)
+    dbg_v4_filter=$(iptables -w 5 -t filter -S 2>/dev/null || true)
   fi
   if command -v ip6tables &>/dev/null; then
-    if ip6tables -t filter -S "PIAWG_LAN_${IFACE}" >/dev/null 2>&1 || \
-       ip6tables -t filter -S "PIAWG_LAN_IN_${IFACE}" >/dev/null 2>&1 || \
-       { [[ -n "$(get_server_ula_prefix)" ]] && command -v ip6tables-restore &>/dev/null && [[ -n "$(ip6tables -t filter -S 2>/dev/null || true)" ]]; }; then
-      dbg_v6_filter=$(ip6tables -t filter -S 2>/dev/null || true)
+    if ip6tables -w 5 -t filter -S "PIAWG_LAN_${IFACE}" >/dev/null 2>&1 || \
+       ip6tables -w 5 -t filter -S "PIAWG_LAN_IN_${IFACE}" >/dev/null 2>&1 || \
+       { [[ -n "$(get_server_ula_prefix)" ]] && command -v ip6tables-restore &>/dev/null && [[ -n "$(ip6tables -w 5 -t filter -S 2>/dev/null || true)" ]]; }; then
+      dbg_v6_filter=$(ip6tables -w 5 -t filter -S 2>/dev/null || true)
       [[ -n "$dbg_v6_filter" ]] && dbg_v6_active=1
     fi
   fi
@@ -3915,7 +3915,7 @@ cmd_debug() {
   local dbg_ula
   dbg_ula="$(get_server_ula_prefix)"
   if [[ -n "$dbg_ula" ]]; then
-    if command -v ip6tables &>/dev/null && ip6tables -S FORWARD 2>/dev/null | grep -q "icmp6-adm-prohibited"; then
+    if command -v ip6tables &>/dev/null && ip6tables -w 5 -S FORWARD 2>/dev/null | grep -q "icmp6-adm-prohibited"; then
       echo -e "  [\e[1;32mOK\e[0m]   IPv6 leak prevention active (ULA: ${dbg_ula}::/64, ip6tables FORWARD REJECT)"
     else
       echo -e "  [\e[1;33mWARN\e[0m] IPv6 ULA (${dbg_ula}::/64) configured but ip6tables FORWARD REJECT rule not detected"
@@ -3947,7 +3947,7 @@ cmd_debug() {
     dbg_link=$(ip -d -o link show "$dbg_dev" 2>/dev/null || true)
     if [[ "$dbg_link" =~ [[:space:]]link-netnsid[[:space:]] && "$dbg_link" =~ [[:space:]](ipvlan|macvlan)[[:space:]] ]]; then
       local dbg_drv="${BASH_REMATCH[1]}"
-      if ip link show ctscrub0 &>/dev/null && iptables -t mangle -S PIAWG_CTSCRUB &>/dev/null; then
+      if ip link show ctscrub0 &>/dev/null && iptables -w 5 -t mangle -S PIAWG_CTSCRUB &>/dev/null; then
         if awk '/^[ \t]*\[Interface\][ \t]*(#.*)?$/{i=1;next}/^[ \t]*\[/{i=0} i && /^[ \t]*PostUp[ \t]*=.*-j[ \t]+RETURN([ \t;]|$)/{f=1} END{exit !f}' "$CONF"; then
           echo -e "  [\e[1;32mOK\e[0m]   ${dbg_drv} conntrack scrubber & LAN bypass routing active"
         else
@@ -5333,6 +5333,8 @@ def run_ipt(cmd_str: str, loop: bool):
         argv[0] = ipt6
     else:
         return
+    if "-w" not in argv[1:] and "--wait" not in argv[1:]:
+        argv[1:1] = ["-w", "5"]
     iters = 32 if loop else 1
     for _ in range(iters):
         res = subprocess.run(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -5958,14 +5960,14 @@ with tf:
                     lan_bypass_cidrs.append(_norm)
 
         mss_up = (
-            "iptables -C FORWARD -o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null"
-            " || iptables -I FORWARD 1 -o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu; "
-            "iptables -C FORWARD -i %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null"
-            " || iptables -I FORWARD 1 -i %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu"
+            "iptables -w 5 -C FORWARD -o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null"
+            " || iptables -w 5 -I FORWARD 1 -o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu; "
+            "iptables -w 5 -C FORWARD -i %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null"
+            " || iptables -w 5 -I FORWARD 1 -i %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu"
         )
         mss_down = (
-            "while iptables -D FORWARD -i %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do :; done; "
-            "while iptables -D FORWARD -o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do :; done"
+            "while iptables -w 5 -D FORWARD -i %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do :; done; "
+            "while iptables -w 5 -D FORWARD -o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do :; done"
         )
 
         out_wg_lines = []
@@ -5986,17 +5988,17 @@ with tf:
                 out_wg_lines.append(f"MTU = {pivpn_mtu}")
             vpn_cidr = f"{pivpn_subnet}.0/24"
             up_parts = [
-                "iptables -C FORWARD -o %i -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || iptables -A FORWARD -o %i -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT",
-                "iptables -C FORWARD -i %i -j ACCEPT 2>/dev/null || iptables -A FORWARD -i %i -j ACCEPT",
+                "iptables -w 5 -C FORWARD -o %i -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || iptables -w 5 -A FORWARD -o %i -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT",
+                "iptables -w 5 -C FORWARD -i %i -j ACCEPT 2>/dev/null || iptables -w 5 -A FORWARD -i %i -j ACCEPT",
             ]
             down_parts = [
-                "while iptables -D FORWARD -o %i -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null; do :; done",
-                "while iptables -D FORWARD -i %i -j ACCEPT 2>/dev/null; do :; done",
+                "while iptables -w 5 -D FORWARD -o %i -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null; do :; done",
+                "while iptables -w 5 -D FORWARD -i %i -j ACCEPT 2>/dev/null; do :; done",
             ]
             if pivpn_subnet and lan_bypass_cidrs:
                 for _cidr in lan_bypass_cidrs:
-                    up_parts.append(f"iptables -t nat -C POSTROUTING -s {vpn_cidr} -d {_cidr} -j RETURN 2>/dev/null || iptables -t nat -I POSTROUTING -s {vpn_cidr} -d {_cidr} -j RETURN")
-                    down_parts.append(f"while iptables -t nat -D POSTROUTING -s {vpn_cidr} -d {_cidr} -j RETURN 2>/dev/null; do :; done")
+                    up_parts.append(f"iptables -w 5 -t nat -C POSTROUTING -s {vpn_cidr} -d {_cidr} -j RETURN 2>/dev/null || iptables -w 5 -t nat -I POSTROUTING -s {vpn_cidr} -d {_cidr} -j RETURN")
+                    down_parts.append(f"while iptables -w 5 -t nat -D POSTROUTING -s {vpn_cidr} -d {_cidr} -j RETURN 2>/dev/null; do :; done")
             override_devs = []
             for _od in (egress_override_raw or "").split(","):
                 _od = re.sub(r'\s+', '', _od)
@@ -6004,14 +6006,14 @@ with tf:
                     override_devs.append(_od)
             if override_devs:
                 for _od in override_devs:
-                    up_parts.append(f"iptables -t nat -C POSTROUTING -s {vpn_cidr} -o {_od} -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -s {vpn_cidr} -o {_od} -j MASQUERADE")
-                    down_parts.append(f"while iptables -t nat -D POSTROUTING -s {vpn_cidr} -o {_od} -j MASQUERADE 2>/dev/null; do :; done")
+                    up_parts.append(f"iptables -w 5 -t nat -C POSTROUTING -s {vpn_cidr} -o {_od} -j MASQUERADE 2>/dev/null || iptables -w 5 -t nat -A POSTROUTING -s {vpn_cidr} -o {_od} -j MASQUERADE")
+                    down_parts.append(f"while iptables -w 5 -t nat -D POSTROUTING -s {vpn_cidr} -o {_od} -j MASQUERADE 2>/dev/null; do :; done")
             elif net_mode == "host":
-                up_parts.append(f"iptables -t nat -C POSTROUTING -s {vpn_cidr} ! -o %i -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -s {vpn_cidr} ! -o %i -j MASQUERADE")
-                down_parts.append(f"while iptables -t nat -D POSTROUTING -s {vpn_cidr} ! -o %i -j MASQUERADE 2>/dev/null; do :; done")
+                up_parts.append(f"iptables -w 5 -t nat -C POSTROUTING -s {vpn_cidr} ! -o %i -j MASQUERADE 2>/dev/null || iptables -w 5 -t nat -A POSTROUTING -s {vpn_cidr} ! -o %i -j MASQUERADE")
+                down_parts.append(f"while iptables -w 5 -t nat -D POSTROUTING -s {vpn_cidr} ! -o %i -j MASQUERADE 2>/dev/null; do :; done")
             else:
-                up_parts.append(f"iptables -t nat -C POSTROUTING -s {vpn_cidr} -o {egress_dev} -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -s {vpn_cidr} -o {egress_dev} -j MASQUERADE")
-                down_parts.append(f"while iptables -t nat -D POSTROUTING -s {vpn_cidr} -o {egress_dev} -j MASQUERADE 2>/dev/null; do :; done")
+                up_parts.append(f"iptables -w 5 -t nat -C POSTROUTING -s {vpn_cidr} -o {egress_dev} -j MASQUERADE 2>/dev/null || iptables -w 5 -t nat -A POSTROUTING -s {vpn_cidr} -o {egress_dev} -j MASQUERADE")
+                down_parts.append(f"while iptables -w 5 -t nat -D POSTROUTING -s {vpn_cidr} -o {egress_dev} -j MASQUERADE 2>/dev/null; do :; done")
             out_wg_lines.append("PostUp = " + "; ".join(up_parts))
             out_wg_lines.append("PostDown = " + "; ".join(down_parts))
             out_wg_lines.append(f"PostUp = {mss_up}")
@@ -8033,9 +8035,9 @@ verify_awg_reload() {
   local reload_vpn_cidr reload_nat_st="" mss_in_ok=0 mss_out_ok=0 nat_out="" fwd_out=""
   reload_vpn_cidr="$(get_server_ipv4_cidr)"
   if command -v iptables &>/dev/null; then
-    nat_out=$(iptables -t nat -S 2>/dev/null || true)
+    nat_out=$(iptables -w 5 -t nat -S 2>/dev/null || true)
     reload_nat_st="$(_evaluate_live_nat_rules "$CONF" "$reload_vpn_cidr" "$IFACE" "$nat_out")"
-    fwd_out=$(iptables -t filter -S FORWARD 2>/dev/null || iptables -t filter -S 2>/dev/null || true)
+    fwd_out=$(iptables -w 5 -t filter -S FORWARD 2>/dev/null || iptables -w 5 -t filter -S 2>/dev/null || true)
     if grep -qE -- "-i ${IFACE}([[:space:]]|$).*--clamp-mss-to-pmtu" <<< "$fwd_out"; then
       mss_in_ok=1
     fi
@@ -8055,13 +8057,13 @@ verify_awg_reload() {
   if [[ "${PIAWG_TEST_LAN_FIREWALL:-0}" == "1" ]] || [[ $EUID -eq 0 ]]; then
     local reload_v4_filter="" reload_v6_filter="" reload_v6_active=0 reload_lan_res=""
     if command -v iptables &>/dev/null; then
-      reload_v4_filter=$(iptables -t filter -S 2>/dev/null || true)
+      reload_v4_filter=$(iptables -w 5 -t filter -S 2>/dev/null || true)
     fi
     if command -v ip6tables &>/dev/null; then
-      if ip6tables -t filter -S "PIAWG_LAN_${IFACE}" >/dev/null 2>&1 || \
-         ip6tables -t filter -S "PIAWG_LAN_IN_${IFACE}" >/dev/null 2>&1 || \
-         { [[ -n "$(get_server_ula_prefix)" ]] && command -v ip6tables-restore &>/dev/null && [[ -n "$(ip6tables -t filter -S 2>/dev/null || true)" ]]; }; then
-        reload_v6_filter=$(ip6tables -t filter -S 2>/dev/null || true)
+      if ip6tables -w 5 -t filter -S "PIAWG_LAN_${IFACE}" >/dev/null 2>&1 || \
+         ip6tables -w 5 -t filter -S "PIAWG_LAN_IN_${IFACE}" >/dev/null 2>&1 || \
+         { [[ -n "$(get_server_ula_prefix)" ]] && command -v ip6tables-restore &>/dev/null && [[ -n "$(ip6tables -w 5 -t filter -S 2>/dev/null || true)" ]]; }; then
+        reload_v6_filter=$(ip6tables -w 5 -t filter -S 2>/dev/null || true)
         [[ -n "$reload_v6_filter" ]] && reload_v6_active=1
       fi
     fi
