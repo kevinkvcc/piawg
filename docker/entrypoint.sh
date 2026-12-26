@@ -679,8 +679,7 @@ probe_ipv6_block() {
   if ! command -v ip6tables &>/dev/null || ! ip6tables -w 5 -L FORWARD >/dev/null 2>&1; then
     other_failures+=("ip6tables unavailable")
   else
-    local _pid_tag="$$"
-    _pid_tag="${_pid_tag: -7}"
+    local _pid_tag=$(( $$ % 10000000 ))
     local probe_chain="PWG6_${IFACE:0:15}_${_pid_tag}"
     local reject_ok=0
     if ip6tables -w 5 -N "$probe_chain" >/dev/null 2>&1; then
