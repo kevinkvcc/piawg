@@ -49,6 +49,57 @@ export PYTHONDONTWRITEBYTECODE=1
 pass() { echo "[PASS] $1"; }
 fail() { echo "[FAIL] $1" >&2; exit 1; }
 
+# Helper to run piawg inside a real PTY with scripted inputs
+run_pty() {
+  python3 - "$@" << 'PY'
+import os, pty, select, subprocess, sys, time
+
+timeout = float(sys.argv[1])
+inputs = sys.argv[2].split("|") if sys.argv[2] != "__NONE__" else []
+cmd = sys.argv[3:]
+
+master, slave = pty.openpty()
+proc = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, close_fds=True)
+os.close(slave)
+
+out = bytearray()
+input_idx = 0
+deadline = time.monotonic() + timeout
+last_read = time.monotonic()
+
+try:
+    while True:
+        if time.monotonic() > deadline:
+            proc.kill()
+            sys.stderr.write("PTY_TIMEOUT\n")
+            sys.stdout.buffer.write(out)
+            sys.exit(124)
+        r, _, _ = select.select([master], [], [], 0.1)
+        if r:
+            try:
+                chunk = os.read(master, 4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            out.extend(chunk)
+            last_read = time.monotonic()
+        else:
+            if proc.poll() is not None:
+                break
+            if input_idx < len(inputs) and (time.monotonic() - last_read) >= 0.15:
+                os.write(master, (inputs[input_idx] + "\n").encode())
+                input_idx += 1
+                last_read = time.monotonic()
+finally:
+    os.close(master)
+
+rc = proc.wait()
+sys.stdout.buffer.write(out)
+sys.exit(rc)
+PY
+}
+
 # 1. Syntax checks
 bash -n "$PIAWG_BIN" \
   && bash -n "$ENTRYPOINT_BIN" \
@@ -175,7 +226,7 @@ echo "$off_v" | grep -q "alice" && echo "$off_v" | grep -q "bob" || fail "piawg 
 "$PIAWG_BIN" -on 1 2 -y >/dev/null
 grep -q '^### begin alice ###$' "$TEST_DIR/awg0.conf" || fail "alice not re-enabled via index"
 grep -q '^### begin bob ###$' "$TEST_DIR/awg0.conf" || fail "bob not re-enabled via multi-index"
-no_dis_out=$("$PIAWG_BIN" -on)
+no_dis_out=$(run_pty 10 "__NONE__" "$PIAWG_BIN" -on)
 echo "$no_dis_out" | grep -q "No disabled clients found" || fail "piawg -on with 0 disabled clients gave wrong message"
 pass "[CLI/Toggle] Support multi-client, -v, multi-index snapshot, and empty-list prompt in -off/-on"
 
@@ -1398,57 +1449,6 @@ PIAWG_DIR="$P2_NONTTY_DIR" PIAWG_SKIP_SYNC=1 REAL_AWG="$OBFS_BIN/awg" "$PIAWG_BI
 # Removing all clients keeps .obfs_initialized intact
 PIAWG_DIR="$P2_NONTTY_DIR" PIAWG_SKIP_SYNC=1 REAL_AWG="$OBFS_BIN/awg" "$PIAWG_BIN" -r nontty1 -y >/dev/null
 [[ -f "$P2_NONTTY_DIR/.obfs_initialized" ]] || fail "removing all clients deleted .obfs_initialized"
-
-# Helper to run piawg inside a real PTY with scripted inputs
-run_pty() {
-  python3 - "$@" << 'PY'
-import os, pty, select, subprocess, sys, time
-
-timeout = float(sys.argv[1])
-inputs = sys.argv[2].split("|") if sys.argv[2] != "__NONE__" else []
-cmd = sys.argv[3:]
-
-master, slave = pty.openpty()
-proc = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, close_fds=True)
-os.close(slave)
-
-out = bytearray()
-input_idx = 0
-deadline = time.monotonic() + timeout
-last_read = time.monotonic()
-
-try:
-    while True:
-        if time.monotonic() > deadline:
-            proc.kill()
-            sys.stderr.write("PTY_TIMEOUT\n")
-            sys.stdout.buffer.write(out)
-            sys.exit(124)
-        r, _, _ = select.select([master], [], [], 0.1)
-        if r:
-            try:
-                chunk = os.read(master, 4096)
-            except OSError:
-                break
-            if not chunk:
-                break
-            out.extend(chunk)
-            last_read = time.monotonic()
-        else:
-            if proc.poll() is not None:
-                break
-            if input_idx < len(inputs) and (time.monotonic() - last_read) >= 0.15:
-                os.write(master, (inputs[input_idx] + "\n").encode())
-                input_idx += 1
-                last_read = time.monotonic()
-finally:
-    os.close(master)
-
-rc = proc.wait()
-sys.stdout.buffer.write(out)
-sys.exit(rc)
-PY
-}
 
 # 22b. Real-TTY piawg -a first-time onboarding: choose 3.1 -> switches & rebuilds without disconnect warning, hides 1.5
 P2_PTY31_DIR="$TMP_ROOT/p2_pty31"
