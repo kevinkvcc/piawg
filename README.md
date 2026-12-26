@@ -26,7 +26,7 @@
 PiAWG packages an AmneziaWG VPN server and a friendly PiVPN-style CLI into a single multi-arch Docker image (`amd64` + `arm64`). It runs completely in userspace with no host kernel modules or privileged mode required—just `NET_ADMIN` and `/dev/net/tun`.
 
 - **AmneziaWG Obfuscation & Native WireGuard (`piawg -obfs`)**: Defaults to AmneziaWG `2.0` (official apps & UniFi Travel Router `6.6.123+`), with one-command switching to `3.1` (stronger anti-DPI) or standard WireGuard (`wg`, compatible with the official WireGuard app), plus quick parameter rotation anytime.
-- **Zero Trust LAN Isolation (`piawg -lan`)**: Fresh installs isolate VPN clients from your home LAN and from each other by default (`WAN-only`), allowing only internet access, internal DNS (port `53`), and explicitly whitelisted IPs, subnets, or ports—enforced live on the server with atomic zero-gap `iptables` reloads and no config re-imports.
+- **Zero Trust LAN Isolation (`piawg -lan`)**: Fresh installs isolate VPN clients from your home LAN and from each other by default (`WAN-only`), allowing only internet access, internal DNS (port `53`), and explicitly whitelisted IPs, subnets, or ports—enforced live on the server so changes take effect immediately with no disconnects or config re-imports.
 - **Backup, Restore & Easy PiVPN Migration (`piawg -bk`, `piawg -rs`)**: Back up and restore your full setup, or import an existing PiVPN WireGuard `.tgz` backup directly—including disabled clients—with automatic safety checks before applying.
 - **Built-in Traffic Stats & Live Monitor (`piawg -stat`)**: Track per-client and server-wide usage from 24 hours to all-time, view Daily / Weekly / Monthly / Yearly terminal graphs, and watch live 1-second bandwidth (press `Enter` to exit immediately).
 - **Automatic IPv6 Leak Protection & Client Upgrade (`piawg -sync -ipv6`)**: Prevents IPv6 leaks on dual-stack networks by default with instant IPv4 fallback, upgrades older IPv4-only clients in place without recreating them, and supports `-ipv4` profiles for strict routers.
@@ -88,7 +88,7 @@ services:
       - PIAWG_IPV6_BLOCK=${PIAWG_IPV6_BLOCK:-1}
       # Optional: comma-separated LAN CIDRs to bypass NAT (e.g. 192.168.1.0/24)
       - PIAWG_LAN_BYPASS=${PIAWG_LAN_BYPASS:-}
-      # Optional: comma-separated egress NIC(s) for NAT (e.g. eth0 or br0,br1; leave empty for auto-detect / host ! -o <iface>)
+      # Optional: leave empty for automatic detection (recommended); on multi-NIC/VLAN hosts, specify egress interface(s) (e.g. eth0 or br0,br1)
       - PIAWG_EGRESS_DEV=${PIAWG_EGRESS_DEV:-}
       # Optional: tunnel interface name (1-15 alphanumeric or '_' characters)
       - PIAWG_IFACE=${PIAWG_IFACE:-awg0}
@@ -134,7 +134,7 @@ docker compose pull && docker compose up -d
 
 Your server config, keys, client profiles, LAN rules, and traffic history live in `./data` (`/etc/amnezia/amneziawg`) and are preserved automatically across updates. Connected clients reconnect on their own.
 
-> **Updating to v2.0:** Existing `v1.x` installations and restored `v1.x` / PiVPN backups start in transition mode (`default=allow`) so existing admin devices are never locked out. Grant your admin device full LAN access (`piawg -lan -full <your-device>`), then enable Zero Trust isolation (`piawg -lan -default deny`). If you have older IPv4-only clients and want IPv6 leak protection, run `piawg -sync -ipv6`.
+> **Updating to v2.0:** Existing `v1.x` installations and restored `v1.x` / PiVPN backups keep LAN isolation paused at first (`default=allow`) so existing admin devices are never locked out. Grant your admin device full LAN access (`piawg -lan -full <your-device>`), then enable Zero Trust isolation (`piawg -lan -default deny`). If you have older IPv4-only clients and want IPv6 leak protection, run `piawg -sync -ipv6`.
 
 ### Environment Variables (`.env`)
 
@@ -152,7 +152,7 @@ Your server config, keys, client profiles, LAN rules, and traffic history live i
 | `PIAWG_USE_PSK` | `1` | Generate a PresharedKey (PSK) for new clients by default (`1` = yes, `0` = no) |
 | `PIAWG_IPV6_BLOCK` | `1` | Automatic IPv6 leak protection (`1` = enabled, `0` = disabled) |
 | `PIAWG_LAN_BYPASS` | *(empty)* | Optional comma-separated home LAN subnet(s) (e.g. `192.168.1.0/24`) to show real VPN IPs on your LAN. `Host` / `Custom` mode only (requires a static route on your router for `PIAWG_SUBNET`). Leave empty otherwise. |
-| `PIAWG_EGRESS_DEV` | *(auto)* | Optional egress network interface(s) for NAT (single or comma-separated, e.g. `eth0` or `br0,br1`). When empty, `Host` mode uses `! -o <iface>` (covering multi-NIC/VLAN hosts without NATing intra-VPN traffic), while `Bridge` and `Custom` (`br0` / `macvlan` / `ipvlan`) modes auto-detect the default-route NIC. |
+| `PIAWG_EGRESS_DEV` | *(auto)* | Leave empty for automatic detection (recommended). Only set this on multi-NIC or VLAN hosts if you want to pick specific egress network interface(s) (e.g. `eth0` or `br0,br1`). |
 | `PIAWG_IFACE` | `awg0` | Optional tunnel interface name (1–15 alphanumeric or `_` characters, e.g. `wg0`). Used dynamically across CLI commands, firewall rules, diagnostics, and `-stat`. |
 | `TZ` | `UTC` | Container timezone for logs, timestamps, and traffic graphs |
 
@@ -236,7 +236,7 @@ piawg -d
 
 ## Zero Trust LAN Isolation (`piawg -lan`)
 
-Fresh installs isolate VPN clients by default (`default=deny` in `./data/lan-access.conf`): clients get full internet access and automatic TCP/UDP port `53` access to any configured internal DNS server (e.g. Pi-hole / AdGuard Home), while private LAN subnets, Docker networks, host services, and other VPN clients are rejected immediately on the server via `iptables` (`tcp-reset` for TCP, `icmp-admin-prohibited` for non-TCP; clients cannot bypass this via `AllowedIPs`). All rule changes apply atomically via `iptables-restore --noflush` with zero disconnects and no `.conf` re-imports.
+Fresh installs default to `WAN-only`, so VPN clients can browse the internet and use any configured internal DNS (such as Pi-hole or AdGuard Home) while staying isolated from your home LAN devices and from each other. When you want to grant a trusted device full LAN access or open a single service port, changes take effect immediately on the server with no disconnects and no `.conf` re-imports.
 
 ```bash
 # View LAN policy overview (opens interactive LAN menu in a terminal)
@@ -272,6 +272,15 @@ piawg -lan -default deny
 **Client LAN Overview (`piawg -lan` non-interactive or menu option `1`):**
 
 <img src="assets/lan-overview.png" alt="PiAWG Client LAN Access Overview" width="660" />
+
+<details>
+<summary>How it works: LAN isolation &amp; live reloads</summary>
+
+- **Policy file (`./data/lan-access.conf`):** Fresh installs start with `default=deny`, automatically allowing TCP/UDP port `53` to any configured internal DNS server while blocking private LAN subnets, Docker networks, host services, and peer-to-peer VPN traffic.
+- **Server-side enforcement:** Blocked connections are rejected immediately via `iptables` (`tcp-reset` for TCP, `icmp-admin-prohibited` for non-TCP), so clients cannot bypass isolation by editing `AllowedIPs`.
+- **Zero-gap updates:** All rule changes are applied atomically via `iptables-restore --noflush`, keeping active tunnels connected with no `.conf` re-imports.
+
+</details>
 
 ---
 
@@ -462,6 +471,7 @@ Handles older PiVPN disabled-client formats and separate server key files, clean
 
 ## Troubleshooting
 
+- **VPN connects and internet works, but I can't reach my home NAS, router, or LAN devices:** Fresh `v2.0` installs isolate VPN clients from your LAN by default (`WAN-only`). Grant your trusted device full LAN access with `piawg -lan -full <device>`, or open a specific service with `piawg -lan -allow <device> <ip:port/proto>`.
 - **VPN connects (or handshake fails) with no internet:** Check that UDP `PIAWG_PORT` is forwarded on your router to the right LAN IP, confirm `PIAWG_HOST` resolves to your public IP, and run `docker exec -it piawg piawg -d`. On `Custom` (`br0` / `macvlan` / `ipvlan`) networks where `piawg -d` flags `rp_filter=1`, pass `--sysctl net.ipv4.conf.all.rp_filter=0 --sysctl net.ipv4.conf.default.rp_filter=0` to the container.
 - **Port `443/udp` conflict in `Host` mode:** Another service (like Nginx or Caddy using HTTP/3) may already listen on UDP `443`. Change `PIAWG_PORT` in `.env` (e.g. `51820`), restart the container, update your router's port forward, and run `piawg -sync`.
 - **Websites hang on 4G/5G or hotel Wi-Fi:** Make sure `PIAWG_MTU=1280` is set. If upgrading from an older setup using `1350`, update `PIAWG_MTU=1280`, recreate the container, run `piawg -sync`, and re-import your client config.
