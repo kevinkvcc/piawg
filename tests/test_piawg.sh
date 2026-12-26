@@ -6213,7 +6213,7 @@ printf '%s\n' "$det_full" | diff -u - <(cat << 'EOF'
 Client:         my-phone
 IP:             10.8.1.2
 LAN Access:     Full
-Allowed:        Full
+Allowed:        *
 Internal DNS:   192.168.1.11:53/tcp,udp
 EOF
 ) || fail "v2.0: detail output mismatch for full client"
@@ -6223,7 +6223,7 @@ printf '%s\n' "$det_wan" | diff -u - <(cat << 'EOF'
 Client:         friend1
 IP:             10.8.1.3
 LAN Access:     None
-Allowed:        None
+Allowed:        -
 Internal DNS:   192.168.1.11:53/tcp,udp
 EOF
 ) || fail "v2.0: detail output mismatch for WAN-only client"
@@ -6406,7 +6406,7 @@ fi
 run_lan_v2 -sync >/dev/null
 grep -qx "DNS = 1.1.1.1" "$LAN_FRESH_DIR/configs/friend1.conf" || fail "v2.0: -sync overwrote friend1 custom DNS"
 grep -qx "DNS = 192.168.1.22, 8.8.8.8" "$LAN_FRESH_DIR/configs/friend2.conf" || fail "v2.0: -sync overwrote friend2 custom DNS"
-run_lan_v2 -lan friend1 | grep -Fxq "Internal DNS:   None" || fail "v2.0: friend1 with public DNS 1.1.1.1 did not show Internal DNS:   None"
+run_lan_v2 -lan friend1 | grep -Fxq "Internal DNS:   -" || fail "v2.0: friend1 with public DNS 1.1.1.1 did not show Internal DNS:   -"
 run_lan_v2 -lan friend2 | grep -Fxq "Internal DNS:   192.168.1.22:53/tcp,udp" || fail "v2.0: friend2 updated internal DNS not reflected"
 PATH="$LAN_BIN:$PATH" OBFS_LIVE_CONF="$OBFS_LIVE_CONF" PIAWG_DIR="$LAN_FRESH_DIR" REAL_AWG="$LAN_BIN/awg" "$PIAWG_BIN" -d >/dev/null || \
   fail "v2.0: piawg -sync did not heal & reload PIAWG_LAN_awg0"
@@ -6572,7 +6572,7 @@ try:
     assert b"\x1b[?1049h" in buf and b"\x1b[H\x1b[2J" in buf, f"Missing alt-screen enter/redraw on -lan entry:\n{buf!r}"
     txt = buf.decode("utf-8", "replace")
     assert "::: LAN Access Management :::" in txt, f"LAN menu header missing:\n{txt}"
-    assert "Policy: deny (WAN-only)" in txt and "Internal DNS (per-client):" in txt and "Full: 1 | Limited: 1 | None: 1" in txt, f"Compact 1-line summary missing on entry:\n{txt}"
+    assert "Policy: deny (WAN-only) | Full: 1 | Limited: 1 | None: 1" in txt and "Internal DNS:" in txt and "Internal DNS (per-client):" not in txt, f"Compact summary missing on entry:\n{txt}"
     assert "1) Show all clients" in txt, f"Show all clients menu item missing:\n{txt}"
     assert "Default Policy:" not in txt and "LAN Access" not in txt.replace("::: LAN Access Management :::", ""), f"Full overview table should NOT print on interactive entry:\n{txt}"
 

@@ -1984,7 +1984,7 @@ if cmd == "summary":
     priv_nets = get_private_v4_nets()
     peers = sort_peers(parse_server_peers())
     internal_dns_all = collect_internal_dns(peers, priv_nets)
-    dns_str = ", ".join(internal_dns_all) if internal_dns_all else "None"
+    dns_str = ", ".join(internal_dns_all) if internal_dns_all else "-"
 
     disabled_count = sum(1 for p in peers if p["status"] == "disabled")
     enabled_peers = [p for p in peers if p["status"] != "disabled"]
@@ -2003,7 +2003,6 @@ if cmd == "summary":
                 lim_cnt += 1
         parts = [
             "Policy: deny (WAN-only)",
-            f"Internal DNS (per-client): {dns_str}",
             f"Full: {full_cnt}",
             f"Limited: {lim_cnt}",
             f"None: {wan_cnt}",
@@ -2021,12 +2020,12 @@ if cmd == "summary":
             open_str += f" (saved: {', '.join(saved_parts)})"
         parts = [
             "Policy: allow (isolation paused)",
-            f"Internal DNS (per-client): {dns_str}",
             open_str,
         ]
     if disabled_count:
         parts.append(f"Disabled: {disabled_count}")
     print(" | ".join(parts))
+    print(f"Internal DNS: {dns_str}")
     if global_targets:
         g_suffix = " (saved)" if default_pol == "allow" else ""
         print(f"Global Allow: {', '.join(global_targets)}{g_suffix}")
@@ -2098,33 +2097,33 @@ if cmd == "detail":
     if peer["status"] == "disabled":
         access_str = "Disabled"
         if not entry:
-            allowed_str = "None"
+            allowed_str = "-"
         elif entry["mode"] == "full":
-            allowed_str = "Full (saved)"
+            allowed_str = "* (saved)"
         else:
             allowed_str = f"{', '.join(entry['targets'])} (saved)"
     elif default_pol == "allow":
         access_str = "Open (isolation paused)"
         if not entry:
-            allowed_str = "None"
+            allowed_str = "-"
         elif entry["mode"] == "full":
-            allowed_str = "Full (saved)"
+            allowed_str = "* (saved)"
         else:
             allowed_str = f"{', '.join(entry['targets'])} (saved)"
     else:
         if not entry:
             access_str = "None"
-            allowed_str = "None"
+            allowed_str = "-"
         elif entry["mode"] == "full":
             access_str = "Full"
-            allowed_str = "Full"
+            allowed_str = "*"
         else:
             access_str = "Limited"
             allowed_str = ", ".join(entry["targets"])
 
     d4, d6 = get_client_internal_dns(target_client, priv_nets)
     dns_items = [f"{d}:53/tcp,udp" for d in d4] + [f"[{d}]:53/tcp,udp" for d in d6]
-    dns_str = ", ".join(dns_items) if dns_items else "None"
+    dns_str = ", ".join(dns_items) if dns_items else "-"
 
     print(f"{'Client:':<16}{peer['name']}")
     print(f"{'IP:':<16}{peer['ipv4'] or '-'}")
