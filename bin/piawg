@@ -2003,7 +2003,7 @@ if cmd == "summary":
                 lim_cnt += 1
         parts = [
             "Policy: deny (WAN-only)",
-            f"DNS (internal): {dns_str}",
+            f"DNS (internal, per-client): {dns_str}",
             f"Full: {full_cnt}",
             f"Limited: {lim_cnt}",
             f"WAN-only: {wan_cnt}",
@@ -2021,7 +2021,7 @@ if cmd == "summary":
             open_str += f" (saved: {', '.join(saved_parts)})"
         parts = [
             "Policy: allow (isolation paused)",
-            f"DNS (internal): {dns_str}",
+            f"DNS (internal, per-client): {dns_str}",
             open_str,
         ]
     if disabled_count:
@@ -2037,56 +2037,48 @@ if cmd == "overview":
     priv_nets = get_private_v4_nets()
     peers = sort_peers(parse_server_peers())
 
-    if default_pol == "deny":
-        print("Default Policy: deny (WAN-only)")
-    else:
-        print("Default Policy: allow (isolation paused)")
-
-    internal_dns_all = collect_internal_dns(peers, priv_nets)
-
-    print(f"DNS (internal): {', '.join(internal_dns_all) if internal_dns_all else 'none'}")
+    pol_str = "deny (WAN-only)" if default_pol == "deny" else "allow (isolation paused)"
+    print(f"{'Default Policy:':<16}{pol_str}")
     if global_targets:
         g_suffix = " (saved)" if default_pol == "allow" else ""
-        print(f"Global Allow: {', '.join(global_targets)}{g_suffix}")
+        print(f"{'Global Allow:':<16}{', '.join(global_targets)}{g_suffix}")
     print("")
 
     rows = []
     for p in peers:
         cname = p["name"]
         cip = p["ipv4"] or "-"
+        d4, d6 = get_client_internal_dns(cname, priv_nets)
+        dns_ips = d4 + d6
+        dns_col = ", ".join(dns_ips) if dns_ips else "-"
         entry = rules_map.get(cname)
         if p["status"] == "disabled":
-            access_col = "disabled"
             if not entry:
-                allowed_col = "-"
+                access_col = "Disabled"
             elif entry["mode"] == "full":
-                allowed_col = "all LAN (saved)"
+                access_col = "Disabled (saved: Full)"
             else:
-                allowed_col = f"{', '.join(entry['targets'])} (saved)"
+                access_col = f"Disabled (saved: {', '.join(entry['targets'])})"
         elif default_pol == "allow":
-            access_col = "open"
             if not entry:
-                allowed_col = "-"
+                access_col = "Open"
             elif entry["mode"] == "full":
-                allowed_col = "all LAN (saved)"
+                access_col = "Open (saved: Full)"
             else:
-                allowed_col = f"{', '.join(entry['targets'])} (saved)"
+                access_col = f"Open (saved: {', '.join(entry['targets'])})"
         else:
             if not entry:
-                access_col = "WAN-only"
-                allowed_col = "-"
+                access_col = "None"
             elif entry["mode"] == "full":
-                access_col = "full"
-                allowed_col = "all LAN"
+                access_col = "Full"
             else:
-                access_col = "limited"
-                allowed_col = ", ".join(entry["targets"])
-        rows.append((cname, cip, access_col, allowed_col))
+                access_col = f"Limited ({', '.join(entry['targets'])})"
+        rows.append((cname, cip, dns_col, access_col))
 
     w1 = max([len("Client"), 10] + [len(r[0]) for r in rows]) + 3
     w2 = max([len("IP"), 9] + [len(r[1]) for r in rows]) + 3
-    w3 = max([len("LAN Access"), 10] + [len(r[2]) for r in rows]) + 3
-    print(f"{'Client':<{w1}}{'IP':<{w2}}{'LAN Access':<{w3}}Allowed")
+    w3 = max([len("Internal DNS"), 12] + [len(r[2]) for r in rows]) + 3
+    print(f"{'Client':<{w1}}{'IP':<{w2}}{'Internal DNS':<{w3}}LAN Access")
     for r in rows:
         print(f"{r[0]:<{w1}}{r[1]:<{w2}}{r[2]:<{w3}}{r[3]}")
     sys.exit(0)

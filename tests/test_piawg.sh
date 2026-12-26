@@ -6202,10 +6202,11 @@ pass "[LAN/CLI] Handle -full creation, IPv4 name guard, target normalization, pr
 # 44c. Terminal Output Formats (piawg -lan overview, piawg -lan <client> 5-field detail, piawg -l 4th column, disabled & default=allow states)
 ov_deny=$(run_lan_v2 -lan | cat)
 echo "$ov_deny" | grep -Fxq "Default Policy: deny (WAN-only)" || fail "v2.0: overview header mismatch:\n$ov_deny"
-echo "$ov_deny" | grep -Fxq "DNS (internal): 192.168.1.11:53" || fail "v2.0: overview internal DNS mismatch:\n$ov_deny"
-echo "$ov_deny" | awk '$1=="my-phone" && $2=="10.8.1.2" && $3=="full" && $4=="all" && $5=="LAN"{f=1} END{exit !f}' || fail "v2.0: my-phone row mismatch:\n$ov_deny"
-echo "$ov_deny" | awk '$1=="friend1" && $2=="10.8.1.3" && $3=="WAN-only" && $4=="-"{f=1} END{exit !f}' || fail "v2.0: friend1 row mismatch:\n$ov_deny"
-echo "$ov_deny" | awk '$1=="friend2" && $2=="10.8.1.4" && $3=="limited" && $4=="192.168.1.50:8096/tcp," && $5=="192.168.2.0/24"{f=1} END{exit !f}' || fail "v2.0: friend2 row mismatch:\n$ov_deny"
+! echo "$ov_deny" | grep -q "^DNS (internal):" || fail "v2.0: overview should not show global DNS (internal) header:\n$ov_deny"
+echo "$ov_deny" | awk '$1=="Client" && $2=="IP" && $3=="Internal" && $4=="DNS" && $5=="LAN" && $6=="Access"{f=1} END{exit !f}' || fail "v2.0: overview table header mismatch:\n$ov_deny"
+echo "$ov_deny" | awk '$1=="my-phone" && $2=="10.8.1.2" && $3=="192.168.1.11" && $4=="Full"{f=1} END{exit !f}' || fail "v2.0: my-phone row mismatch:\n$ov_deny"
+echo "$ov_deny" | awk '$1=="friend1" && $2=="10.8.1.3" && $3=="192.168.1.11" && $4=="None"{f=1} END{exit !f}' || fail "v2.0: friend1 row mismatch:\n$ov_deny"
+echo "$ov_deny" | awk '$1=="friend2" && $2=="10.8.1.4" && $3=="192.168.1.11" && $4=="Limited" && $5=="(192.168.1.50:8096/tcp," && $6=="192.168.2.0/24)"{f=1} END{exit !f}' || fail "v2.0: friend2 row mismatch:\n$ov_deny"
 
 det_full=$(run_lan_v2 -lan my-phone)
 printf '%s\n' "$det_full" | diff -u - <(cat << 'EOF'
@@ -6246,6 +6247,12 @@ run_lan_v2 -lan -default allow >/dev/null
 grep -qx "default=allow" "$LAN_FRESH_DIR/lan-access.conf" || fail "v2.0: -default allow did not update line 1"
 grep -qx "my-phone full" "$LAN_FRESH_DIR/lan-access.conf" && grep -qx "friend2 192.168.1.50:8096/tcp" "$LAN_FRESH_DIR/lan-access.conf" || \
   fail "v2.0: -default allow lost saved client rules"
+
+ov_allow=$(run_lan_v2 -lan | cat)
+echo "$ov_allow" | grep -Fxq "Default Policy: allow (isolation paused)" || fail "v2.0: allow overview header mismatch:\n$ov_allow"
+echo "$ov_allow" | awk '$1=="my-phone" && $2=="10.8.1.2" && $3=="192.168.1.11" && $4=="Open" && $5=="(saved:" && $6=="Full)"{f=1} END{exit !f}' || fail "v2.0: allow overview my-phone mismatch:\n$ov_allow"
+echo "$ov_allow" | awk '$1=="friend1" && $2=="10.8.1.3" && $3=="192.168.1.11" && $4=="Open" && NF==4{f=1} END{exit !f}' || fail "v2.0: allow overview friend1 mismatch:\n$ov_allow"
+echo "$ov_allow" | awk '$1=="friend2" && $2=="10.8.1.4" && $3=="192.168.1.11" && $4=="Open" && $5=="(saved:" && $6=="192.168.1.50:8096/tcp," && $7=="192.168.2.0/24)"{f=1} END{exit !f}' || fail "v2.0: allow overview friend2 mismatch:\n$ov_allow"
 
 det_open=$(run_lan_v2 -lan friend2)
 printf '%s\n' "$det_open" | diff -u - <(cat << 'EOF'
@@ -6410,8 +6417,12 @@ grep -qx "my-phone full" "$LAN_FRESH_DIR/lan-access.conf" || fail "v2.0: -off de
 ! grep -q "10.8.1.2/32" "$LAN_STATE4" || fail "v2.0: disabled client my-phone remained in live IPv4 PIAWG_LAN_awg0"
 ! grep -q "fd00:10:8:1::2/128" "$LAN_STATE6" || fail "v2.0: disabled client my-phone remained in live IPv6 PIAWG_LAN_awg0"
 ov_dis=$(run_lan_v2 -lan | cat)
-echo "$ov_dis" | awk '$1=="my-phone" && $2=="10.8.1.2" && $3=="disabled" && $4=="all" && $5=="LAN" && $6=="(saved)"{f=1} END{exit !f}' || \
+echo "$ov_dis" | awk '$1=="my-phone" && $2=="10.8.1.2" && $3=="192.168.1.11" && $4=="Disabled" && $5=="(saved:" && $6=="Full)"{f=1} END{exit !f}' || \
   fail "v2.0: disabled client row mismatch in -lan overview:\n$ov_dis"
+echo "$ov_dis" | awk '$1=="friend1" && $2=="10.8.1.3" && $3=="-" && $4=="None"{f=1} END{exit !f}' || \
+  fail "v2.0: friend1 public DNS row mismatch in -lan overview:\n$ov_dis"
+echo "$ov_dis" | awk '$1=="friend2" && $2=="10.8.1.4" && $3=="192.168.1.22" && $4=="Limited"{f=1} END{exit !f}' || \
+  fail "v2.0: friend2 custom internal DNS row mismatch in -lan overview:\n$ov_dis"
 
 # Switch to allow, then verify lockout warning triggers on -default deny because only a DISABLED client has -full!
 run_lan_v2 -lan -default allow >/dev/null
@@ -6561,7 +6572,7 @@ try:
     assert b"\x1b[?1049h" in buf and b"\x1b[H\x1b[2J" in buf, f"Missing alt-screen enter/redraw on -lan entry:\n{buf!r}"
     txt = buf.decode("utf-8", "replace")
     assert "::: LAN Access Management :::" in txt, f"LAN menu header missing:\n{txt}"
-    assert "Policy: deny (WAN-only)" in txt and "Full: 1 | Limited: 1 | WAN-only: 1" in txt, f"Compact 1-line summary missing on entry:\n{txt}"
+    assert "Policy: deny (WAN-only)" in txt and "DNS (internal, per-client):" in txt and "Full: 1 | Limited: 1 | WAN-only: 1" in txt, f"Compact 1-line summary missing on entry:\n{txt}"
     assert "1) Show all clients" in txt, f"Show all clients menu item missing:\n{txt}"
     assert "Default Policy:" not in txt and "LAN Access" not in txt.replace("::: LAN Access Management :::", ""), f"Full overview table should NOT print on interactive entry:\n{txt}"
 
@@ -6755,7 +6766,7 @@ echo "$lan_dbg_startup" | grep -q "Zero Trust LAN isolation active (PIAWG_LAN_aw
 
 # Verify overview and detail display global targets
 ov_glob=$(run_lan_v2 -lan | cat)
-echo "$ov_glob" | grep -Fxq "Global Allow: 192.168.1.12:443/tcp, 192.168.1.20/32" || \
+echo "$ov_glob" | grep -Fxq "Global Allow:   192.168.1.12:443/tcp, 192.168.1.20/32" || \
   fail "v2.0: -lan overview missing Global Allow line:\n$ov_glob"
 
 # Verify backup & restore with @all (and rejection of tampered '@all full')

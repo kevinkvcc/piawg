@@ -60,6 +60,8 @@ services:
     restart: unless-stopped
     cap_add:
       - NET_ADMIN
+    security_opt:
+      - no-new-privileges:true
     devices:
       - /dev/net/tun:/dev/net/tun
     sysctls:
@@ -121,7 +123,7 @@ docker exec -it piawg piawg -a
 - **Unraid:** Install directly from **Community Applications** by searching **`PiAWG`**. Works out of the box on `Bridge`, `Host`, and `Custom` (`br0` / `macvlan` / `ipvlan`) networks.
 - **Network Mode Port Forwarding:**
   - **`Bridge` (default):** Use `docker-compose.yml` as-is and forward UDP `PIAWG_PORT` on your router to the **host IP**.
-  - **`Host`:** Set `network_mode: host`, remove `ports:` and `sysctls:`, and forward UDP `PIAWG_PORT` to the **host IP**. PiAWG automatically limits its firewall rules to its own VPN interface and subnet so it plays nicely with other Docker services, VPNs, and reverse proxies on the same host.
+  - **`Host`:** Set `network_mode: host`, remove `ports:` and `sysctls:`, and forward UDP `PIAWG_PORT` to the **host IP**. PiAWG automatically limits its firewall rules to its own VPN interface and subnet so it plays nicely with other Docker services, VPNs, and reverse proxies on the same host. To run multiple instances in `Host` mode side by side, give each container a unique `PIAWG_IFACE`, UDP port (`PIAWG_PORT`), VPN subnet (`PIAWG_SUBNET`), and config volume.
   - **`Custom` (`br0` / `macvlan` / `ipvlan`):** Give the container a dedicated LAN IP, remove `ports:`, and forward UDP `PIAWG_PORT` to the **container IP**. On hosts with strict reverse-path filtering (`rp_filter=1`), pass `--sysctl net.ipv4.conf.all.rp_filter=0 --sysctl net.ipv4.conf.default.rp_filter=0` (or add both under `sysctls:` in `docker-compose.yml`) instead of editing host OS sysctls.
 
 ### Updating
@@ -346,7 +348,8 @@ All firewall rules are automatically limited to this container's VPN interface a
 <details>
 <summary>How it works: Firewall safety &amp; WireGuard mode</summary>
 
-- **Isolated firewall rules:** Traffic forwarding, NAT, LAN bypass, and packet-size (MSS) rules are strictly limited to PiAWG's own VPN interface and subnet, so they don't affect other services or VPNs on the host.
+- **Isolated & lock-safe firewall rules:** Traffic forwarding, NAT, LAN bypass, LAN isolation, and packet-size (MSS) rules are strictly limited to PiAWG's own VPN interface and subnet, and use `iptables -w 5` / `ip6tables -w 5` lock-wait to avoid xtables lock contention with Docker or other host firewalls.
+- **Multi-instance host mode:** Multiple PiAWG containers can share `network_mode: host` on the same machine as long as each uses a distinct `PIAWG_IFACE`, UDP port (`PIAWG_PORT`), VPN subnet (`PIAWG_SUBNET`), and config volume.
 - **Automatic rule upgrades:** Older setups are upgraded automatically on container restart, and `piawg -d` verifies that everything is in place.
 - **Built-in WireGuard mode:** Switching to `-obfs wg` simply strips obfuscation settings from your server and client configs (and restores them if you switch back to `2.0` or `3.1`) while using the same built-in VPN engine—no host kernel module needed.
 
