@@ -1988,8 +1988,18 @@ if cmd == "summary":
 
     disabled_count = sum(1 for p in peers if p["status"] == "disabled")
     enabled_peers = [p for p in peers if p["status"] != "disabled"]
+    total_clients = len(peers)
 
-    if default_pol == "deny":
+    pol_str = "Deny (WAN-only)" if default_pol == "deny" else "Allow (isolation paused)"
+    print(f"{'Default Policy:':<16}{pol_str}")
+    print(f"{'Internal DNS:':<16}{dns_str}")
+    if global_targets:
+        g_suffix = " (saved)" if default_pol == "allow" else ""
+        print(f"{'Global Allow:':<16}{', '.join(global_targets)}{g_suffix}")
+
+    if total_clients == 0:
+        clients_val = "-"
+    elif default_pol == "deny":
         full_cnt = 0
         lim_cnt = 0
         wan_cnt = 0
@@ -2001,16 +2011,14 @@ if cmd == "summary":
                 full_cnt += 1
             else:
                 lim_cnt += 1
-        parts = [
-            "Policy: deny (WAN-only)",
-            f"Full: {full_cnt}",
-            f"Limited: {lim_cnt}",
-            f"None: {wan_cnt}",
-        ]
+        c_parts = [f"{full_cnt} Full", f"{lim_cnt} Limited", f"{wan_cnt} None"]
+        if disabled_count:
+            c_parts.append(f"{disabled_count} Disabled")
+        clients_val = " | ".join(c_parts)
     else:
         saved_full = sum(1 for p in peers if (rules_map.get(p["name"]) or {}).get("mode") == "full")
         saved_lim = sum(1 for p in peers if (rules_map.get(p["name"]) or {}).get("mode") == "limited")
-        open_str = f"Open: {len(enabled_peers)}"
+        open_str = "Open"
         saved_parts = []
         if saved_full:
             saved_parts.append(f"{saved_full} Full")
@@ -2018,17 +2026,14 @@ if cmd == "summary":
             saved_parts.append(f"{saved_lim} Limited")
         if saved_parts:
             open_str += f" (saved: {', '.join(saved_parts)})"
-        parts = [
-            "Policy: allow (isolation paused)",
-            open_str,
-        ]
-    if disabled_count:
-        parts.append(f"Disabled: {disabled_count}")
-    print(" | ".join(parts))
-    print(f"Internal DNS: {dns_str}")
-    if global_targets:
-        g_suffix = " (saved)" if default_pol == "allow" else ""
-        print(f"Global Allow: {', '.join(global_targets)}{g_suffix}")
+        c_parts = [open_str]
+        if disabled_count:
+            c_parts.append(f"{disabled_count} Disabled")
+        clients_val = " | ".join(c_parts)
+
+    clients_lbl = f"Clients ({total_clients}):"
+    clients_prefix = f"{clients_lbl:<16}" if len(clients_lbl) < 16 else f"{clients_lbl} "
+    print(f"{clients_prefix}{clients_val}")
     sys.exit(0)
 
 if cmd == "overview":
@@ -2036,7 +2041,7 @@ if cmd == "overview":
     priv_nets = get_private_v4_nets()
     peers = sort_peers(parse_server_peers())
 
-    pol_str = "deny (WAN-only)" if default_pol == "deny" else "allow (isolation paused)"
+    pol_str = "Deny (WAN-only)" if default_pol == "deny" else "Allow (isolation paused)"
     print(f"{'Default Policy:':<16}{pol_str}")
     if global_targets:
         g_suffix = " (saved)" if default_pol == "allow" else ""
@@ -2198,7 +2203,7 @@ if cmd == "set-full":
         else:
             print(f"{cname} now has full LAN access.")
         if default_pol == "allow":
-            print("::: Note: Global default policy is 'allow' (isolation paused); saved rule will apply once switched to 'piawg -lan -default deny'.")
+            print("::: Note: Global default policy is 'Allow' (isolation paused); saved rule will apply once switched to 'piawg -lan -default deny'.")
     sys.exit(0)
 
 if cmd == "reset-client":
@@ -2215,7 +2220,7 @@ if cmd == "reset-client":
     save_lan_conf(default_pol, global_targets, client_order, rules_map)
     print(f"{cname} LAN rules cleared — reverted to None (WAN-only).")
     if default_pol == "allow":
-        print("::: Note: Global default policy is 'allow' (isolation paused); client will be None (WAN-only) once switched to 'piawg -lan -default deny'.")
+        print("::: Note: Global default policy is 'Allow' (isolation paused); client will be None (WAN-only) once switched to 'piawg -lan -default deny'.")
     sys.exit(0)
 
 if cmd == "remove-client":
@@ -2245,7 +2250,7 @@ if cmd == "allow-global":
     save_lan_conf(default_pol, cur_targets, client_order, rules_map)
     print(f"Updated global LAN whitelist (all clients): {', '.join(cur_targets)}")
     if default_pol == "allow":
-        print("::: Note: Global default policy is 'allow' (isolation paused); saved rules will apply once switched to 'piawg -lan -default deny'.")
+        print("::: Note: Global default policy is 'Allow' (isolation paused); saved rules will apply once switched to 'piawg -lan -default deny'.")
     sys.exit(0)
 
 if cmd == "deny-global":
@@ -2268,7 +2273,7 @@ if cmd == "deny-global":
     else:
         print("Removed last global LAN target (all clients).")
     if default_pol == "allow":
-        print("::: Note: Global default policy is 'allow' (isolation paused); updated rules will apply once switched to 'piawg -lan -default deny'.")
+        print("::: Note: Global default policy is 'Allow' (isolation paused); updated rules will apply once switched to 'piawg -lan -default deny'.")
     sys.exit(0)
 
 if cmd == "allow-targets":
@@ -2302,7 +2307,7 @@ if cmd == "allow-targets":
     save_lan_conf(default_pol, global_targets, client_order, rules_map)
     print(f"Updated LAN whitelist for {cname}: {', '.join(cur_targets)}")
     if default_pol == "allow":
-        print("::: Note: Global default policy is 'allow' (isolation paused); saved rules will apply once switched to 'piawg -lan -default deny'.")
+        print("::: Note: Global default policy is 'Allow' (isolation paused); saved rules will apply once switched to 'piawg -lan -default deny'.")
     sys.exit(0)
 
 if cmd == "deny-targets":
@@ -2342,7 +2347,7 @@ if cmd == "deny-targets":
         save_lan_conf(default_pol, global_targets, client_order, rules_map)
         print(f"Removed last LAN target for {cname} — reverted to None (WAN-only).")
     if default_pol == "allow":
-        print("::: Note: Global default policy is 'allow' (isolation paused); updated rules will apply once switched to 'piawg -lan -default deny'.")
+        print("::: Note: Global default policy is 'Allow' (isolation paused); updated rules will apply once switched to 'piawg -lan -default deny'.")
     sys.exit(0)
 
 if cmd == "set-default":
@@ -2352,9 +2357,9 @@ if cmd == "set-default":
     _, global_targets, client_order, rules_map = load_lan_conf(strict=False)
     save_lan_conf(new_pol, global_targets, client_order, rules_map)
     if new_pol == "deny":
-        print("::: Default LAN policy set to: deny (WAN-only; saved client rules active)")
+        print("::: Default LAN policy set to: Deny (WAN-only; saved client rules active)")
     else:
-        print("::: Default LAN policy set to: allow (isolation paused; saved client rules preserved)")
+        print("::: Default LAN policy set to: Allow (isolation paused; saved client rules preserved)")
     sys.exit(0)
 
 if cmd == "emit-restore":
@@ -3278,8 +3283,8 @@ LAN_MENU
         _redraw_alt_screen
         echo "::: Toggle Default LAN Policy :::"
         echo ""
-        echo "  1) deny  — Zero Trust WAN-only by default (enforces saved rules)"
-        echo "  2) allow — Pause LAN isolation globally (preserves saved rules)"
+        echo "  1) Deny  — Zero Trust WAN-only by default (enforces saved rules)"
+        echo "  2) Allow — Pause LAN isolation globally (preserves saved rules)"
         echo ""
         while true; do
           pol_pick=""
@@ -3545,10 +3550,10 @@ LAN_HELP
               exit 1
             fi
             echo "::: WARNING: No enabled client currently has full LAN access (-full)!"
-            echo "::: Switching to 'deny' will block all clients from accessing your router, NAS, and SSH over VPN."
+            echo "::: Switching to 'Deny' will block all clients from accessing your router, NAS, and SSH over VPN."
             echo "::: Tip: Grant admin access first with 'piawg -lan -full <client>'."
             local confirm=""
-            if ! read -e -r -p "Switch default LAN policy to 'deny' (WAN-only) anyway? [y/N]: " confirm; then
+            if ! read -e -r -p "Switch default LAN policy to 'Deny' (WAN-only) anyway? [y/N]: " confirm; then
               echo ""
               confirm=""
             fi

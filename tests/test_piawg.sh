@@ -6201,7 +6201,7 @@ pass "[LAN/CLI] Handle -full creation, IPv4 name guard, target normalization, pr
 
 # 44c. Terminal Output Formats (piawg -lan overview, piawg -lan <client> 5-field detail, piawg -l 4th column, disabled & default=allow states)
 ov_deny=$(run_lan_v2 -lan | cat)
-echo "$ov_deny" | grep -Fxq "Default Policy: deny (WAN-only)" || fail "v2.0: overview header mismatch:\n$ov_deny"
+echo "$ov_deny" | grep -Fxq "Default Policy: Deny (WAN-only)" || fail "v2.0: overview header mismatch:\n$ov_deny"
 ! echo "$ov_deny" | grep -q "^DNS (internal):" || fail "v2.0: overview should not show global DNS (internal) header:\n$ov_deny"
 echo "$ov_deny" | awk '$1=="Client" && $2=="IP" && $3=="Internal" && $4=="DNS" && $5=="LAN" && $6=="Access"{f=1} END{exit !f}' || fail "v2.0: overview table header mismatch:\n$ov_deny"
 echo "$ov_deny" | awk '$1=="my-phone" && $2=="10.8.1.2" && $3=="192.168.1.11" && $4=="Full"{f=1} END{exit !f}' || fail "v2.0: my-phone row mismatch:\n$ov_deny"
@@ -6249,7 +6249,7 @@ grep -qx "my-phone full" "$LAN_FRESH_DIR/lan-access.conf" && grep -qx "friend2 1
   fail "v2.0: -default allow lost saved client rules"
 
 ov_allow=$(run_lan_v2 -lan | cat)
-echo "$ov_allow" | grep -Fxq "Default Policy: allow (isolation paused)" || fail "v2.0: allow overview header mismatch:\n$ov_allow"
+echo "$ov_allow" | grep -Fxq "Default Policy: Allow (isolation paused)" || fail "v2.0: allow overview header mismatch:\n$ov_allow"
 echo "$ov_allow" | awk '$1=="my-phone" && $2=="10.8.1.2" && $3=="192.168.1.11" && $4=="Open" && $5=="(saved:" && $6=="Full)"{f=1} END{exit !f}' || fail "v2.0: allow overview my-phone mismatch:\n$ov_allow"
 echo "$ov_allow" | awk '$1=="friend1" && $2=="10.8.1.3" && $3=="192.168.1.11" && $4=="Open" && NF==4{f=1} END{exit !f}' || fail "v2.0: allow overview friend1 mismatch:\n$ov_allow"
 echo "$ov_allow" | awk '$1=="friend2" && $2=="10.8.1.4" && $3=="192.168.1.11" && $4=="Open" && $5=="(saved:" && $6=="192.168.1.50:8096/tcp," && $7=="192.168.2.0/24)"{f=1} END{exit !f}' || fail "v2.0: allow overview friend2 mismatch:\n$ov_allow"
@@ -6572,9 +6572,9 @@ try:
     assert b"\x1b[?1049h" in buf and b"\x1b[H\x1b[2J" in buf, f"Missing alt-screen enter/redraw on -lan entry:\n{buf!r}"
     txt = buf.decode("utf-8", "replace")
     assert "::: LAN Access Management :::" in txt, f"LAN menu header missing:\n{txt}"
-    assert "Policy: deny (WAN-only) | Full: 1 | Limited: 1 | None: 1" in txt and "Internal DNS:" in txt and "Internal DNS (per-client):" not in txt, f"Compact summary missing on entry:\n{txt}"
+    assert "Default Policy: Deny (WAN-only)" in txt and "Internal DNS:   " in txt and "Internal DNS (per-client):" not in txt and "Clients (3):    1 Full | 1 Limited | 1 None" in txt, f"Compact summary missing on entry:\n{txt}"
     assert "1) Show all clients" in txt, f"Show all clients menu item missing:\n{txt}"
-    assert "Default Policy:" not in txt and "LAN Access" not in txt.replace("::: LAN Access Management :::", ""), f"Full overview table should NOT print on interactive entry:\n{txt}"
+    assert "LAN Access" not in txt.replace("::: LAN Access Management :::", ""), f"Full overview table should NOT print on interactive entry:\n{txt}"
 
     # Reject 'q'
     buf = b""
@@ -6588,12 +6588,12 @@ try:
     buf = read_until(m_fd, proc, b"Press Enter to continue...", buf)
     otxt = buf.decode("utf-8", "replace")
     assert "\x1b[H\x1b[2J" in otxt, f"Option 1 did not redraw screen:\n{otxt!r}"
-    assert "::: LAN Access Overview :::" in otxt and "Default Policy: deny (WAN-only)" in otxt and "LAN Access" in otxt and "friend2" in otxt, f"On-demand overview missing:\n{otxt}"
+    assert "::: LAN Access Overview :::" in otxt and "Default Policy: Deny (WAN-only)" in otxt and "LAN Access" in otxt and "friend2" in otxt, f"On-demand overview missing:\n{otxt}"
     buf = b""
     os.write(m_fd, b"\n")
     buf = read_until(m_fd, proc, b"Select action (1-7, Enter to exit): ", buf)
     mtxt = buf.decode("utf-8", "replace")
-    assert "\x1b[H\x1b[2J" in mtxt and "Policy: deny (WAN-only)" in mtxt, f"Compact summary missing after overview:\n{mtxt}"
+    assert "\x1b[H\x1b[2J" in mtxt and "Default Policy: Deny (WAN-only)" in mtxt and "Clients (3):    1 Full | 1 Limited | 1 None" in mtxt, f"Compact summary missing after overview:\n{mtxt}"
 
     # Option 2 -> continuous in-place inspect loop (3 -> 1 without stacking, then bare Enter returns to -lan)
     import fcntl, struct, termios
@@ -6623,6 +6623,8 @@ try:
     buf = b""
     os.write(m_fd, b"7\n")
     buf = read_until(m_fd, proc, b"Select default policy (1-2, Enter to cancel): ", buf)
+    pol_menu = buf.decode("utf-8", "replace")
+    assert "1) Deny  —" in pol_menu and "2) Allow —" in pol_menu, f"Toggle Default LAN Policy menu labels mismatch:\n{pol_menu}"
     buf = b""
     os.write(m_fd, b"q\n")
     buf = read_until(m_fd, proc, b"Select default policy (1-2, Enter to cancel): ", buf)
@@ -6631,13 +6633,13 @@ try:
     os.write(m_fd, b"2\n")
     buf = read_until(m_fd, proc, b"Press Enter to continue...", buf)
     atxt = buf.decode("utf-8", "replace")
-    assert "Default LAN policy set to: allow" in atxt, f"Allow confirmation missing:\n{atxt}"
+    assert "Default LAN policy set to: Allow" in atxt, f"Allow confirmation missing:\n{atxt}"
     buf = b""
     os.write(m_fd, b"\n")
     buf = read_until(m_fd, proc, b"Select action (1-7, Enter to exit): ", buf)
     stxt = buf.decode("utf-8", "replace")
-    assert "Policy: allow (isolation paused)" in stxt and "Open: 3 (saved: 1 Full, 1 Limited)" in stxt, f"Adapted allow summary missing:\n{stxt}"
-    assert "Default Policy:" not in stxt, f"Full overview table should NOT reprint after -default:\n{stxt}"
+    assert "Default Policy: Allow (isolation paused)" in stxt and "Clients (3):    Open (saved: 1 Full, 1 Limited)" in stxt, f"Adapted allow summary missing:\n{stxt}"
+    assert "LAN Access" not in stxt.replace("::: LAN Access Management :::", ""), f"Full overview table should NOT reprint after -default:\n{stxt}"
 
     buf = b""
     os.write(m_fd, b"7\n")
@@ -6648,7 +6650,7 @@ try:
     buf = b""
     os.write(m_fd, b"\n")
     buf = read_until(m_fd, proc, b"Select action (1-7, Enter to exit): ", buf)
-    assert "Policy: deny (WAN-only)" in buf.decode("utf-8", "replace")
+    assert "Default Policy: Deny (WAN-only)" in buf.decode("utf-8", "replace")
 
     # Empty Enter exits cleanly and restores main screen
     buf = b""
@@ -6876,7 +6878,7 @@ try:
     os.write(m_fd, b"\n")
     buf = read_until(m_fd, proc, b"Select action (1-7, Enter to exit): ", buf)
     t4_done = buf.decode("utf-8", "replace")
-    assert "Global Allow: 192.168.1.12:443/tcp" in t4_done, f"Header summary missing Global Allow:\n{t4_done}"
+    assert "Global Allow:   192.168.1.12:443/tcp" in t4_done, f"Header summary missing Global Allow:\n{t4_done}"
 
     # Option 5: '0) All clients (global)' now appears -> select 0 -> remove target 1 -> inline result & 0) disappears immediately -> bare Enter returns to -lan menu
     buf = b""
@@ -6971,10 +6973,10 @@ try:
     assert b"\x1b[?1049h" not in buf and b"\x1b[?1049l" not in buf, f"-lan inside main menu emitted nested alt-screen seqs:\n{buf!r}"
     assert b"\x1b[H\x1b[2J" in buf, f"-lan menu did not redraw screen:\n{buf!r}"
     lan_lines = strip_ansi(buf.decode("utf-8", "replace")).split("\n")
-    # Verify exact 1 blank line between Global Allow: header block and '  1) Show all clients'
-    idx_glob = next(i for i, l in enumerate(lan_lines) if l.startswith("Global Allow:"))
-    assert lan_lines[idx_glob + 1] == "" and lan_lines[idx_glob + 2].startswith("  1) Show all clients"), \
-        f"Expected exactly 1 blank line after Global Allow: summary block:\n{lan_lines[idx_glob:idx_glob+4]!r}"
+    # Verify exact 1 blank line between summary block (Global Allow: -> Clients (12):) and '  1) Show all clients'
+    idx_glob = next(i for i, l in enumerate(lan_lines) if l.startswith("Global Allow:   "))
+    assert lan_lines[idx_glob + 1].startswith("Clients (12):   ") and lan_lines[idx_glob + 2] == "" and lan_lines[idx_glob + 3].startswith("  1) Show all clients"), \
+        f"Expected Clients (12): and 1 blank line after Global Allow: in summary block:\n{lan_lines[idx_glob:idx_glob+5]!r}"
     # Verify exact 1 blank line between '  7) Toggle default policy' and 'Select action'
     idx_7 = next(i for i, l in enumerate(lan_lines) if "7) Toggle default policy" in l)
     assert lan_lines[idx_7 + 1] == "" and lan_lines[idx_7 + 2].startswith("Select action (1-7"), \
@@ -7146,7 +7148,7 @@ try:
     buf = b""
     os.write(m_fd, b"\n")
     buf = read_until(m_fd, proc, b"Select action (1-7, Enter to exit): ", buf)
-    assert "Full: 2 | Limited: 0 | None: 3" in strip_ansi(buf.decode("utf-8", "replace"))
+    assert "Clients (5):    2 Full | 0 Limited | 3 None" in strip_ansi(buf.decode("utf-8", "replace"))
 
     # Option 6 (-reset): reset beta in place -> refreshes immediately to LAN: None
     buf = b""
