@@ -30,7 +30,7 @@ PiAWG packages an AmneziaWG VPN server and a friendly PiVPN-style CLI into a sin
 - **Backup, Restore & Easy PiVPN Migration (`piawg -bk`, `piawg -rs`)**: Back up and restore your full setup, or import an existing PiVPN WireGuard `.tgz` backup directly—including disabled clients—with automatic safety checks before applying.
 - **Built-in Traffic Stats & Live Monitor (`piawg -stat`)**: Track per-client and server-wide usage from 24 hours to all-time, view Daily / Weekly / Monthly / Yearly terminal graphs, and watch live 1-second bandwidth (press `Enter` to exit immediately).
 - **Automatic IPv6 Leak Protection & Client Upgrade (`piawg -sync -ipv6`)**: Prevents IPv6 leaks on dual-stack networks by default with instant IPv4 fallback, upgrades older IPv4-only clients in place without recreating them, and supports `-ipv4` profiles for strict routers.
-- **Easy Interactive Menu & Short Commands (`piawg`)**: No commands to memorize—just run `piawg` to manage everything from a simple numbered menu, or use short commands (`piawg -a`, `piawg -stat`) for quick tasks and scripts. Client lists are sorted by IP, pressing `Enter` cancels safely, and changes ask before applying.
+- **Easy Interactive Menu & Short Commands (`piawg`)**: No commands to memorize—just run `piawg` to manage everything from a simple numbered menu, or use short commands (`piawg -a`, `piawg -stat`) for quick tasks and scripts. Client lists are sorted by IP, pressing `Enter` cancels submenus and pickers safely (type `exit` at the root menu to quit), and changes ask before applying.
 - **Home-Lab & Multi-Service Ready**: Works out of the box on Docker Compose, Raspberry Pi, Synology DSM, and Unraid (`Bridge`, `Host`, and `Custom` `br0` / `macvlan` / `ipvlan`). In `Host` mode, firewall rules are automatically limited to this container's VPN interface and subnet so it won't interfere with other VPNs or Docker services.
 - **Zero-Config Startup**: Automatically creates keys, AmneziaWG `2.0` obfuscation settings, and server config on first start—no manual file editing required.
 
@@ -132,7 +132,7 @@ docker exec -it piawg piawg -a
 docker compose pull && docker compose up -d
 ```
 
-Your server config, keys, client profiles, and traffic history live in `./data` (`/etc/amnezia/amneziawg`) and are preserved automatically across updates. Connected clients reconnect on their own.
+Your server config, keys, client profiles, LAN rules, and traffic history live in `./data` (`/etc/amnezia/amneziawg`) and are preserved automatically across updates. Connected clients reconnect on their own.
 
 > **Updating to v2.0:** Existing `v1.x` installations and restored `v1.x` / PiVPN backups start in transition mode (`default=allow`) so existing admin devices are never locked out. Grant your admin device full LAN access (`piawg -lan -full <your-device>`), then enable Zero Trust isolation (`piawg -lan -default deny`). If you have older IPv4-only clients and want IPv6 leak protection, run `piawg -sync -ipv6`.
 
@@ -174,10 +174,10 @@ Run commands with `docker exec -it piawg piawg <command> [options]`.
 | `piawg -qr` | `[client...]`, `-a256`, `-h` | Display client QR code (`-a256` for compact 256-color QR) |
 | `piawg -s` | `[client...]`, `-h` | Print one or more client `.conf` files |
 | `piawg -r` | `[client...]`, `-y`, `-h` | Permanently remove one or more clients and revoke access |
-| `piawg -lan` | `[<client>]`, `-full <client>`, `-allow <client> <target...>`, `-deny <client> <target...>`, `-reset <client>`, `-default <deny\|allow> [-y]`, `-h` | Manage Zero Trust LAN isolation & per-client whitelists |
+| `piawg -lan` | `[<client>]`, `-full <client>`, `-allow <-all\|<client>> <target...>`, `-deny <-all\|<client>> <target...>`, `-reset <client>`, `-default <deny\|allow> [-y]`, `-h` | Manage Zero Trust LAN isolation & global/per-client whitelists |
 | `piawg -off` | `[client...]`, `-y`, `-v`, `-h` | Temporarily disable one or more clients (`-v` lists disabled clients) |
 | `piawg -on` | `[client...]`, `-y`, `-v`, `-h` | Re-enable one or more disabled clients (`-v` lists disabled clients) |
-| `piawg -bk` | `-h` | Back up server config, keys, client profiles, and traffic history to `./data/backups/` |
+| `piawg -bk` | `-h` | Back up server config, keys, client profiles, LAN rules, and traffic history to `./data/backups/` |
 | `piawg -rs` | `[number\|file.tgz]`, `-y`, `-force`, `-h` | Restore a PiAWG backup or import a PiVPN WireGuard backup from `./data/backups/` |
 | `piawg -sync` | `[-ipv6 [-all\|<client>] [-y]]`, `-dry-run`, `-h` | Sync `Endpoint`, `MTU`, and obfuscation settings to all client `.conf` files, or add IPv6 leak protection to older clients (`-ipv6`) |
 | `piawg -obfs` | `[2.0\|3.1\|rotate\|wg\|utr\|1.5]`, `-y`, `-h` | Switch protocol/obfuscation profile or rotate parameters |
@@ -190,7 +190,7 @@ Running `piawg` with no arguments in a terminal opens a simple numbered menu (it
 
 <img src="assets/interactive-menu.png" alt="PiAWG Interactive Menu" width="560" />
 
-- **Safe Defaults Everywhere:** Pressing empty `Enter` safely cancels menus and pickers, and state-changing confirmations default to No (`[y/N]`) unless you pass `-y`.
+- **Safe Defaults Everywhere:** Pressing empty `Enter` safely cancels submenus and pickers (type `exit` at the root menu to quit), and state-changing confirmations default to No (`[y/N]`) unless you pass `-y`.
 - **Sorted by IP:** All client lists and pickers sort clients in ascending IP order (e.g. `.2`, `.3`, …, `.10`).
 - **Immediate Sync During Batch Changes:** Disabling, enabling, or removing multiple clients applies each confirmed change right away, so cancelling partway or losing SSH never leaves a disabled client still connected.
 
@@ -200,7 +200,7 @@ Running `piawg` with no arguments in a terminal opens a simple numbered menu (it
 # Open the interactive menu
 piawg
 
-# Add a new client interactively (prompts for name & QR code)
+# Add a new client interactively (prompts for name, LAN access & QR code)
 piawg -a
 
 # Add a client non-interactively (WAN-only by default, or -full for full LAN access)
@@ -264,6 +264,14 @@ piawg -lan -reset friend1
 piawg -lan -default allow
 piawg -lan -default deny
 ```
+
+**Interactive LAN Menu (`piawg -lan` in a terminal):**
+
+<img src="assets/lan-menu.png" alt="PiAWG Interactive LAN Access Menu" width="560" />
+
+**Client LAN Overview (`piawg -lan` non-interactive or menu option `1`):**
+
+<img src="assets/lan-overview.png" alt="PiAWG Client LAN Access Overview" width="660" />
 
 ---
 
@@ -416,7 +424,7 @@ Then re-import or rescan (`piawg -qr <name>`) on any affected device.
 
 ### Backing Up (`piawg -bk`)
 
-Create a timestamped `.tgz` backup containing your server config, keys, client profiles, and traffic database in `./data/backups/`:
+Create a timestamped `.tgz` backup containing your server config, keys, client profiles, LAN rules, and traffic database in `./data/backups/`:
 
 ```bash
 piawg -bk
@@ -496,6 +504,8 @@ sudo sysctl -p /etc/sysctl.d/99-piawg-bbr.conf
 ├── assets/
 │   ├── piawg-icon.png       # Project icon
 │   ├── interactive-menu.png # Interactive menu preview
+│   ├── lan-menu.png         # Interactive LAN access menu preview
+│   ├── lan-overview.png     # Client LAN access overview preview
 │   ├── stat-summary.png     # Traffic summary preview
 │   ├── stat-graphs.png      # Historical traffic graphs preview
 │   └── stat-live.gif        # Live bandwidth monitor preview
