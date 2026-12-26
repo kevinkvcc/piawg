@@ -170,7 +170,7 @@ Run commands with `docker exec -it piawg piawg <command> [options]`.
 | `piawg -a` | `[name]`, `-n <name>`, `-full`, `-psk`, `-no-psk`, `-ipv4`, `-y`, `-h` | Create a new client profile (`-full` grants full LAN access) |
 | `piawg -c` | `-b`, `-h` | List connected clients and live session transfer (`-b` for raw bytes) |
 | `piawg -d` | `-h` | Run server, network, firewall, LAN isolation, IPv6, and obfuscation diagnostics |
-| `piawg -l` | `-h` | List all enabled and disabled clients with LAN access status (sorted by IP address) |
+| `piawg -l` | `-h` | List all enabled and disabled clients (sorted by IP address) |
 | `piawg -qr` | `[client...]`, `-a256`, `-h` | Display client QR code (`-a256` for compact 256-color QR) |
 | `piawg -s` | `[client...]`, `-h` | Print one or more client `.conf` files |
 | `piawg -r` | `[client...]`, `-y`, `-h` | Permanently remove one or more clients and revoke access |

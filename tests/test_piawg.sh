@@ -6212,9 +6212,9 @@ det_full=$(run_lan_v2 -lan my-phone)
 printf '%s\n' "$det_full" | diff -u - <(cat << 'EOF'
 Client:         my-phone
 IP:             10.8.1.2
-LAN Access:     full
-Allowed:        all LAN
-DNS (internal): 192.168.1.11:53/tcp,udp
+LAN Access:     Full
+Allowed:        Full
+Internal DNS:   192.168.1.11:53/tcp,udp
 EOF
 ) || fail "v2.0: detail output mismatch for full client"
 
@@ -6222,9 +6222,9 @@ det_wan=$(run_lan_v2 -lan friend1)
 printf '%s\n' "$det_wan" | diff -u - <(cat << 'EOF'
 Client:         friend1
 IP:             10.8.1.3
-LAN Access:     WAN-only
-Allowed:        none
-DNS (internal): 192.168.1.11:53/tcp,udp
+LAN Access:     None
+Allowed:        None
+Internal DNS:   192.168.1.11:53/tcp,udp
 EOF
 ) || fail "v2.0: detail output mismatch for WAN-only client"
 
@@ -6232,17 +6232,17 @@ det_lim=$(run_lan_v2 -lan friend2)
 printf '%s\n' "$det_lim" | diff -u - <(cat << 'EOF'
 Client:         friend2
 IP:             10.8.1.4
-LAN Access:     limited
+LAN Access:     Limited
 Allowed:        192.168.1.50:8096/tcp, 192.168.2.0/24
-DNS (internal): 192.168.1.11:53/tcp,udp
+Internal DNS:   192.168.1.11:53/tcp,udp
 EOF
 ) || fail "v2.0: detail output mismatch for limited client"
 
 l_deny=$(run_lan_v2 -l)
-echo "$l_deny" | grep -q "LAN: full" && echo "$l_deny" | grep -q "WAN-only" && echo "$l_deny" | grep -q "LAN: 2 allowed" || \
-  fail "v2.0: piawg -l missing compact LAN statuses:\n$l_deny"
+! echo "$l_deny" | grep -qE "LAN Access|LAN:|WAN-only" || \
+  fail "v2.0: piawg -l should not display LAN status column:\n$l_deny"
 
-# Switch to default=allow -> verify preserved rules, open (isolation paused) detail, overview (saved), and piawg -l LAN: open
+# Switch to default=allow -> verify preserved rules, Open (isolation paused) detail, overview (saved), and piawg -l omits LAN status
 run_lan_v2 -lan -default allow >/dev/null
 grep -qx "default=allow" "$LAN_FRESH_DIR/lan-access.conf" || fail "v2.0: -default allow did not update line 1"
 grep -qx "my-phone full" "$LAN_FRESH_DIR/lan-access.conf" && grep -qx "friend2 192.168.1.50:8096/tcp" "$LAN_FRESH_DIR/lan-access.conf" || \
@@ -6258,14 +6258,14 @@ det_open=$(run_lan_v2 -lan friend2)
 printf '%s\n' "$det_open" | diff -u - <(cat << 'EOF'
 Client:         friend2
 IP:             10.8.1.4
-LAN Access:     open (isolation paused)
+LAN Access:     Open (isolation paused)
 Allowed:        192.168.1.50:8096/tcp, 192.168.2.0/24 (saved)
-DNS (internal): 192.168.1.11:53/tcp,udp
+Internal DNS:   192.168.1.11:53/tcp,udp
 EOF
 ) || fail "v2.0: detail output mismatch under default=allow"
 
 l_allow=$(run_lan_v2 -l)
-echo "$l_allow" | grep -q "LAN: open" || fail "v2.0: piawg -l did not show LAN: open under default=allow"
+! echo "$l_allow" | grep -qE "LAN Access|LAN:|WAN-only" || fail "v2.0: piawg -l should not show LAN status under default=allow:\n$l_allow"
 
 # Switch back to default=deny (no lockout prompt because my-phone is enabled & full)
 run_lan_v2 -lan -default deny </dev/null >/dev/null
@@ -6406,8 +6406,8 @@ fi
 run_lan_v2 -sync >/dev/null
 grep -qx "DNS = 1.1.1.1" "$LAN_FRESH_DIR/configs/friend1.conf" || fail "v2.0: -sync overwrote friend1 custom DNS"
 grep -qx "DNS = 192.168.1.22, 8.8.8.8" "$LAN_FRESH_DIR/configs/friend2.conf" || fail "v2.0: -sync overwrote friend2 custom DNS"
-run_lan_v2 -lan friend1 | grep -Fxq "DNS (internal): none" || fail "v2.0: friend1 with public DNS 1.1.1.1 did not show DNS (internal): none"
-run_lan_v2 -lan friend2 | grep -Fxq "DNS (internal): 192.168.1.22:53/tcp,udp" || fail "v2.0: friend2 updated internal DNS not reflected"
+run_lan_v2 -lan friend1 | grep -Fxq "Internal DNS:   None" || fail "v2.0: friend1 with public DNS 1.1.1.1 did not show Internal DNS:   None"
+run_lan_v2 -lan friend2 | grep -Fxq "Internal DNS:   192.168.1.22:53/tcp,udp" || fail "v2.0: friend2 updated internal DNS not reflected"
 PATH="$LAN_BIN:$PATH" OBFS_LIVE_CONF="$OBFS_LIVE_CONF" PIAWG_DIR="$LAN_FRESH_DIR" REAL_AWG="$LAN_BIN/awg" "$PIAWG_BIN" -d >/dev/null || \
   fail "v2.0: piawg -sync did not heal & reload PIAWG_LAN_awg0"
 
@@ -6572,7 +6572,7 @@ try:
     assert b"\x1b[?1049h" in buf and b"\x1b[H\x1b[2J" in buf, f"Missing alt-screen enter/redraw on -lan entry:\n{buf!r}"
     txt = buf.decode("utf-8", "replace")
     assert "::: LAN Access Management :::" in txt, f"LAN menu header missing:\n{txt}"
-    assert "Policy: deny (WAN-only)" in txt and "DNS (internal, per-client):" in txt and "Full: 1 | Limited: 1 | WAN-only: 1" in txt, f"Compact 1-line summary missing on entry:\n{txt}"
+    assert "Policy: deny (WAN-only)" in txt and "Internal DNS (per-client):" in txt and "Full: 1 | Limited: 1 | None: 1" in txt, f"Compact 1-line summary missing on entry:\n{txt}"
     assert "1) Show all clients" in txt, f"Show all clients menu item missing:\n{txt}"
     assert "Default Policy:" not in txt and "LAN Access" not in txt.replace("::: LAN Access Management :::", ""), f"Full overview table should NOT print on interactive entry:\n{txt}"
 
@@ -6588,7 +6588,7 @@ try:
     buf = read_until(m_fd, proc, b"Press Enter to continue...", buf)
     otxt = buf.decode("utf-8", "replace")
     assert "\x1b[H\x1b[2J" in otxt, f"Option 1 did not redraw screen:\n{otxt!r}"
-    assert "Default Policy: deny (WAN-only)" in otxt and "LAN Access" in otxt and "friend2" in otxt, f"On-demand overview missing:\n{otxt}"
+    assert "::: LAN Access Overview :::" in otxt and "Default Policy: deny (WAN-only)" in otxt and "LAN Access" in otxt and "friend2" in otxt, f"On-demand overview missing:\n{otxt}"
     buf = b""
     os.write(m_fd, b"\n")
     buf = read_until(m_fd, proc, b"Select action (1-7, Enter to exit): ", buf)
@@ -6603,7 +6603,7 @@ try:
     buf = read_until(m_fd, proc, b"Select client to inspect (Enter to return): ", buf)
     ptxt = buf.decode("utf-8", "replace")
     assert "\x1b[H\x1b[2J" in ptxt and "::: Inspect Client Details :::" in ptxt, f"Picker did not redraw with header:\n{ptxt!r}"
-    assert "LAN: full" in ptxt and "WAN-only" in ptxt and "LAN: 2 allowed" in ptxt, f"Picker missing live LAN status tags:\n{ptxt}"
+    assert "LAN: Full" in ptxt and "LAN: None" in ptxt and "LAN: Limited (2)" in ptxt, f"Picker missing live LAN status tags:\n{ptxt}"
     buf = b""
     os.write(m_fd, b"3\n")
     buf = read_until(m_fd, proc, b"Select client to inspect (Enter to return): ", buf)
@@ -6636,7 +6636,7 @@ try:
     os.write(m_fd, b"\n")
     buf = read_until(m_fd, proc, b"Select action (1-7, Enter to exit): ", buf)
     stxt = buf.decode("utf-8", "replace")
-    assert "Policy: allow (isolation paused)" in stxt and "Open: 3 (saved: 1 full, 1 limited)" in stxt, f"Adapted allow summary missing:\n{stxt}"
+    assert "Policy: allow (isolation paused)" in stxt and "Open: 3 (saved: 1 Full, 1 Limited)" in stxt, f"Adapted allow summary missing:\n{stxt}"
     assert "Default Policy:" not in stxt, f"Full overview table should NOT reprint after -default:\n{stxt}"
 
     buf = b""
@@ -6865,7 +6865,7 @@ try:
     os.write(m_fd, b"0\n")
     buf = read_until(m_fd, proc, b"Enter to cancel): ", buf)
     t4_step2 = buf.decode("utf-8", "replace")
-    assert "Current allowed targets: none" in t4_step2, f"Option 4 Step 2 missing existing targets info:\n{t4_step2}"
+    assert "Current allowed targets: None" in t4_step2, f"Option 4 Step 2 missing existing targets info:\n{t4_step2}"
     buf = b""
     os.write(m_fd, b"192.168.1.12:443/tcp\n")
     buf = read_until(m_fd, proc, b"Select client to add allowed LAN target(s) (Enter to return): ", buf)
@@ -7126,44 +7126,44 @@ buf = b""
 try:
     buf = read_until(m_fd, proc, b"Select action (1-7, Enter to exit): ", buf)
 
-    # Option 3 (-full): grant alpha & beta in place, verify status updates immediately from WAN-only -> LAN: full
+    # Option 3 (-full): grant alpha & beta in place, verify status updates immediately from LAN: None -> LAN: Full
     buf = b""
     os.write(m_fd, b"3\n")
     buf = read_until(m_fd, proc, b"Select client for full LAN access (Enter to return): ", buf)
     t = strip_ansi(buf.decode("utf-8", "replace"))
-    assert "1) alpha" in t and "WAN-only" in t, f"Option 3 missing WAN-only status:\n{t}"
+    assert "1) alpha" in t and "LAN: None" in t, f"Option 3 missing LAN: None status:\n{t}"
     buf = b""
     os.write(m_fd, b"1\n")
     buf = read_until(m_fd, proc, b"Select client for full LAN access (Enter to return): ", buf)
     t = strip_ansi(buf.decode("utf-8", "replace"))
     assert "Press Enter to continue..." not in t, f"Option 3 paused unexpectedly:\n{t}"
-    assert "─" in t and "alpha" in t and "LAN: full" in t, f"Option 3 did not refresh alpha to LAN: full inline:\n{t}"
+    assert "─" in t and "alpha" in t and "LAN: Full" in t, f"Option 3 did not refresh alpha to LAN: Full inline:\n{t}"
     buf = b""
     os.write(m_fd, b"2\n")
     buf = read_until(m_fd, proc, b"Select client for full LAN access (Enter to return): ", buf)
     t = strip_ansi(buf.decode("utf-8", "replace"))
-    assert t.count("LAN: full") >= 2, f"Option 3 did not refresh beta to LAN: full inline:\n{t}"
+    assert t.count("LAN: Full") >= 2, f"Option 3 did not refresh beta to LAN: Full inline:\n{t}"
     buf = b""
     os.write(m_fd, b"\n")
     buf = read_until(m_fd, proc, b"Select action (1-7, Enter to exit): ", buf)
-    assert "Full: 2 | Limited: 0 | WAN-only: 3" in strip_ansi(buf.decode("utf-8", "replace"))
+    assert "Full: 2 | Limited: 0 | None: 3" in strip_ansi(buf.decode("utf-8", "replace"))
 
-    # Option 6 (-reset): reset beta in place -> refreshes immediately to WAN-only
+    # Option 6 (-reset): reset beta in place -> refreshes immediately to LAN: None
     buf = b""
     os.write(m_fd, b"6\n")
-    buf = read_until(m_fd, proc, b"Select client to reset to WAN-only (Enter to return): ", buf)
+    buf = read_until(m_fd, proc, b"Select client to reset to None (WAN-only) (Enter to return): ", buf)
     buf = b""
     os.write(m_fd, b"2\n")
-    buf = read_until(m_fd, proc, b"Select client to reset to WAN-only (Enter to return): ", buf)
+    buf = read_until(m_fd, proc, b"Select client to reset to None (WAN-only) (Enter to return): ", buf)
     t = strip_ansi(buf.decode("utf-8", "replace"))
     assert "Press Enter to continue..." not in t, f"Option 6 paused unexpectedly:\n{t}"
     beta_line = next(l for l in t.splitlines() if "2) beta" in l)
-    assert "WAN-only" in beta_line, f"Option 6 did not refresh beta to WAN-only:\n{t}"
+    assert "LAN: None" in beta_line, f"Option 6 did not refresh beta to LAN: None:\n{t}"
     buf = b""
     os.write(m_fd, b"\n")
     buf = read_until(m_fd, proc, b"Select action (1-7, Enter to exit): ", buf)
 
-    # Option 4 (-allow): add target to beta inline -> refreshes to LAN: 1 allowed -> re-pick beta shows existing target -> Enter cancels Step 2 cleanly
+    # Option 4 (-allow): add target to beta inline -> refreshes to LAN: Limited (1) -> re-pick beta shows existing target -> Enter cancels Step 2 cleanly
     buf = b""
     os.write(m_fd, b"4\n")
     buf = read_until(m_fd, proc, b"Select client to add allowed LAN target(s) (Enter to return): ", buf)
@@ -7171,13 +7171,13 @@ try:
     os.write(m_fd, b"2\n")
     buf = read_until(m_fd, proc, b"Enter to cancel): ", buf)
     t = strip_ansi(buf.decode("utf-8", "replace"))
-    assert "─" in t and "Current allowed targets: none" in t and "2) beta" in t, f"Option 4 Step 2 did not render inline:\n{t}"
+    assert "─" in t and "Current allowed targets: None" in t and "2) beta" in t, f"Option 4 Step 2 did not render inline:\n{t}"
     buf = b""
     os.write(m_fd, b"192.168.1.50:8096/tcp\n")
     buf = read_until(m_fd, proc, b"Select client to add allowed LAN target(s) (Enter to return): ", buf)
     t = strip_ansi(buf.decode("utf-8", "replace"))
     beta_line = next(l for l in t.splitlines() if "2) beta" in l)
-    assert "LAN: 1 allowed" in beta_line and "Press Enter to continue..." not in t, f"Option 4 did not update beta to LAN: 1 allowed inline:\n{t}"
+    assert "LAN: Limited (1)" in beta_line and "Press Enter to continue..." not in t, f"Option 4 did not update beta to LAN: Limited (1) inline:\n{t}"
     buf = b""
     os.write(m_fd, b"2\n")
     buf = read_until(m_fd, proc, b"Enter to cancel): ", buf)
@@ -7217,7 +7217,7 @@ try:
     buf = read_until(m_fd, proc, b"Select client to remove LAN target(s) (Enter to return): ", buf)
     t = strip_ansi(buf.decode("utf-8", "replace"))
     beta_line = next(l for l in t.splitlines() if "2) beta" in l)
-    assert "WAN-only" in beta_line and "Press Enter to continue..." not in t, f"Option 5 did not refresh beta to WAN-only:\n{t}"
+    assert "LAN: None" in beta_line and "Press Enter to continue..." not in t, f"Option 5 did not refresh beta to LAN: None:\n{t}"
     buf = b""
     os.write(m_fd, b"\n")
     buf = read_until(m_fd, proc, b"Select action (1-7, Enter to exit): ", buf)
@@ -7250,7 +7250,7 @@ try:
     buf = read_until(m_fd, proc, b"Select client for full LAN access (Enter to return): ", buf)
     t = strip_ansi(buf.decode("utf-8", "replace"))
     beta_line = next(l for l in t.splitlines() if "2) beta" in l)
-    assert "LAN: full" in beta_line, f"Short-terminal fallback did not refresh list on return:\n{t}"
+    assert "LAN: Full" in beta_line, f"Short-terminal fallback did not refresh list on return:\n{t}"
     os.write(m_fd, b"\n")
     buf = read_until(m_fd, proc, b"Select action (1-7, Enter to exit): ", buf)
     os.write(m_fd, b"\n")

@@ -1984,7 +1984,7 @@ if cmd == "summary":
     priv_nets = get_private_v4_nets()
     peers = sort_peers(parse_server_peers())
     internal_dns_all = collect_internal_dns(peers, priv_nets)
-    dns_str = ", ".join(internal_dns_all) if internal_dns_all else "none"
+    dns_str = ", ".join(internal_dns_all) if internal_dns_all else "None"
 
     disabled_count = sum(1 for p in peers if p["status"] == "disabled")
     enabled_peers = [p for p in peers if p["status"] != "disabled"]
@@ -2003,10 +2003,10 @@ if cmd == "summary":
                 lim_cnt += 1
         parts = [
             "Policy: deny (WAN-only)",
-            f"DNS (internal, per-client): {dns_str}",
+            f"Internal DNS (per-client): {dns_str}",
             f"Full: {full_cnt}",
             f"Limited: {lim_cnt}",
-            f"WAN-only: {wan_cnt}",
+            f"None: {wan_cnt}",
         ]
     else:
         saved_full = sum(1 for p in peers if (rules_map.get(p["name"]) or {}).get("mode") == "full")
@@ -2014,14 +2014,14 @@ if cmd == "summary":
         open_str = f"Open: {len(enabled_peers)}"
         saved_parts = []
         if saved_full:
-            saved_parts.append(f"{saved_full} full")
+            saved_parts.append(f"{saved_full} Full")
         if saved_lim:
-            saved_parts.append(f"{saved_lim} limited")
+            saved_parts.append(f"{saved_lim} Limited")
         if saved_parts:
             open_str += f" (saved: {', '.join(saved_parts)})"
         parts = [
             "Policy: allow (isolation paused)",
-            f"DNS (internal, per-client): {dns_str}",
+            f"Internal DNS (per-client): {dns_str}",
             open_str,
         ]
     if disabled_count:
@@ -2096,35 +2096,35 @@ if cmd == "detail":
 
     entry = rules_map.get(target_client)
     if peer["status"] == "disabled":
-        access_str = "disabled"
+        access_str = "Disabled"
         if not entry:
-            allowed_str = "none"
+            allowed_str = "None"
         elif entry["mode"] == "full":
-            allowed_str = "all LAN (saved)"
+            allowed_str = "Full (saved)"
         else:
             allowed_str = f"{', '.join(entry['targets'])} (saved)"
     elif default_pol == "allow":
-        access_str = "open (isolation paused)"
+        access_str = "Open (isolation paused)"
         if not entry:
-            allowed_str = "none"
+            allowed_str = "None"
         elif entry["mode"] == "full":
-            allowed_str = "all LAN (saved)"
+            allowed_str = "Full (saved)"
         else:
             allowed_str = f"{', '.join(entry['targets'])} (saved)"
     else:
         if not entry:
-            access_str = "WAN-only"
-            allowed_str = "none"
+            access_str = "None"
+            allowed_str = "None"
         elif entry["mode"] == "full":
-            access_str = "full"
-            allowed_str = "all LAN"
+            access_str = "Full"
+            allowed_str = "Full"
         else:
-            access_str = "limited"
+            access_str = "Limited"
             allowed_str = ", ".join(entry["targets"])
 
     d4, d6 = get_client_internal_dns(target_client, priv_nets)
     dns_items = [f"{d}:53/tcp,udp" for d in d4] + [f"[{d}]:53/tcp,udp" for d in d6]
-    dns_str = ", ".join(dns_items) if dns_items else "none"
+    dns_str = ", ".join(dns_items) if dns_items else "None"
 
     print(f"{'Client:':<16}{peer['name']}")
     print(f"{'IP:':<16}{peer['ipv4'] or '-'}")
@@ -2133,7 +2133,7 @@ if cmd == "detail":
     if global_targets:
         g_suffix = " (saved)" if (default_pol == "allow" or peer["status"] == "disabled") else ""
         print(f"{'Global Allow:':<16}{', '.join(global_targets)}{g_suffix}")
-    print(f"{'DNS (internal):':<16}{dns_str}")
+    print(f"{'Internal DNS:':<16}{dns_str}")
     sys.exit(0)
 
 if cmd == "list-compact":
@@ -2142,14 +2142,16 @@ if cmd == "list-compact":
     for p in peers:
         cname = p["name"]
         entry = rules_map.get(cname)
-        if default_pol == "allow":
-            label = "LAN: open"
+        if p["status"] == "disabled":
+            label = "LAN: Disabled"
+        elif default_pol == "allow":
+            label = "LAN: Open"
         elif not entry:
-            label = "WAN-only"
+            label = "LAN: None"
         elif entry["mode"] == "full":
-            label = "LAN: full"
+            label = "LAN: Full"
         else:
-            label = f"LAN: {len(entry['targets'])} allowed"
+            label = f"LAN: Limited ({len(entry['targets'])})"
         print(f"{cname}\t{label}")
     sys.exit(0)
 
@@ -2212,9 +2214,9 @@ if cmd == "reset-client":
     client_order = [c for c in client_order if c != cname]
     rules_map.pop(cname, None)
     save_lan_conf(default_pol, global_targets, client_order, rules_map)
-    print(f"{cname} LAN rules cleared (reverted to default WAN-only).")
+    print(f"{cname} LAN rules cleared — reverted to None (WAN-only).")
     if default_pol == "allow":
-        print("::: Note: Global default policy is 'allow' (isolation paused); client will be WAN-only once switched to 'piawg -lan -default deny'.")
+        print("::: Note: Global default policy is 'allow' (isolation paused); client will be None (WAN-only) once switched to 'piawg -lan -default deny'.")
     sys.exit(0)
 
 if cmd == "remove-client":
@@ -2320,7 +2322,7 @@ if cmd == "deny-targets":
             f'{cname} currently has full LAN access. Run "piawg -lan -reset {cname}" first to allow only specific IPs or ports.'
         )
     if not entry or not entry["targets"]:
-        die(f"{cname} has no whitelisted LAN targets to remove (currently WAN-only).")
+        die(f"{cname} has no whitelisted LAN targets to remove — currently None (WAN-only).")
 
     priv_nets = get_private_v4_nets()
     cur_targets = list(entry["targets"])
@@ -2339,7 +2341,7 @@ if cmd == "deny-targets":
         client_order = [c for c in client_order if c != cname]
         rules_map.pop(cname, None)
         save_lan_conf(default_pol, global_targets, client_order, rules_map)
-        print(f"Removed last LAN target for {cname} (reverted to WAN-only).")
+        print(f"Removed last LAN target for {cname} — reverted to None (WAN-only).")
     if default_pol == "allow":
         print("::: Note: Global default policy is 'allow' (isolation paused); updated rules will apply once switched to 'piawg -lan -default deny'.")
     sys.exit(0)
@@ -2913,7 +2915,7 @@ _lan_clients_action_loop() {
         _print_numbered_item "$num_w" 0 "All clients (global)"
       fi
       for idx in "${!names[@]}"; do
-        st_lbl="${lan_compact[${names[$idx]}]:-WAN-only}"
+        st_lbl="${lan_compact[${names[$idx]}]:-LAN: None}"
         printf -v row_lbl '%-*s  %s' "$max_base_w" "${base_labels[$idx]}" "$st_lbl"
         _print_numbered_item "$num_w" "$((idx + 1))" "$row_lbl"
       done
@@ -3024,9 +3026,9 @@ _lan_clients_action_loop() {
           fi
           echo ""
           if (( ${#cur_t[@]} == 1 )) && [[ "${cur_t[0]}" == "__FULL__" ]]; then
-            echo "Current access: full LAN (reset client first to allow specific targets)"
+            echo "Current access: Full (reset client first to allow specific targets)"
           elif (( ${#cur_t[@]} == 0 )); then
-            echo "Current allowed targets: none"
+            echo "Current allowed targets: None"
           else
             echo "Current allowed targets:"
             cur_total="${#cur_t[@]}"
@@ -3100,16 +3102,16 @@ _lan_clients_action_loop() {
           is_new_result=1
           continue
         elif (( ${#cur_t[@]} == 0 )); then
-          printf '::: %s has no whitelisted LAN targets (currently WAN-only).\n' "$selected" > "$tmp_out"
+          printf '::: %s has no whitelisted LAN targets — currently None (WAN-only).\n' "$selected" > "$tmp_out"
           has_result=1
           is_new_result=1
           continue
         fi
         {
           if [[ "$selected" == "@all" ]]; then
-            echo "::: Current global allowed targets (all clients) :::"
+            echo "::: Current Global Allowed Targets (All Clients) :::"
           else
-            echo "::: Current allowed targets for ${selected} :::"
+            echo "::: Current Allowed Targets for ${selected} :::"
           fi
           echo ""
           cur_total="${#cur_t[@]}"
@@ -3185,6 +3187,12 @@ _lan_clients_action_loop() {
   done
 }
 
+_lan_show_overview() {
+  echo "::: LAN Access Overview :::"
+  echo ""
+  run_lan_engine overview
+}
+
 cmd_lan_interactive() {
   local choice="" pol_pick=""
 
@@ -3201,12 +3209,12 @@ cmd_lan_interactive() {
     echo ""
     cat << 'LAN_MENU'
   1) Show all clients
-  2) Inspect client details         (<client>)
-  3) Grant full LAN access          (-full)
-  4) Allow specific IP/port         (-allow)
-  5) Remove allowed target          (-deny)
-  6) Reset client to WAN-only       (-reset)
-  7) Toggle default policy          (-default)
+  2) Inspect client details          (<client>)
+  3) Grant full LAN access           (-full)
+  4) Allow specific IP/port          (-allow)
+  5) Remove allowed target           (-deny)
+  6) Reset client to None (WAN-only) (-reset)
+  7) Toggle default policy           (-default)
 
 LAN_MENU
     while true; do
@@ -3235,7 +3243,7 @@ LAN_MENU
     case "$choice" in
       1)
         _redraw_alt_screen
-        _run_submenu_output run_lan_engine overview || { _leave_alt_screen; return 0; }
+        _run_submenu_output _lan_show_overview || { _leave_alt_screen; return 0; }
         ;;
       2)
         _lan_clients_action_loop "inspect" \
@@ -3263,9 +3271,9 @@ LAN_MENU
         ;;
       6)
         _lan_clients_action_loop "reset" \
-          "::: Reset Client to WAN-Only :::" \
-          "Select client to reset to WAN-only (Enter to return): " \
-          "::: Reset Client to WAN-Only :::" || { _leave_alt_screen; return 0; }
+          "::: Reset Client to None (WAN-Only) :::" \
+          "Select client to reset to None (WAN-only) (Enter to return): " \
+          "::: Reset Client to None (WAN-Only) :::" || { _leave_alt_screen; return 0; }
         ;;
       7)
         _redraw_alt_screen
@@ -3372,7 +3380,7 @@ cmd_lan() {
 :::   piawg -lan -allow -all <target...>      Add global private LAN whitelist targets (all clients)
 :::   piawg -lan -deny <client> <target...>   Remove one or more private LAN whitelist targets
 :::   piawg -lan -deny -all <target...>       Remove global private LAN whitelist targets (all clients)
-:::   piawg -lan -reset <client>              Clear all rules for client (revert to WAN-only)
+:::   piawg -lan -reset <client>              Clear all rules for client — revert to None (WAN-only)
 :::   piawg -lan -default <deny|allow> [-y]   Switch global default policy (preserves saved rules)
 :::   piawg -lan -h                           Show this usage dialog
 :::
@@ -8459,13 +8467,8 @@ cmd_list() {
   fi
   echo "::: Clients Summary :::"
   echo ""
-  declare -A _LAN_COMPACT=()
-  local _lc_name _lc_val
-  while IFS=$'\t' read -r _lc_name _lc_val; do
-    [[ -n "$_lc_name" ]] && _LAN_COMPACT["$_lc_name"]="$_lc_val"
-  done < <(run_lan_engine list-compact)
   {
-    printf "\e[4mClient\e[0m\t\e[4mPublic\e[0m \e[4mkey\e[0m\t\e[4mCreation\e[0m \e[4mdate\e[0m\t\e[4mLAN\e[0m \e[4mAccess\e[0m\n"
+    printf "\e[4mClient\e[0m\t\e[4mPublic\e[0m \e[4mkey\e[0m\t\e[4mCreation\e[0m \e[4mdate\e[0m\n"
     parse_peers_sorted | awk -F'\t' '$1 == "enabled" { print $2 "\t" $3 }' | while IFS=$'\t' read -r name pub; do
       conf_file=$(resolve_client_conf "$name")
       if [[ -n "$conf_file" ]]; then
@@ -8474,7 +8477,7 @@ cmd_list() {
         created="Unknown"
       fi
       name_disp="$(format_client_label "$name")"
-      printf "%s\t%s\t%s\t%s\n" "$name_disp" "$pub" "$created" "${_LAN_COMPACT[$name]:-WAN-only}"
+      printf "%s\t%s\t%s\n" "$name_disp" "$pub" "$created"
     done
   } | sed 's/\t/    \t/g' | column -t -s $'\t'
 
